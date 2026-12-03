@@ -2711,6 +2711,12 @@ impl Collection {
             (docs, 0usize)
         };
 
+        // Field-encrypted values are decrypted before any stage sees them, as
+        // `find` returns them. Without this, `$group`, `$sum`, `$sort` and the
+        // returned documents worked on ciphertext bytes. A leading `$match`
+        // above is planned on stored values, so it still cannot match an
+        // encrypted field by value — the same rule as `find`.
+        let initial_docs = self.decrypt_docs(initial_docs)?;
         execute_pipeline(initial_docs, &pipeline[rest_start..])
     }
 
