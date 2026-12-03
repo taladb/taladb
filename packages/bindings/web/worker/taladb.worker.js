@@ -286,7 +286,10 @@ async function openOwner(passphrase, { reopen = false } = {}) {
   if (file?.createSyncAccessHandle) syncHandle = await file.createSyncAccessHandle();
   if (syncHandle) {
     try {
-      const salt = encrypted ? await loadOrCreateSalt(root, `taladb_${activeDbName}.redb.salt`) : null;
+      // A salt is created only with a brand-new (0-byte) database file. For an
+      // existing file a missing salt is passed as null, and the engine refuses
+      // the open: a new salt could never decrypt what is already there.
+      const salt = encrypted ? await loadOrCreateSalt(root, `taladb_${activeDbName}.redb.salt`, syncHandle.getSize() === 0) : null;
       db = WorkerDB.openWithConfigAndOpfs(syncHandle, effectiveConfigJson, passphrase, salt);
       backend = 'opfs';
     } catch (e) { syncHandle.close(); syncHandle = null; throw e; }
@@ -543,8 +546,13 @@ function executeOp(op, args) {
   }
 }
 
-async function loadOrCreateSalt(root, saltFileName) {
-  const fh = await root.getFileHandle(saltFileName, { create: true });
+// Read the salt sidecar. Create one only when `fresh` (the database file is
+// new); otherwise a missing or empty sidecar returns null and the engine
+// reports it, so a lost salt is never silently replaced.
+async function loadOrCreateSalt(root, saltFileName, fresh) {
+  let fh;
+  try { fh = await root.getFileHandle(saltFileName, { create: fresh }); }
+  catch (e) { if (!fresh && e?.name === 'NotFoundError') return null; throw e; }
   const h = await fh.createSyncAccessHandle();
   try {
     const size = h.getSize();
@@ -553,6 +561,7 @@ async function loadOrCreateSalt(root, saltFileName) {
       if (h.read(salt, { at: 0 }) !== 16) throw new Error('Incomplete TalaDB salt read');
       return salt;
     }
+    if (size === 0 && !fresh) return null;
     if (size === 0) {
       const salt = new Uint8Array(16);
       self.crypto.getRandomValues(salt);

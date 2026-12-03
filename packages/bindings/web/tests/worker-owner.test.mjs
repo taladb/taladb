@@ -35,11 +35,31 @@ class MockDB {
 // cached_file.rs). Messages are the engine's real Display text, thrown as
 // strings as wasm-bindgen does. A commit lands only when write and flush both
 // succeed, so a reopen sees the last durable state.
+// Encryption follows the engine's contract (core `open_encrypted_backend`), with
+// its real Display text: the stored bytes are classified before the salt is
+// used, a missing salt for an existing file is refused, and nothing is written
+// by a refused open. The "key" is the passphrase and salt, kept beside the bytes.
+const EMPTY_DB = () => new TextEncoder().encode(JSON.stringify({ docs: [], indexes: [], version: 0, generation: 0 }));
 class OpfsDB extends MockDB {
-  static openWithConfigAndOpfs(handle, config) {
+  static openWithConfigAndOpfs(handle, config, passphrase = null, salt = null) {
     if (handle.closed) throw new Error('InvalidStateError: handle is closed');
     handle.fs.opens++;
-    const db = new OpfsDB(handle.file.bytes); db.handle = handle;
+    handle.fs.lastSalt = salt;
+    const file = handle.file, existing = file.bytes !== null;
+    if (passphrase) {
+      if (existing && !file.key) throw 'encryption error: this database is not encrypted; open it without a passphrase. Nothing was changed';
+      if (salt === null) throw existing && file.key
+        ? 'encryption error: this database is encrypted but its salt file is missing; the key cannot be derived without it. Restore the file. Nothing was changed'
+        : 'encryption error: the encryption salt file is missing, and this database already exists (it holds no data).';
+      const key = `${passphrase}|${[...salt].join(',')}`;
+      if (file.key && file.key !== key) throw 'encryption error: wrong passphrase, or the file was not encrypted with it (aead::Error)';
+      file.key = key;
+    } else if (file.key) {
+      throw 'encryption error: the database\'s schema version record cannot be read with the key it was opened with (none, or a different one)';
+    }
+    // redb writes its header on open, so an opened file is never 0 bytes again.
+    file.bytes ??= EMPTY_DB();
+    const db = new OpfsDB(file.bytes); db.handle = handle;
     if (config) db.config = JSON.parse(config);
     return db;
   }
@@ -75,7 +95,8 @@ function opfsFileSystem() {
   const fs = { files: new Map(), fault: null, opens: 0, frees: 0, handleError: null };
   fs.root = { async getFileHandle(name, { create } = {}) {
     if (!fs.files.has(name)) {
-      if (!create) throw new Error(`NotFoundError: ${name}`);
+      // Browsers reject with a DOMException named NotFoundError.
+      if (!create) throw Object.assign(new Error(`NotFoundError: ${name}`), { name: 'NotFoundError' });
       fs.files.set(name, { bytes: null, open: false });
     }
     const file = fs.files.get(name);
@@ -84,7 +105,14 @@ function opfsFileSystem() {
       // OPFS allows one sync access handle per file.
       if (file.open) throw new Error('NoModificationAllowedError: the file already has an open access handle');
       file.open = true;
-      const handle = { fs, file, closed: false, close() { if (!this.closed) { this.closed = true; file.open = false; } } };
+      const handle = { fs, file, closed: false, close() { if (!this.closed) { this.closed = true; file.open = false; } },
+        getSize: () => file.bytes?.byteLength ?? 0,
+        read(out, { at }) { const src = (file.bytes ?? new Uint8Array()).subarray(at, at + out.length); out.set(src); return src.length; },
+        write(data, { at }) {
+          const next = new Uint8Array(Math.max(file.bytes?.byteLength ?? 0, at + data.length));
+          if (file.bytes) next.set(file.bytes); next.set(data, at); file.bytes = next; return data.length;
+        },
+        flush() { fs.flushes = (fs.flushes ?? 0) + 1; } };
       return handle;
     } };
   } };
@@ -132,7 +160,7 @@ function environment({ opfsError = false, readError = false, deviceMemory, opfs 
   } };
   const workers = [];
   function worker() {
-    const ctx = vm.createContext({ MockDB, navigator, self: { indexedDB }, BroadcastChannel: Channel,
+    const ctx = vm.createContext({ MockDB, navigator, self: { indexedDB, crypto: globalThis.crypto }, BroadcastChannel: Channel,
       AbortController, console, setTimeout, clearTimeout, Uint8Array });
     // Tests replace this to delay or fail the wasm load.
     ctx.importWasm = async () => ({ default: async () => {}, WorkerDB: opfs ? OpfsDB : MockDB });
@@ -684,6 +712,139 @@ test('M1-F: an engine error quoting caller text that looks like a storage failur
     fs.fault = { op: 'write', times: 1 };
     await assert.rejects(w.call('insert', { collection: 'docs', docJson: '{"_id":"failed"}' }), /outcome is unknown/);
     assert.equal(fs.opens, 2);
+  } finally { await e.close(); }
+});
+
+// ---------------------------------------------------------------------------
+// v0.13.4 M2 — E-02: the browser salt is created only with a new database, a
+// lost one is reported and never replaced, and encryption errors are not
+// storage failures.
+// ---------------------------------------------------------------------------
+
+const SALT = 'taladb_test.redb.salt', DB_FILE = 'taladb_test.redb', PASS = 'synthetic-test-passphrase';
+async function encryptedOpen(fs, passphrase = PASS) {
+  const e = environment({ opfs: fs });
+  const w = e.worker();
+  const opened = await settle(w.call('init', { dbName: 'test', passphrase }));
+  return { e, w, opened };
+}
+const snapshotOf = fs => ({ db: fs.files.get(DB_FILE)?.bytes?.slice(), key: fs.files.get(DB_FILE)?.key,
+  salt: fs.files.get(SALT)?.bytes?.slice() ?? null });
+
+test('E-02: a new encrypted database creates its salt, and a reopen uses the same one', async () => {
+  const fs = opfsFileSystem();
+  let { e, w, opened } = await encryptedOpen(fs);
+  try {
+    assert.equal(opened.error, undefined);
+    await w.call('insert', { collection: 'docs', docJson: '{"_id":"secret"}' });
+    const salt = fs.files.get(SALT).bytes.slice();
+    assert.equal(salt.length, 16);
+    assert.deepEqual([...fs.lastSalt], [...salt], 'the engine received the stored salt');
+    await w.call('close');
+    ({ e, w, opened } = await encryptedOpen(fs));
+    assert.equal(opened.error, undefined);
+    assert.deepEqual([...fs.files.get(SALT).bytes], [...salt], 'the salt is never regenerated');
+    assert.deepEqual(JSON.parse(await w.call('find', { collection: 'docs' })).map(x => x._id), ['secret']);
+  } finally { await e.close(); }
+});
+
+for (const [what, lose] of [
+  ['a deleted salt file', fs => fs.files.delete(SALT)],
+  ['an empty salt file', fs => { fs.files.get(SALT).bytes = new Uint8Array(); }],
+]) {
+  test(`E-02: ${what} on an existing encrypted database is refused and never replaced`, async () => {
+    const fs = opfsFileSystem();
+    const created = await encryptedOpen(fs);
+    await created.w.call('insert', { collection: 'docs', docJson: '{"_id":"secret"}' });
+    await created.w.call('close');
+    const salt = fs.files.get(SALT).bytes.slice();
+    lose(fs);
+    const before = snapshotOf(fs);
+    const { e, opened } = await encryptedOpen(fs);
+    try {
+      assert.match(opened.error, /salt file is missing; the key cannot be derived/);
+      assert.equal(fs.lastSalt, null, 'no salt was invented for existing ciphertext');
+      assert.deepEqual(snapshotOf(fs), before, 'the database and the salt sidecar are unchanged');
+      assert.equal(e.lockHeld(`taladb:${DB_FILE}`), false, 'the failed open released ownership');
+    } finally { await e.close(); }
+    // Restoring the original salt opens the data again.
+    fs.files.set(SALT, { bytes: salt, open: false });
+    const restored = await encryptedOpen(fs);
+    try {
+      assert.equal(restored.opened.error, undefined);
+      assert.deepEqual(JSON.parse(await restored.w.call('find', { collection: 'docs' })).map(x => x._id), ['secret']);
+    } finally { await restored.e.close(); }
+  });
+}
+
+test('E-02: a plaintext database opened with a passphrase is refused and leaves no salt behind', async () => {
+  const fs = opfsFileSystem();
+  const plain = await opfsOwner(fs);
+  await plain.w.call('insert', { collection: 'docs', docJson: '{"_id":"plain"}' });
+  await plain.w.call('close');
+  const before = snapshotOf(fs);
+  const { e, opened } = await encryptedOpen(fs);
+  try {
+    assert.match(opened.error, /this database is not encrypted; open it without a passphrase/);
+    assert.equal(fs.files.has(SALT), false, 'no stray salt sidecar');
+    assert.deepEqual(snapshotOf(fs), before);
+  } finally { await e.close(); }
+});
+
+test('E-02: a wrong passphrase fails explicitly, changes nothing, and a correct open follows', async () => {
+  const fs = opfsFileSystem();
+  const created = await encryptedOpen(fs);
+  await created.w.call('insert', { collection: 'docs', docJson: '{"_id":"secret"}' });
+  await created.w.call('close');
+  const before = snapshotOf(fs);
+  const wrong = await encryptedOpen(fs, 'wrong-passphrase');
+  try {
+    assert.match(wrong.opened.error, /wrong passphrase, or the file was not encrypted with it/);
+    assert.doesNotMatch(wrong.opened.error, /wrong-passphrase/, 'the passphrase is not echoed');
+    assert.deepEqual(snapshotOf(fs), before, 'database bytes, key and salt are unchanged');
+  } finally { await wrong.e.close(); }
+  // Without a passphrase: refused, not opened as an empty plaintext database.
+  const none = await encryptedOpen(fs, null);
+  try {
+    assert.match(none.opened.error, /cannot be read with the key it was opened with/);
+    assert.deepEqual(snapshotOf(fs), before);
+  } finally { await none.e.close(); }
+  const right = await encryptedOpen(fs);
+  try {
+    assert.equal(right.opened.error, undefined);
+    assert.deepEqual(JSON.parse(await right.w.call('find', { collection: 'docs' })).map(x => x._id), ['secret']);
+  } finally { await right.e.close(); }
+});
+
+test('E-02: an encryption error during an operation is not treated as a storage failure', async () => {
+  const fs = opfsFileSystem();
+  const { e, w } = await encryptedOpen(fs);
+  try {
+    await w.call('insert', { collection: 'docs', docJson: '{"_id":"secret"}' });
+    const epoch = w.run('epoch');
+    // e.g. a damaged record whose authentication tag no longer verifies.
+    w.run("db.find = () => { throw 'encryption error: aead::Error'; }");
+    await assert.rejects(w.call('find', { collection: 'docs' }), /^encryption error: aead::Error$/);
+    assert.equal(w.run('epoch'), epoch, 'no reopen, no owner change');
+    assert.equal(fs.opens, 1); assert.equal(fs.frees, 0);
+    assert.equal((await w.call('capabilities')).storageError, null);
+  } finally { await e.close(); }
+});
+
+test('E-02: recovery from an I/O failure never creates a salt for the existing file', async () => {
+  const fs = opfsFileSystem();
+  const { e, w } = await encryptedOpen(fs);
+  try {
+    await w.call('insert', { collection: 'docs', docJson: '{"_id":"committed"}' });
+    fs.files.delete(SALT);
+    fs.fault = { op: 'write', times: 1 };
+    const failed = await settle(w.call('insert', { collection: 'docs', docJson: '{"_id":"failed"}' }));
+    assert.match(failed.error, /outcome is unknown/);
+    assert.match(failed.error, /Reopening the database failed: .*salt file is missing/);
+    assert.equal(fs.files.has(SALT), false, 'no replacement salt');
+    assert.equal(fs.lastSalt, null);
+    assert.equal(w.run('db'), null, 'no database is open under a wrong key');
+    assert.equal(e.lockHeld(`taladb:${DB_FILE}`), true, 'ownership stays exclusive');
   } finally { await e.close(); }
 });
 
