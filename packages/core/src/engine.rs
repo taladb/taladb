@@ -273,8 +273,9 @@ pub struct RedbBackend {
     // only way to release the file while they live is to drop the handle
     // they all reach through.
     db: Arc<RwLock<Option<Database>>>,
-    /// When true, write transactions commit with `Durability::Eventual`
-    /// (batched fsync) instead of the default `Immediate`. Toggled by
+    /// When true, write transactions commit with `Durability::None` (no sync
+    /// until [`flush`](StorageBackend::flush) or `close`) instead of the
+    /// default `Immediate`. Toggled by
     /// [`set_durability`](StorageBackend::set_durability).
     eventual: AtomicBool,
 }
@@ -403,41 +404,70 @@ impl StorageBackend for RedbBackend {
     }
 
     fn flush(&self) -> Result<(), TalaDbError> {
-        // An empty commit with Immediate durability fsyncs the file, persisting
-        // any prior non-durable commits. No-op cost when already committing
-        // immediately (the data is already durable).
-        //
-        // This matters more under redb 4 than it did under redb 2: `Durability::None`
-        // — what `set_durability(true)` now maps to — never persists on its own,
-        // where redb 2's `Eventual` eventually would. This commit is the only thing
-        // that makes a batched write durable.
-        let mut txn = self
+        let txn = self
             .db
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .ok_or_else(closed_error)?
             .begin_write()?;
-        txn.set_durability(Durability::Immediate)
-            .map_err(|e| TalaDbError::Storage(format!("could not force durable flush: {e}")))?;
-        txn.commit()?;
-        Ok(())
+        commit_durably(txn)
     }
 
     fn close(&self) -> Result<(), TalaDbError> {
         // Take the database out under the exclusive guard, which waits only
-        // for in-flight `begin_*` calls, then drop it after releasing the
-        // guard. redb's own close (final allocator-state write and fsync) runs
-        // in that drop — or, if a write transaction is still live on another
-        // thread, when that transaction ends — and releases the file lock.
+        // for in-flight `begin_*` calls, then flush and drop it after releasing
+        // the guard. redb's own close (final allocator-state write and fsync)
+        // runs in that drop — or, if a write transaction is still live on
+        // another thread, when that transaction ends — and releases the file
+        // lock.
         let db = self
             .db
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let Some(db) = db else {
+            return Ok(()); // already closed: idempotent
+        };
+        // Under eventual durability, commits since the last flush are not
+        // synced, and redb's close discards a failure to persist them. Flush
+        // explicitly so that failure reaches the caller (v0.13.4 M1 / N-03).
+        // `begin_write` waits for a write transaction still running on another
+        // thread, so its commit is included. No TalaDB lock is held here, and
+        // none is taken by a transaction once it has begun, so this cannot
+        // deadlock. The database is dropped (and storage released) either way:
+        // a failed close is not retryable, because redb refuses further I/O on
+        // a file whose sync failed.
+        let flushed = if self.eventual.load(Ordering::Relaxed) {
+            db.begin_write()
+                .map_err(TalaDbError::from)
+                .and_then(commit_durably)
+                .map_err(|e| {
+                    TalaDbError::Storage(format!(
+                        "close could not make batched (eventual durability) writes durable; \
+                     writes since the last successful flush may be lost: {e}"
+                    ))
+                })
+        } else {
+            Ok(())
+        };
         drop(db);
-        Ok(())
+        flushed
     }
+}
+
+/// Commit `txn` (empty) with `Immediate` durability, which syncs the file and
+/// so persists every earlier non-durable commit.
+///
+/// This matters more under redb 4 than it did under redb 2: `Durability::None`
+/// — what `set_durability(true)` now maps to — never persists on its own, where
+/// redb 2's `Eventual` eventually would. This commit is the only thing that
+/// makes a batched write durable. Cheap when commits are already immediate.
+fn commit_durably(mut txn: redb::WriteTransaction) -> Result<(), TalaDbError> {
+    txn.set_durability(Durability::Immediate)
+        .map_err(|e| TalaDbError::Storage(format!("could not force durable flush: {e}")))?;
+    txn.commit()?;
+    Ok(())
 }
 
 // --- Write transaction ---
@@ -446,70 +476,22 @@ struct RedbWriteTxn {
     txn: redb::WriteTransaction,
 }
 
-/// Maximum number of distinct table names that may be interned per process.
-/// Each name is `Box::leak`ed exactly once (~50–200 bytes each), so this
-/// caps total memory growth from interning at well under a megabyte.
-const MAX_INTERNED_NAMES: usize = 4096;
-
-/// Intern a table name string so we can hand a `&'static str` to redb's
-/// `TableDefinition::new`, which requires `'static`.
+/// A table definition borrowing `name` for the length of one call.
 ///
-/// Each unique name is leaked exactly once; subsequent calls return the same
-/// pointer. The intern set is bounded by [`MAX_INTERNED_NAMES`] to prevent
-/// unbounded memory growth when a workload generates many distinct names.
-/// Returns [`TalaDbError::InvalidOperation`] if the cap is exceeded — the
-/// caller then sees the limit as a runtime error rather than a process crash.
-fn intern_name(name: &str) -> Result<&'static str, TalaDbError> {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-
-    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
-    let set = INTERNED.get_or_init(|| Mutex::new(HashSet::new()));
-    // Recover from a poisoned mutex: the only content is interned strings
-    // (immutable &'static str), so the state is always valid even after panic.
-    let mut guard = set.lock().unwrap_or_else(|p| {
-        tracing::warn!("intern_name: mutex was poisoned; recovering");
-        p.into_inner()
-    });
-    if let Some(&existing) = guard.get(name) {
-        return Ok(existing);
+/// redb 4's `TableDefinition<'a, ..>` takes any lifetime, and an opened table
+/// keeps its own copy of the name. Up to v0.13.3 every name was leaked into a
+/// process-wide set capped at 4096 entries, which HNSW rebuilds (each minting a
+/// new graph table name) and large snapshot restores used up for every database
+/// in the process (v0.13.4 M1 / N-01).
+///
+/// redb asserts a non-empty name; refuse it here as an error instead.
+fn table_def(name: &str) -> Result<TableDefinition<'_, &'static [u8], &'static [u8]>, TalaDbError> {
+    if name.is_empty() {
+        return Err(TalaDbError::InvalidName(
+            "table name must not be empty".into(),
+        ));
     }
-    if guard.len() >= MAX_INTERNED_NAMES {
-        return Err(TalaDbError::InvalidOperation(format!(
-            "exceeded {MAX_INTERNED_NAMES} interned table names; avoid dynamically \
-             generating unbounded collection or index names"
-        )));
-    }
-    let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
-    guard.insert(leaked);
-    Ok(leaked)
-}
-
-fn table_def(
-    name: &str,
-) -> Result<TableDefinition<'static, &'static [u8], &'static [u8]>, TalaDbError> {
-    Ok(TableDefinition::new(intern_name_cached(name)?))
-}
-
-thread_local! {
-    /// Per-thread memo of names already interned, so the steady state never
-    /// touches the process-global `INTERNED` mutex.
-    ///
-    /// Table names are resolved on *every* key operation, and the global lock —
-    /// while individually cheap (~75 ns) — serialises otherwise-independent
-    /// readers on multi-threaded runtimes. The set of names is tiny and bounded
-    /// by `MAX_INTERNED_NAMES`, so a per-thread copy costs nothing meaningful.
-    static LOCAL_NAMES: RefCell<HashMap<Box<str>, &'static str>> =
-        RefCell::new(HashMap::new());
-}
-
-fn intern_name_cached(name: &str) -> Result<&'static str, TalaDbError> {
-    if let Some(hit) = LOCAL_NAMES.with(|c| c.borrow().get(name).copied()) {
-        return Ok(hit);
-    }
-    let interned = intern_name(name)?;
-    LOCAL_NAMES.with(|c| c.borrow_mut().insert(name.into(), interned));
-    Ok(interned)
+    Ok(TableDefinition::new(name))
 }
 
 impl WriteTxn for RedbWriteTxn {
