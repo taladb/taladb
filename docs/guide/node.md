@@ -309,6 +309,10 @@ await fs.copyFile('./myapp.db', './backup.db')
 Copy it while the database is closed, or from a filesystem snapshot. Copying an
 open database can capture a torn write.
 
+For an encrypted database (opened with a `passphrase`), also copy its salt
+sidecar, `myapp.db.taladb-salt`. Without it the copy can never be decrypted,
+even with the right passphrase.
+
 ## Testing with an in-memory database
 
 ```ts

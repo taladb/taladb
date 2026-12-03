@@ -2,7 +2,7 @@
 
 ## 0.13.4 — Unreleased
 
-A reliability release. These notes cover storage reliability and recovery so far.
+A reliability release. These notes cover storage reliability and recovery, and encryption hardening, so far.
 
 ### Fixes
 
@@ -18,6 +18,11 @@ A reliability release. These notes cover storage reliability and recovery so far
 - **A corrupt HNSW graph no longer panics on insert.** A stored graph node with fewer layers than a link to it (possible only in a damaged file or a crafted snapshot) caused an index-out-of-bounds panic when a vector was added next to it. The insert now fails with an error.
 - **Dropping a vector index reports a storage failure.** A storage error while removing the index's legacy HNSW settings was ignored, which could leave those settings behind. The drop now fails and changes nothing.
 - **Legacy (redb 2) file migration keeps every backup.** Migrating a file overwrote an existing `.v2.bak` copy, and the new copy was not synced before the original was rewritten. A new backup is now written to the first free name (`.v2.bak`, then `.v2.bak.1`, and so on), synced, and given the original's permissions.
+- **Encryption: a new database's salt is saved durably before anything is encrypted with it.** On Node.js, React Native, the C FFI and Rust, the salt file was written without being synced. After a power loss or OS crash soon after an encrypted database was created, the data could be on disk while the salt was missing or empty. Without the salt the key cannot be derived, so that data was lost. A failed write also left a short salt file that blocked every later open. The salt is now written to a temporary file, synced, and renamed into place, and on Linux, macOS, iOS and Android the directory is synced too, before the database is opened. If any step fails, the open fails and nothing is encrypted. The salt is also read only after the database file is locked, so opens of the same new database at the same time always use the same salt. Windows has no directory sync in this path: the salt's contents are synced, and the rename is as durable as the filesystem makes it.
+- **Browser: a lost encryption salt is reported, never replaced.** When the salt file of an existing encrypted OPFS database was missing or empty, the worker created a new random salt and saved it. The new salt derives a different key, so the open failed with a bare `aead::Error`, and the original salt file's name was now taken by a useless one. A salt is now created only together with a new (empty) database file. For an existing database, the open fails with "this database is encrypted but its salt file is missing", and nothing is created or changed. This also applies when the worker reopens the database after an OPFS I/O failure.
+- **Browser: encryption errors say what went wrong, as on other platforms.** Opening a plaintext database with a passphrase reports "this database is not encrypted" and no longer leaves a salt file behind, and a wrong passphrase reports "wrong passphrase, or the file was not encrypted with it" instead of a bare `aead::Error`. The browser now uses the same checks as Node.js before anything is written. Encryption errors are never treated as storage I/O failures, so they do not reopen the database.
+- **`compact()` compacts encrypted databases.** It returned success without doing anything, so the space freed by deletes was never reclaimed. Compaction moves stored pages without decrypting or re-encrypting anything; stored values and the salt are unchanged. It now also reports errors, for example when the database is closed.
+- **`aggregate` decrypts field-encrypted values (Rust).** On a collection handle with `with_field_encryption`, `aggregate` ran every stage on the ciphertext: `$sum` over an encrypted field returned 0, `$group` by it put each document in its own group, `$sort` ordered by ciphertext, and returned documents contained ciphertext. Values are now decrypted before the first stage runs, as `find` does. A leading `$match` still cannot match an encrypted field by value, as with `find`.
 
 ### Behavior changes
 
@@ -25,9 +30,13 @@ A reliability release. These notes cover storage reliability and recovery so far
 - Browser: after an OPFS I/O failure, the owner's epoch changes, so requests sent by other tabs under the old epoch are refused as "not executed", and their outstanding requests report an unknown outcome, as for any other change of owner.
 - Browser: a non-owner tab whose takeover failed rejects calls at once instead of after the 30-second timeout.
 - Creating an index whose key is already used by another collection's index (a collection name ending in `:` next to the same name without it, combined with a field name starting with `:`), or a compound index whose field list shares a key with another one, now fails with `InvalidOperation` instead of returning success without creating the index.
+- `compact()` on an encrypted database now does the work it always promised: it takes time proportional to the database size, blocks other operations while it runs, and can return an error.
+- Browser: opening an existing encrypted database whose salt is missing fails with a "salt file is missing" error instead of creating a new salt (the open failed in either case). Opening an existing but empty OPFS file with a passphrase and no salt also fails; delete the file to start over. The messages of other browser encryption errors changed as described above.
+- Rust: `aggregate` on a field-encrypted collection handle returns decrypted values.
 
 ### Documentation
 
+- The encryption guide says what is not encrypted: index keys are the indexed values, full-text indexes store each word, and document IDs, collection names and value sizes are visible. It explains that a snapshot or export of an encrypted database is plaintext, that a backup must include the salt file, and that there is no built-in way to encrypt an existing database (the guide used to suggest "export/import"). The Node.js guide's backup section now says to copy the salt file. The Rust `export_snapshot` and `crypto::rekey` documentation state that snapshots are plaintext and that `rekey` needs exclusive access.
 - The web guide describes storage eviction, the difference between crash recovery and eviction, the limits of `navigator.storage.persist()`, and keeping a backup.
 - The web guide explains why a write with an unknown outcome must not be retried blindly, and how a stable application-chosen `_id` makes an insert safe to retry.
 - Corrected: `storageInfo()` reports `hnsw: true`; the raw snapshot example uses `TalaDBWasm.openInMemory()` (there is no `TalaDbWeb.open()`, and the raw handle cannot open an `openDB()` database); the IndexedDB fallback limit is 32 MiB, not "about 50 MB"; `flush_every_write: false` maps to redb `Durability::None`, not `Eventual`; and an OPFS file can grow until `flush()` under eventual durability.
