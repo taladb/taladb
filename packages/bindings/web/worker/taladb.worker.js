@@ -75,7 +75,9 @@ function rejectPending(message) {
 // with "Previous I/O error" until the database is closed and reopened. The
 // engine's error text reaches JavaScript unchanged (core error.rs; the strings
 // are pinned by core tests), so only these two storage failures match.
-const STORAGE_IO_FAILURE = /storage error: (?:Previous )?I\/O error/;
+// Anchored: other errors can quote caller input (a field name, a filter, an
+// _id), and that text must never be mistaken for a storage failure.
+const STORAGE_IO_FAILURE = /^storage error: (?:Previous )?I\/O error/;
 function isStorageIoFailure(error) {
   return STORAGE_IO_FAILURE.test(String(error?.message ?? error));
 }
