@@ -66,6 +66,10 @@ class OpfsDB extends MockDB {
   find() { if (this.latched) this.io('read'); return super.find(); }
   flush() { this.io('flush'); }
   free() { this.handle.fs.frees++; }
+  // Engine errors that quote caller input, with the engine's real Display text
+  // (IndexNotFound and InvalidFilter; see core error.rs).
+  dropIndex(c, f) { throw `index not found: ${c}::${f}`; }
+  count(c, filterJson) { if (filterJson && filterJson !== 'null') throw `invalid filter: ${filterJson}`; return this.docs.length; }
 }
 function opfsFileSystem() {
   const fs = { files: new Map(), fault: null, opens: 0, frees: 0, handleError: null };
@@ -660,6 +664,26 @@ test('B-03: ordinary engine errors do not reopen the database', async () => {
     await assert.rejects(w.call('insert', { collection: 'docs', docJson: '{"_id":"dup"}' }), /^Error: DuplicateId$/);
     assert.equal(w.run('epoch'), epoch);
     assert.equal(fs.opens, 1);
+  } finally { await e.close(); }
+});
+
+test('M1-F: an engine error quoting caller text that looks like a storage failure does not reopen', async () => {
+  const fs = opfsFileSystem();
+  const { e, w } = await opfsOwner(fs);
+  try {
+    await w.call('insert', { collection: 'docs', docJson: '{"_id":"committed"}' });
+    const epoch = w.run('epoch');
+    await assert.rejects(w.call('dropIndex', { collection: 'docs', field: 'storage error: I/O error' }),
+      /^index not found: docs::storage error: I\/O error$/);
+    await assert.rejects(w.call('count', { collection: 'docs', filterJson: '{"x":{"$bad":"storage error: Previous I/O error"}}' }),
+      /^invalid filter: /);
+    assert.equal(w.run('epoch'), epoch, 'no reopen, no owner change');
+    assert.equal(fs.opens, 1); assert.equal(fs.frees, 0);
+    assert.equal((await w.call('capabilities')).storageError, null);
+    // A genuine storage failure is still recognised and recovered.
+    fs.fault = { op: 'write', times: 1 };
+    await assert.rejects(w.call('insert', { collection: 'docs', docJson: '{"_id":"failed"}' }), /outcome is unknown/);
+    assert.equal(fs.opens, 2);
   } finally { await e.close(); }
 });
 
