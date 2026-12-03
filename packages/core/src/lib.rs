@@ -228,7 +228,23 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
         Some(dir) if !dir.as_os_str().is_empty() => dir,
         _ => Path::new("."),
     };
-    std::fs::File::open(dir)?.sync_all()
+    // Some filesystems (network, FUSE, VM-shared folders) cannot open or sync
+    // a directory and say so with EACCES, EINVAL or ENOTSUP. There the
+    // directory entry is as durable as the filesystem makes it, as on
+    // platforms without a directory sync; failing the open would not make it
+    // more durable. Every other error, such as EIO, fails the open.
+    let unsupported = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::Unsupported
+                | std::io::ErrorKind::PermissionDenied
+        )
+    };
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if unsupported(&e) => Ok(()),
+        other => other,
+    }
 }
 
 #[cfg(all(feature = "encryption", not(unix)))]
@@ -312,10 +328,19 @@ impl Database {
         let fresh = Self::classify_for_encryption(&raw)?;
         let existing_salt = match std::fs::read(&salt_path) {
             Ok(salt) if salt.len() == SALT_LEN => Some(salt),
-            Ok(_) => {
-                return Err(TalaDbError::Encryption(
-                    "invalid encryption salt file".into(),
-                ));
+            Ok(salt) => {
+                // Only a release before 0.13.4 could leave a short salt. Beside
+                // a database with no data, deleting it is safe.
+                let hint = if fresh {
+                    "; the database holds no data, so the salt file can be deleted to start over"
+                } else {
+                    ""
+                };
+                return Err(TalaDbError::Encryption(format!(
+                    "invalid encryption salt file `{salt_name}` ({} bytes, expected {SALT_LEN}){hint}. \
+                     Nothing was changed",
+                    salt.len()
+                )));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -338,7 +363,20 @@ impl Database {
                 })?;
                 salt
             }
-            None => return Err(missing_salt_error(Some(&salt_name))),
+            None => {
+                // On a filesystem that loses a rename in a crash, the salt can
+                // survive only under its temporary name. Point at it.
+                let mut tmp = salt_path.as_os_str().to_owned();
+                tmp.push(".tmp");
+                let err = missing_salt_error(Some(&salt_name));
+                return Err(match (err, std::path::Path::new(&tmp).is_file()) {
+                    (TalaDbError::Encryption(msg), true) => TalaDbError::Encryption(format!(
+                        "{msg}. A file `{salt_name}.tmp` exists: if it is {SALT_LEN} bytes it \
+                         may be the salt; rename it to `{salt_name}` and open again"
+                    )),
+                    (err, _) => err,
+                });
+            }
         };
         Self::open_encrypted_raw(Arc::new(raw), passphrase, &salt)
     }

@@ -554,4 +554,15 @@ fn aggregate_sees_field_encrypted_values_decrypted() {
         .aggregate(vec![Stage::Match(Filter::Eq("team".into(), s("a")))])
         .unwrap();
     assert!(by_value.is_empty());
+    // A `$match` after another stage sees decrypted values.
+    let later = people
+        .aggregate(vec![
+            Stage::Sort(vec![SortSpec {
+                field: "salary".into(),
+                direction: SortDirection::Asc,
+            }]),
+            Stage::Match(Filter::Eq("team".into(), s("a"))),
+        ])
+        .unwrap();
+    assert_eq!(later.len(), 2);
 }

@@ -53,7 +53,7 @@ try {
 }
 ```
 
-If the salt sidecar of an existing database is missing, the open fails with "this database is encrypted but its salt file is missing". TalaDB never creates a replacement salt for a database that already exists, because a new salt derives a different key that cannot decrypt the existing data. Restore the original salt file and open again. A failed open, for any of these reasons, changes nothing on disk.
+If the salt sidecar of an existing database is missing, the open fails with "this database is encrypted but its salt file is missing". TalaDB never creates a replacement salt for a database that already exists, because a new salt derives a different key that cannot decrypt the existing data. Restore the original salt file and open again. A failed open, for any of these reasons, changes no stored data and never creates or replaces the salt file.
 
 ## Security tips
 

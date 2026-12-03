@@ -2661,6 +2661,12 @@ impl Collection {
     /// that any available index can be used to narrow the candidate set before
     /// the remaining stages run. An unfiltered, bounded `$sort` is instead served
     /// directly from that field's index — see `aggregate_via_sorted_index`.
+    ///
+    /// With `with_field_encryption` (the `encryption` feature), every stage
+    /// sees decrypted values, except a leading `$match`: like
+    /// [`find`](Self::find), it is evaluated on stored values, so it cannot
+    /// match an encrypted field by value (`$eq` never matches, `$ne` always
+    /// does). Filter on plaintext fields there.
     pub fn aggregate(
         &self,
         pipeline: crate::aggregate::Pipeline,

@@ -935,10 +935,50 @@ fn truncated_salt_is_refused_and_nothing_changes() {
         let before = fingerprint(&path);
         let err = Database::open_encrypted(&path, PASS).err().unwrap();
         assert_eq!(err.code(), "Encryption", "{err}");
-        assert!(err.to_string().contains("invalid encryption salt"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("invalid encryption salt file `secure.redb.taladb-salt` (7 bytes"),
+            "{err}"
+        );
+        // Deleting it is suggested only where it loses nothing.
+        assert_eq!(
+            err.to_string().contains("can be deleted"),
+            !populated,
+            "{err}"
+        );
         assert_eq!(fingerprint(&path), before);
         assert_eq!(std::fs::read(salt_path(&path)).unwrap(), [1u8; 7]);
     }
+}
+
+/// A salt that survived only under its temporary name (a rename lost in a
+/// crash) is pointed at, never used or replaced on its own.
+#[test]
+fn missing_salt_points_at_a_surviving_temporary_salt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secure.redb");
+    new_encrypted(&path, Shape::NoIndex);
+    let tmp = path.with_extension("redb.taladb-salt.tmp");
+    std::fs::rename(salt_path(&path), &tmp).unwrap();
+    let before = fingerprint(&path);
+    let err = Database::open_encrypted(&path, PASS).err().unwrap();
+    assert!(
+        err.to_string()
+            .contains("salt file `secure.redb.taladb-salt` is missing"),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("`secure.redb.taladb-salt.tmp` exists"),
+        "{err}"
+    );
+    assert!(
+        !salt_path(&path).exists() && tmp.exists(),
+        "neither file was touched"
+    );
+    assert_eq!(fingerprint(&path), before);
+    std::fs::rename(&tmp, salt_path(&path)).unwrap();
+    assert_encrypted_opens(&path);
 }
 
 /// A salt that cannot be created (here: a read-only directory) fails the open
