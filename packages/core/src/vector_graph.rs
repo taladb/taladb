@@ -1373,6 +1373,15 @@ pub(crate) fn insert_cached(
                         Some(pending) => pending.clone(),
                         None => reader.node(neighbor)?.to_node(),
                     };
+                    // A neighbour found on `layer` exists on it. A stored node
+                    // with fewer layers means a corrupt file or a crafted
+                    // snapshot: refuse it instead of panicking on the index
+                    // below (v0.13.4 M1 / N-06).
+                    if n.links.len() <= layer {
+                        return Err(invalid(
+                            "corrupt HNSW graph: a neighbour has fewer layers than the link to it",
+                        ));
+                    }
                     n.links[layer].push(id);
                     let limit = h.options.m as usize * if layer == 0 { 2 } else { 1 };
                     if n.links[layer].len() > limit {
@@ -1860,6 +1869,70 @@ mod cache_tests {
                 }
             }
         }
+    }
+    /// v0.13.4 M1 / N-06: a stored neighbour with fewer layers than the link
+    /// that reaches it (a corrupt file or a crafted snapshot) is an error, not
+    /// an index-out-of-bounds panic.
+    #[test]
+    fn a_neighbour_with_too_few_layers_is_an_error_not_a_panic() {
+        let db = crate::Database::open_in_memory().unwrap();
+        let mut txn = db.backend().begin_write().unwrap();
+        let options = GraphOptions {
+            m: 2,
+            ef_construction: 8,
+            ..GraphOptions::default()
+        };
+        // The same SplitMix64 level draw as `insert_cached`.
+        let level_of = |id: u64| {
+            let mut rng = id.wrapping_add(0x9e3779b97f4a7c15);
+            rng = (rng ^ (rng >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            rng = (rng ^ (rng >> 27)).wrapping_mul(0x94d049bb133111eb);
+            rng ^= rng >> 31;
+            let mut level = 0;
+            while level < 16 && rng.is_multiple_of(u64::from(options.m)) {
+                level += 1;
+                rng /= u64::from(options.m);
+            }
+            level
+        };
+        let next = (2u64..).find(|&id| level_of(id) >= 1).unwrap();
+        let mut h = Header {
+            entry: Some(0),
+            level: 1,
+            next,
+            live: 2,
+            ..Header::new(
+                "hnsw::t::v::x".into(),
+                0,
+                options,
+                2,
+                VectorMetric::Euclidean,
+            )
+        };
+        // Node 0 spans two layers and links to node 1 on layer 1, but node 1
+        // is stored with layer 0 only.
+        let put = |txn: &mut Box<dyn WriteTxn + '_>, id: u64, links: Vec<Vec<u64>>, v: [f32; 2]| {
+            let n = Node {
+                doc: [u8::try_from(id).unwrap(); 16],
+                code: Code::encode(&v, Quantization::None),
+                links,
+                deleted: false,
+            };
+            txn.put(
+                "hnsw::t::v::x",
+                &node_key(id),
+                &postcard::to_allocvec(&n).unwrap(),
+            )
+            .unwrap();
+        };
+        put(&mut txn, 0, vec![vec![1], vec![1]], [0.0, 0.0]);
+        put(&mut txn, 1, vec![vec![0]], [1.0, 0.0]);
+        let result = insert(txn.as_mut(), &mut h, [9; 16], &[0.9, 0.0]);
+        assert!(
+            matches!(result, Err(TalaDbError::InvalidOperation(ref m)) if m.contains("layer")),
+            "{:?}",
+            result.err()
+        );
     }
     #[test]
     fn compact_decoder_rejects_invalid_layer_counts_neighbor_counts_and_truncation() {
