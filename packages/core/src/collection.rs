@@ -31,6 +31,32 @@ use crate::vector::{
     HnswOptions, META_HNSW_TABLE, META_VECTOR_TABLE, VectorDef, VectorMetric, VectorSearchResult,
     decode_f32_vec, encode_f32_vec, value_to_f32_vec, vec_meta_key, vec_table_name,
 };
+/// An index definition stored in a meta table, which records the collection
+/// it belongs to. See `Collection::scan_meta`.
+trait MetaDef {
+    fn collection(&self) -> &str;
+}
+impl MetaDef for IndexDef {
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+}
+impl MetaDef for CompoundIndexDef {
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+}
+impl MetaDef for FtsDef {
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+}
+impl MetaDef for VectorDef {
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+}
+
 #[path = "vector_api.rs"]
 mod vector_api;
 pub use vector_api::*;
@@ -546,6 +572,11 @@ impl Collection {
         // completed index and metadata together at commit.
         let docs_table = docs_table_name(&self.name);
         let idx_table = index_table_name(&self.name, field);
+        // A table left behind by v0.13.3 (which maintained index tables for
+        // another collection's definitions, v0.13.4 M1 / N-02) may hold stale
+        // entries. Rebuild from scratch; in a healthy database the table does
+        // not exist and this is a no-op.
+        wtxn.delete_table(&idx_table)?;
         let mut arrays = 0u64;
         for_each_document_batch(wtxn.as_mut(), &docs_table, &mut |wtxn, docs| {
             let mut keys = Vec::new();
@@ -620,6 +651,17 @@ impl Collection {
         let docs_table = docs_table_name(&self.name);
         let fts_table = fts_table_name(&self.name, field);
         let len_table = fts_len_table_name(&self.name, field);
+        // A table left behind by v0.13.3 (which maintained index tables for
+        // another collection's definitions, v0.13.4 M1 / N-02) may hold stale
+        // entries. Rebuild from scratch; in a healthy database the table does
+        // not exist and this is a no-op.
+        for table in [
+            &fts_table,
+            &len_table,
+            &fts_stats_table_name(&self.name, field),
+        ] {
+            wtxn.delete_table(table)?;
+        }
         let mut stats = FtsStats::default();
         // Batch writes without publishing metadata before the final commit.
         for_each_document_batch(wtxn.as_mut(), &docs_table, &mut |wtxn, docs| {
@@ -1026,6 +1068,11 @@ impl Collection {
         // Backfill existing documents
         let docs_table = docs_table_name(&self.name);
         let ctable = compound_table_name(&self.name, fields);
+        // A table left behind by v0.13.3 (which maintained index tables for
+        // another collection's definitions, v0.13.4 M1 / N-02) may hold stale
+        // entries. Rebuild from scratch; in a healthy database the table does
+        // not exist and this is a no-op.
+        wtxn.delete_table(&ctable)?;
         for_each_document_batch(wtxn.as_mut(), &docs_table, &mut |wtxn, docs| {
             let mut keys = Vec::new();
             for doc in docs {
@@ -1077,13 +1124,18 @@ impl Collection {
         self.scan_meta(rtxn, META_COMPOUND_TABLE, |v| Ok(postcard::from_bytes(v)?))
     }
 
-    /// Decode every entry of a meta table whose key belongs to this collection.
+    /// Decode every entry of a meta table that belongs to this collection.
     ///
     /// Meta keys are `"{collection}::{...}"`, so the collection's entries form a
     /// contiguous key range — this seeks straight to it instead of reading the
     /// whole table and filtering, and streams the values rather than
     /// materialising every row first.
-    fn scan_meta<T>(
+    ///
+    /// The range is not exact: collection `b:` stores `"b:::v"`, which also
+    /// starts with `"b::"`. Each definition records its collection, so entries
+    /// of another collection are skipped here (v0.13.4 M1 / N-02). Stored keys
+    /// are unchanged.
+    fn scan_meta<T: MetaDef>(
         &self,
         rtxn: &dyn crate::engine::ReadTxn,
         table: &str,
@@ -1106,7 +1158,9 @@ impl Collection {
             std::ops::Bound::Excluded(end.as_slice()),
             &mut |_, v| match decode(v) {
                 Ok(def) => {
-                    out.push(def);
+                    if def.collection() == self.name {
+                        out.push(def);
+                    }
                     Ok(crate::engine::ScanFlow::Continue)
                 }
                 Err(e) => {
@@ -1208,6 +1262,11 @@ impl Collection {
             std::ops::Bound::Unbounded,
         )?;
         let vtable = vec_table_name(&self.name, field);
+        // A table left behind by v0.13.3 (which maintained index tables for
+        // another collection's definitions, v0.13.4 M1 / N-02) may hold stale
+        // entries. Rebuild from scratch; in a healthy database the table does
+        // not exist and this is a no-op.
+        wtxn.delete_table(&vtable)?;
         // Flat backfill keeps a single encoded copy; graph construction reads it.
         let mut encoded: Vec<([u8; 16], Vec<u8>)> = Vec::new();
         for (_, doc_bytes) in existing {
@@ -1272,9 +1331,10 @@ impl Collection {
         wtxn.apply_batch(&vtable, &ops)?;
         bump_revision(wtxn.as_mut(), &vtable)?;
 
-        // Remove both legacy HNSW metadata and the persistent graph.
-        let hnsw_meta_key = format!("{}::{}", self.name, field);
-        let _ = wtxn.delete(META_HNSW_TABLE, hnsw_meta_key.as_bytes());
+        // Remove both legacy HNSW metadata and the persistent graph. `delete`
+        // creates a missing table rather than failing, so an error here is a
+        // real storage failure and must abort the drop (v0.13.4 M1 / N-07).
+        wtxn.delete(META_HNSW_TABLE, meta_key.as_bytes())?;
         self.drop_graph_in(wtxn.as_mut(), field)?;
 
         wtxn.delete(META_VECTOR_TABLE, meta_key.as_bytes())?;

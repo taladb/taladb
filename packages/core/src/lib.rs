@@ -423,26 +423,26 @@ impl Database {
     /// Rebuild configured HNSW indexes for maintenance or legacy migration.
     /// Persistent graphs need no startup warm-up. For large indexes use the
     /// collection batch-build API instead.
+    ///
+    /// Indexes are found from their vector index definitions, which record
+    /// their collection and field, rather than by splitting the `"{collection}
+    /// ::{field}"` HNSW key: a collection named `b:` has the key `"b:::v"`,
+    /// which splits as collection `b`, field `:v` (v0.13.4 M1 / N-02).
     pub fn rebuild_hnsw_indexes(&self) -> Result<(), TalaDbError> {
         let txn = self.backend.begin_read()?;
-        let all = txn.scan_all(vector::META_HNSW_TABLE)?;
+        let mut targets = Vec::new();
+        for (_, v) in txn.scan_all(vector::META_VECTOR_TABLE)? {
+            let def: vector::VectorDef = postcard::from_bytes(&v)?;
+            let key = vector::vec_meta_key(&def.collection, &def.field);
+            if txn.get(vector::META_HNSW_TABLE, key.as_bytes())?.is_some() {
+                targets.push(def);
+            }
+        }
         drop(txn);
 
-        for (k, _) in all {
-            let key_str = match std::str::from_utf8(&k) {
-                Ok(s) => s.to_string(),
-                Err(_) => continue,
-            };
-            let mut parts = key_str.splitn(2, "::");
-            let col_name = match parts.next() {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
-            let field = match parts.next() {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
-            self.collection(&col_name)?.upgrade_vector_index(&field)?;
+        for def in targets {
+            self.collection(&def.collection)?
+                .upgrade_vector_index(&def.field)?;
         }
         Ok(())
     }
@@ -466,8 +466,18 @@ impl Database {
     ///
     /// Dropping a `Database` without calling `close` keeps its old meaning:
     /// the storage stays open until every handle sharing it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Under eventual durability (`set_durability(true)` /
+    /// `flush_every_write: false`), `close` first flushes the batched writes
+    /// and returns a storage error if that fails: writes since the last
+    /// successful [`flush`](Self::flush) may not be durable. The database is
+    /// closed regardless, and a second `close` returns `Ok`.
     pub fn close(&self) -> Result<(), TalaDbError> {
-        self.backend.close()?;
+        // The backend is closed even when its final flush fails, so finish
+        // closing this handle before reporting that failure.
+        let closed = self.backend.close();
         // Set before the registries are read, under the same lock
         // `collection` takes, so no registry is created unclosed after it.
         let registries: Vec<watch::SharedRegistry> = {
@@ -485,7 +495,7 @@ impl Database {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .evict_all();
-        Ok(())
+        closed
     }
 
     /// Compact the underlying storage file, reclaiming space freed by deletes
