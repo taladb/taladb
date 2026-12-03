@@ -32,29 +32,118 @@ use crate::vector::{
     decode_f32_vec, encode_f32_vec, value_to_f32_vec, vec_meta_key, vec_table_name,
 };
 /// An index definition stored in a meta table, which records the collection
-/// it belongs to. See `Collection::scan_meta`.
+/// and field(s) it belongs to. See `Collection::scan_meta`.
+///
+/// Meta keys are `"{collection}::{field}"` (`"{collection}::{f1}::{f2}…"` for
+/// compound indexes), which is not one-to-one: collection `b` with field `:x`
+/// and collection `b:` with field `x` both use `"b:::x"`, and so do compound
+/// fields `["x:", "y"]` and `["x", ":y"]` of one collection. A definition read
+/// by key therefore describes this index only if [`is_index`](Self::is_index)
+/// says so; otherwise the key belongs to another index, which must be neither
+/// used nor modified (v0.13.4 M1-F, N-02 residual). Stored keys are unchanged.
 trait MetaDef {
     fn collection(&self) -> &str;
+    /// Whether this definition indexes exactly `fields`, in order. Does not
+    /// allocate: it runs on every vector search (`vector_def_in`).
+    fn has_fields(&self, fields: &[&str]) -> bool;
+    /// The indexed field(s), for error messages.
+    fn fields(&self) -> Vec<&str>;
+    fn is_index(&self, collection: &str, fields: &[&str]) -> bool {
+        self.collection() == collection && self.has_fields(fields)
+    }
+}
+fn is_single_field(field: &str, fields: &[&str]) -> bool {
+    matches!(fields, [only] if *only == field)
 }
 impl MetaDef for IndexDef {
     fn collection(&self) -> &str {
         &self.collection
+    }
+    fn has_fields(&self, fields: &[&str]) -> bool {
+        is_single_field(&self.field, fields)
+    }
+    fn fields(&self) -> Vec<&str> {
+        vec![&self.field]
     }
 }
 impl MetaDef for CompoundIndexDef {
     fn collection(&self) -> &str {
         &self.collection
     }
+    fn has_fields(&self, fields: &[&str]) -> bool {
+        self.fields
+            .iter()
+            .map(String::as_str)
+            .eq(fields.iter().copied())
+    }
+    fn fields(&self) -> Vec<&str> {
+        self.fields.iter().map(String::as_str).collect()
+    }
 }
 impl MetaDef for FtsDef {
     fn collection(&self) -> &str {
         &self.collection
+    }
+    fn has_fields(&self, fields: &[&str]) -> bool {
+        is_single_field(&self.field, fields)
+    }
+    fn fields(&self) -> Vec<&str> {
+        vec![&self.field]
     }
 }
 impl MetaDef for VectorDef {
     fn collection(&self) -> &str {
         &self.collection
     }
+    fn has_fields(&self, fields: &[&str]) -> bool {
+        is_single_field(&self.field, fields)
+    }
+    fn fields(&self) -> Vec<&str> {
+        vec![&self.field]
+    }
+}
+
+/// What a meta key holds for the index being looked up. See [`MetaDef`].
+enum MetaSlot<T> {
+    /// No definition under the key.
+    Free,
+    /// This index's own definition.
+    Own(T),
+    /// Another index's definition, stored under the same key.
+    Taken(T),
+}
+
+/// Classify the definition stored under one meta key (`stored`, as read) for
+/// the index on `fields` of `collection`.
+fn meta_slot<T: MetaDef>(
+    stored: Option<Vec<u8>>,
+    collection: &str,
+    fields: &[&str],
+    decode: impl FnOnce(&[u8]) -> Result<T, TalaDbError>,
+) -> Result<MetaSlot<T>, TalaDbError> {
+    let Some(bytes) = stored else {
+        return Ok(MetaSlot::Free);
+    };
+    let def = decode(&bytes)?;
+    Ok(if def.is_index(collection, fields) {
+        MetaSlot::Own(def)
+    } else {
+        MetaSlot::Taken(def)
+    })
+}
+
+/// Creating an index whose meta key is already used by a different index
+/// (see [`MetaDef`]) would silently do nothing and leave the caller without an
+/// index, so it is refused.
+fn index_key_conflict(collection: &str, fields: &[&str], other: &dyn MetaDef) -> TalaDbError {
+    TalaDbError::InvalidOperation(format!(
+        "cannot create an index on {fields:?} of collection {collection:?}: its storage key \
+         is already used by the index on {:?} of collection {:?}. Rename the field or the \
+         collection so that a collection name ending in ':' is not combined with a field \
+         name starting or ending with ':'",
+        other.fields(),
+        other.collection(),
+    ))
 }
 
 #[path = "vector_api.rs"]
@@ -556,8 +645,15 @@ impl Collection {
         let mut wtxn = self.backend.begin_write()?;
 
         // Idempotent: no-op if already exists
-        if wtxn.get(META_INDEXES_TABLE, meta_key.as_bytes())?.is_some() {
-            return Ok(());
+        match meta_slot(
+            wtxn.get(META_INDEXES_TABLE, meta_key.as_bytes())?,
+            &self.name,
+            &[field],
+            |v| Ok(postcard::from_bytes::<IndexDef>(v)?),
+        )? {
+            MetaSlot::Free => {}
+            MetaSlot::Own(_) => return Ok(()),
+            MetaSlot::Taken(other) => return Err(index_key_conflict(&self.name, &[field], &other)),
         }
 
         // Write index metadata
@@ -609,7 +705,16 @@ impl Collection {
         let meta_key = meta_key(&self.name, field);
         let mut wtxn = self.backend.begin_write()?;
 
-        if wtxn.get(META_INDEXES_TABLE, meta_key.as_bytes())?.is_none() {
+        // Another index stored under the same key is not this one to drop.
+        if !matches!(
+            meta_slot(
+                wtxn.get(META_INDEXES_TABLE, meta_key.as_bytes())?,
+                &self.name,
+                &[field],
+                |v| Ok(postcard::from_bytes::<IndexDef>(v)?),
+            )?,
+            MetaSlot::Own(_)
+        ) {
             return Err(TalaDbError::IndexNotFound(meta_key));
         }
 
@@ -635,8 +740,15 @@ impl Collection {
         let mut wtxn = self.backend.begin_write()?;
 
         // Idempotent: no-op if already exists
-        if wtxn.get(META_FTS_TABLE, meta_key.as_bytes())?.is_some() {
-            return Ok(());
+        match meta_slot(
+            wtxn.get(META_FTS_TABLE, meta_key.as_bytes())?,
+            &self.name,
+            &[field],
+            |v| Ok(decode_fts_def(v)?),
+        )? {
+            MetaSlot::Free => {}
+            MetaSlot::Own(_) => return Ok(()),
+            MetaSlot::Taken(other) => return Err(index_key_conflict(&self.name, &[field], &other)),
         }
 
         let def = FtsDef {
@@ -703,7 +815,16 @@ impl Collection {
         let meta_key = format!("{}::{}", self.name, field);
         let mut wtxn = self.backend.begin_write()?;
 
-        if wtxn.get(META_FTS_TABLE, meta_key.as_bytes())?.is_none() {
+        // Another index stored under the same key is not this one to drop.
+        if !matches!(
+            meta_slot(
+                wtxn.get(META_FTS_TABLE, meta_key.as_bytes())?,
+                &self.name,
+                &[field],
+                |v| Ok(decode_fts_def(v)?),
+            )?,
+            MetaSlot::Own(_)
+        ) {
             return Err(TalaDbError::IndexNotFound(format!("fts:{meta_key}")));
         }
 
@@ -1048,11 +1169,15 @@ impl Collection {
         let mut wtxn = self.backend.begin_write()?;
 
         // Idempotent
-        if wtxn
-            .get(META_COMPOUND_TABLE, meta_key.as_bytes())?
-            .is_some()
-        {
-            return Ok(());
+        match meta_slot(
+            wtxn.get(META_COMPOUND_TABLE, meta_key.as_bytes())?,
+            &self.name,
+            fields,
+            |v| Ok(postcard::from_bytes::<CompoundIndexDef>(v)?),
+        )? {
+            MetaSlot::Free => {}
+            MetaSlot::Own(_) => return Ok(()),
+            MetaSlot::Taken(other) => return Err(index_key_conflict(&self.name, fields, &other)),
         }
 
         let def = CompoundIndexDef {
@@ -1102,10 +1227,16 @@ impl Collection {
         let meta_key = compound_meta_key(&self.name, fields);
         let mut wtxn = self.backend.begin_write()?;
 
-        if wtxn
-            .get(META_COMPOUND_TABLE, meta_key.as_bytes())?
-            .is_none()
-        {
+        // Another index stored under the same key is not this one to drop.
+        if !matches!(
+            meta_slot(
+                wtxn.get(META_COMPOUND_TABLE, meta_key.as_bytes())?,
+                &self.name,
+                fields,
+                |v| Ok(postcard::from_bytes::<CompoundIndexDef>(v)?),
+            )?,
+            MetaSlot::Own(_)
+        ) {
             return Err(TalaDbError::IndexNotFound(format!("compound:{meta_key}")));
         }
 
@@ -1227,8 +1358,17 @@ impl Collection {
         let meta_key = vec_meta_key(&self.name, field);
         let mut wtxn = self.backend.begin_write()?;
 
-        if let Some(bytes) = wtxn.get(META_VECTOR_TABLE, meta_key.as_bytes())? {
-            let existing: VectorDef = postcard::from_bytes(&bytes)?;
+        let existing = match meta_slot(
+            wtxn.get(META_VECTOR_TABLE, meta_key.as_bytes())?,
+            &self.name,
+            &[field],
+            |v| Ok(postcard::from_bytes::<VectorDef>(v)?),
+        )? {
+            MetaSlot::Free => None,
+            MetaSlot::Own(def) => Some(def),
+            MetaSlot::Taken(other) => return Err(index_key_conflict(&self.name, &[field], &other)),
+        };
+        if let Some(existing) = existing {
             if existing.dimensions != dimensions || existing.metric != metric.unwrap_or_default() {
                 return Err(TalaDbError::InvalidOperation(
                     "existing vector index has different dimensions or metric".into(),
@@ -1310,7 +1450,16 @@ impl Collection {
         let meta_key = vec_meta_key(&self.name, field);
         let mut wtxn = self.backend.begin_write()?;
 
-        if wtxn.get(META_VECTOR_TABLE, meta_key.as_bytes())?.is_none() {
+        // Another index stored under the same key is not this one to drop.
+        if !matches!(
+            meta_slot(
+                wtxn.get(META_VECTOR_TABLE, meta_key.as_bytes())?,
+                &self.name,
+                &[field],
+                |v| Ok(postcard::from_bytes::<VectorDef>(v)?),
+            )?,
+            MetaSlot::Own(_)
+        ) {
             return Err(TalaDbError::VectorIndexNotFound(format!(
                 "{}::{}",
                 self.name, field

@@ -267,6 +267,19 @@ mod tests {
         // Other storage errors do not match, so they never trigger a reopen.
         let other = TalaDbError::from(redb::StorageError::Corrupted("bad page".into()));
         assert!(!other.to_string().contains("I/O error"), "{other}");
+        // Errors that quote caller input can contain the text, but never at the
+        // start, which is why the worker's pattern is anchored (v0.13.4 M1-F).
+        for quoting in [
+            TalaDbError::IndexNotFound("c::storage error: I/O error".into()),
+            TalaDbError::InvalidFilter(r#"{"x":"storage error: Previous I/O error"}"#.into()),
+            TalaDbError::DuplicateId("storage error: I/O error".into()),
+            TalaDbError::InvalidDocumentId("storage error: I/O error".into()),
+        ] {
+            assert!(
+                !quoting.to_string().starts_with("storage error:"),
+                "{quoting}"
+            );
+        }
     }
 
     /// The whole point of the split: a storage failure must still hand back the

@@ -327,3 +327,169 @@ fn creating_a_vector_index_over_a_stale_table_from_an_older_release_rebuilds_it(
     let status = a.vector_index_status("v").unwrap();
     assert_eq!(status.total_vectors, 2, "{status:?}");
 }
+
+// ---------------------------------------------------------------------------
+// v0.13.4 M1-F: index keys shared by two different indexes.
+//
+// `"{collection}::{field}"` is not one-to-one: collection `b` with field `:x`
+// and collection `b:` with field `x` both use `"b:::x"`, for every index kind;
+// so do compound fields `["x:", "y"]` and `["x", ":y"]` of one collection.
+// Before M1-F, reaching the other index's key through valid calls on `b`
+// dropped `b:`'s index (and `b:` then answered `count` with 0 rows for a
+// matching document until reopen), "created" an index that did not exist, and
+// rebuilt `b:`'s HNSW graph. An index must only ever act on its own key.
+// ---------------------------------------------------------------------------
+
+fn tagged(tag: &str, x: i64) -> Vec<(String, Value)> {
+    vec![
+        ("tag".into(), Value::Str(tag.into())),
+        ("x".into(), Value::Int(x)),
+        ("y".into(), Value::Int(x)),
+        ("t".into(), Value::Str(format!("hello {tag}"))),
+    ]
+}
+
+/// `b:` with every index kind and two documents; `b` with none.
+fn b_colon_with_every_index_kind() -> Database {
+    let db = Database::open_in_memory().unwrap();
+    let bc = db.collection("b:").unwrap();
+    bc.create_index("x").unwrap();
+    bc.create_fts_index("t").unwrap();
+    bc.create_compound_index(&["x", "y"]).unwrap();
+    bc.create_vector_index_with_options("v", 3, Some(VectorMetric::Euclidean), hnsw())
+        .unwrap();
+    for (tag, x, v) in [("bc-1", 1, [1.0, 0.0, 0.0]), ("bc-2", 2, [0.0, 0.0, 1.0])] {
+        let mut d = tagged(tag, x);
+        d.push(("v".into(), vec_val(&v)));
+        bc.insert(d).unwrap();
+    }
+    db
+}
+
+fn assert_b_colon_intact(db: &Database) {
+    let bc = db.collection("b:").unwrap();
+    let li = bc.list_indexes().unwrap();
+    assert_eq!(li.btree, ["x"]);
+    assert_eq!(li.fts, ["t"]);
+    assert_eq!(li.vector, ["v"]);
+    assert_eq!(bc.count(Filter::Eq("x".into(), Value::Int(1))).unwrap(), 1);
+    assert_eq!(
+        bc.find(Filter::Eq("x".into(), Value::Int(1)))
+            .unwrap()
+            .len(),
+        1
+    );
+    for mode in [VectorSearchMode::Exact, VectorSearchMode::Auto] {
+        assert_eq!(tags(&bc, &[0.0, 0.0, 1.0], mode), ["bc-2", "bc-1"]);
+    }
+    assert_eq!(bc.vector_index_status("v").unwrap().state, "ready");
+}
+
+#[test]
+fn dropping_through_a_shared_key_never_drops_the_other_collections_index() {
+    let db = b_colon_with_every_index_kind();
+    let b = db.collection("b").unwrap();
+    assert_eq!(b.drop_index(":x").unwrap_err().code(), "IndexNotFound");
+    assert_eq!(b.drop_fts_index(":t").unwrap_err().code(), "IndexNotFound");
+    assert_eq!(
+        b.drop_compound_index(&[":x", "y"]).unwrap_err().code(),
+        "IndexNotFound"
+    );
+    assert_eq!(
+        b.drop_vector_index(":v").unwrap_err().code(),
+        "VectorIndexNotFound"
+    );
+    assert_b_colon_intact(&db);
+}
+
+#[test]
+fn creating_on_a_shared_key_is_refused_instead_of_silently_doing_nothing() {
+    let db = b_colon_with_every_index_kind();
+    let b = db.collection("b").unwrap();
+    for err in [
+        b.create_index(":x").unwrap_err(),
+        b.create_fts_index(":t").unwrap_err(),
+        b.create_compound_index(&[":x", "y"]).unwrap_err(),
+        b.create_vector_index_with_options(":v", 3, Some(VectorMetric::Euclidean), hnsw())
+            .unwrap_err(),
+    ] {
+        assert_eq!(err.code(), "InvalidOperation", "{err}");
+        assert!(err.to_string().contains("\"b:\""), "{err}");
+    }
+    let li = b.list_indexes().unwrap();
+    assert!(li.btree.is_empty() && li.fts.is_empty() && li.vector.is_empty());
+    assert_b_colon_intact(&db);
+
+    // The reverse order is refused too: `b` owns the key first.
+    let db = Database::open_in_memory().unwrap();
+    let b = db.collection("b").unwrap();
+    b.create_vector_index_with_options(":v", 3, Some(VectorMetric::Euclidean), hnsw())
+        .unwrap();
+    let err = db
+        .collection("b:")
+        .unwrap()
+        .create_vector_index_with_options("v", 3, Some(VectorMetric::Euclidean), hnsw())
+        .unwrap_err();
+    assert_eq!(err.code(), "InvalidOperation", "{err}");
+    assert_eq!(b.list_indexes().unwrap().vector, [":v"]);
+}
+
+#[test]
+fn vector_operations_through_a_shared_key_never_reach_the_other_index() {
+    let db = b_colon_with_every_index_kind();
+    let b = db.collection("b").unwrap();
+    let not_found = |r: Result<(), taladb::TalaDbError>| {
+        assert_eq!(r.unwrap_err().code(), "VectorIndexNotFound");
+    };
+    not_found(b.rebuild_vector_index(":v", None));
+    not_found(b.upgrade_vector_index(":v"));
+    not_found(b.vector_index_status(":v").map(|_| ()));
+    not_found(b.begin_vector_build(":v", None).map(|_| ()));
+    not_found(
+        b.search_vectors(
+            ":v",
+            &[0.0, 0.0, 1.0],
+            5,
+            None,
+            &VectorQueryOptions::default(),
+        )
+        .map(|_| ()),
+    );
+    assert_b_colon_intact(&db);
+}
+
+#[test]
+fn compound_field_lists_sharing_a_key_within_one_collection_stay_apart() {
+    let db = Database::open_in_memory().unwrap();
+    let c = db.collection("c").unwrap();
+    c.create_compound_index(&["x:", "y"]).unwrap();
+    // ["x", ":y"] has the same key; it is neither created nor droppable.
+    assert_eq!(
+        c.create_compound_index(&["x", ":y"]).unwrap_err().code(),
+        "InvalidOperation"
+    );
+    assert_eq!(
+        c.drop_compound_index(&["x", ":y"]).unwrap_err().code(),
+        "IndexNotFound"
+    );
+    c.drop_compound_index(&["x:", "y"]).unwrap();
+}
+
+#[test]
+fn own_indexes_stay_idempotent_and_droppable() {
+    let db = b_colon_with_every_index_kind();
+    let bc = db.collection("b:").unwrap();
+    bc.create_index("x").unwrap();
+    bc.create_fts_index("t").unwrap();
+    bc.create_compound_index(&["x", "y"]).unwrap();
+    bc.create_vector_index_with_options("v", 3, Some(VectorMetric::Euclidean), None)
+        .unwrap();
+    assert_b_colon_intact(&db);
+    bc.drop_index("x").unwrap();
+    bc.drop_fts_index("t").unwrap();
+    bc.drop_compound_index(&["x", "y"]).unwrap();
+    bc.drop_vector_index("v").unwrap();
+    let li = bc.list_indexes().unwrap();
+    assert!(li.btree.is_empty() && li.fts.is_empty() && li.vector.is_empty());
+    assert_eq!(bc.count(Filter::Eq("x".into(), Value::Int(1))).unwrap(), 1);
+}
