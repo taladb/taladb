@@ -7,11 +7,19 @@
 import { adaptiveConfigJson } from './cache-config.js';
 
 let wasmReady;
-function loadWasm() { return wasmReady ??= (async () => {
-  const wasm = await import(/* @vite-ignore */ '../pkg/taladb_web.js');
-  await wasm.default();
-  return wasm;
-})(); }
+function loadWasm() {
+  wasmReady ??= (async () => {
+    const wasm = await import(/* @vite-ignore */ '../pkg/taladb_web.js');
+    await wasm.default();
+    return wasm;
+  })().catch(e => {
+    // Do not cache a failed load (for example a 404 after a deploy), so a
+    // later takeover can try again.
+    wasmReady = undefined;
+    throw e;
+  });
+  return wasmReady;
+}
 let db = null;
 let WorkerDB = null;
 let activeDbName = null;
@@ -32,6 +40,14 @@ let flushMs = 500;
 let dirty = false;
 let flushTimer = null;
 let storageError = null;
+let passphrase = null;
+// Takeover recovery (B-02): the last failed takeover, and its bounded retry.
+let takeoverError = null;
+let takeoverTimer = null;
+let takeoverFailures = 0;
+let takeoverGaveUp = false;
+let takeoverRetryMs = 100;
+const MAX_TAKEOVER_RETRIES = 5;
 let queue = Promise.resolve();
 let queued = 0;
 let sequence = 0;
@@ -55,6 +71,14 @@ function rejectPending(message) {
   for (const p of pending.values()) { clearTimeout(p.timer); p.reject(new Error(message)); }
   pending.clear();
 }
+// redb latches its file after a failed write or flush: every later call fails
+// with "Previous I/O error" until the database is closed and reopened. The
+// engine's error text reaches JavaScript unchanged (core error.rs; the strings
+// are pinned by core tests), so only these two storage failures match.
+const STORAGE_IO_FAILURE = /storage error: (?:Previous )?I\/O error/;
+function isStorageIoFailure(error) {
+  return STORAGE_IO_FAILURE.test(String(error?.message ?? error));
+}
 function announce() {
   channel?.postMessage({ type: 'taladb:owner', epoch, encrypted });
 }
@@ -63,15 +87,21 @@ function remote(op, args) {
   // This worker holds the lock but has not opened storage yet. No one else can
   // answer, so waiting would only stall the queued takeover behind the timeout.
   if (takingOver) return Promise.reject(new Error('TalaDB storage owner changed; request was not executed'));
+  // This tab's takeover failed and no other tab has announced since: there is
+  // no owner to send to, so fail at once with the real cause.
+  if (takeoverError !== null) return Promise.reject(new Error(`TalaDB storage owner is unavailable; request was not executed. Takeover failed: ${takeoverError}`));
   if (pending.size >= MAX_PENDING) return Promise.reject(new Error('TalaDB remote request queue is full'));
   const id = ++sequence;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error('TalaDB owner response timed out; mutation outcome is unknown. Do not blindly retry non-idempotent writes.'));
+      reject(new Error(op === 'hello'
+        ? 'TalaDB storage owner did not answer the connection handshake'
+        : 'TalaDB owner response timed out; mutation outcome is unknown. Do not blindly retry non-idempotent writes.'));
     }, 30000);
-    pending.set(id, { resolve, reject, timer });
-    try { channel.postMessage({ type: 'taladb:request', client: clientId, id, epoch: ownerEpoch, op, args }); }
+    const message = { type: 'taladb:request', client: clientId, id, epoch: ownerEpoch, op, args };
+    pending.set(id, { resolve, reject, timer, op, message });
+    try { channel.postMessage(message); }
     catch (error) { pending.delete(id); clearTimeout(timer); reject(error); }
   });
 }
@@ -81,13 +111,30 @@ function connectChannel() {
   channel.onmessage = ({ data }) => {
     if (!data || typeof data !== 'object') return;
     if (data.type === 'taladb:owner' && !owner) {
-      if (ownerEpoch && ownerEpoch !== data.epoch) rejectPending('TalaDB storage owner changed; outstanding mutation outcomes are unknown');
+      const changed = ownerEpoch && ownerEpoch !== data.epoch;
       ownerEpoch = data.epoch;
+      takeoverError = null;
+      // A tab that gave up its takeover rejoins the queue for the next one.
+      if (takeoverGaveUp) { takeoverGaveUp = false; takeoverFailures = 0; requestTakeover(); }
+      for (const [id, p] of pending) {
+        if (p.op === 'hello') {
+          // The handshake is read-only, so it is safe to send again. The owner
+          // may have dropped it while it was still opening (B-01).
+          p.message.epoch = data.epoch;
+          channel.postMessage(p.message);
+        } else if (changed) {
+          pending.delete(id); clearTimeout(p.timer);
+          p.reject(new Error('TalaDB storage owner changed; outstanding mutation outcomes are unknown'));
+        }
+      }
       return;
     }
     if (data.type === 'taladb:response' && data.client === clientId) {
       const p = pending.get(data.id);
       if (!p) return;
+      // A handshake answered by an owner that has since been replaced: wait for
+      // the answer to the copy sent to the current owner.
+      if (p.op === 'hello' && data.result && ownerEpoch && data.result.epoch !== ownerEpoch) return;
       pending.delete(data.id); clearTimeout(p.timer);
       if (data.error) p.reject(new Error(data.error)); else p.resolve(data.result);
       return;
@@ -167,7 +214,40 @@ function scheduleFlush() {
   }, flushMs);
 }
 async function executeOwned(op, args) {
-  if (!owner || !db) throw new Error('TalaDB storage owner is unavailable');
+  if (!owner) throw new Error('TalaDB storage owner is unavailable');
+  if (!db) {
+    // A storage failure closed the database and the reopen failed (B-03).
+    if (op === 'capabilities') return { storage: backend, durableWrites: immediate, maxSnapshotBytes: null,
+      storageError, hnsw: true, owner: true };
+    if (backend !== 'opfs' || storageError === null) throw new Error('TalaDB storage owner is unavailable');
+    await reopenStorage().catch(e => {
+      throw new Error(`TalaDB storage is unavailable after an I/O failure; reopening failed and the request was not executed: ${e.message ?? e}`);
+    });
+  }
+  try {
+    return await executeOwnedOpen(op, args);
+  } catch (e) {
+    if (backend !== 'opfs' || !isStorageIoFailure(e)) throw e;
+    // The engine refuses all further I/O after this. Reopen at the last
+    // durable state; the failed operation is reported, never replayed.
+    const cause = String(e.message ?? e);
+    storageError = cause;
+    const reopen = await reopenStorage().then(() => 'The database was reopened at its last durable state.',
+      r => `Reopening the database failed: ${r.message ?? r}`);
+    throw new Error(`TalaDB storage I/O failed; the operation's outcome is unknown and it was not retried. ${reopen} Cause: ${cause}`);
+  }
+}
+// Close the failed handles, then open the same file again under the lock this
+// worker still holds. Owner stays true throughout, so other tabs' requests
+// queue here and are fenced by the new epoch instead of being dropped.
+async function reopenStorage() {
+  closeStorage();
+  // Encrypted databases are single-tab, so only an encrypted init owner
+  // reopens with its passphrase; a takeover owner opened with none.
+  try { await openOwner(encrypted ? passphrase : null, { reopen: true }); }
+  catch (e) { storageError = String(e.message ?? e); throw e; }
+}
+async function executeOwnedOpen(op, args) {
   if (op === 'hello') return { epoch, encrypted, config: activeConfigJson };
   if (op === 'capabilities') return { storage: backend, durableWrites: immediate,
     maxSnapshotBytes: backend === 'indexeddb' ? MAX_SNAPSHOT_BYTES : null, storageError,
@@ -188,7 +268,7 @@ async function executeOwned(op, args) {
   }
   return result;
 }
-async function openOwner(passphrase) {
+async function openOwner(passphrase, { reopen = false } = {}) {
   WorkerDB = (await loadWasm()).WorkerDB;
   const durability = JSON.parse(activeConfigJson ?? '{}').durability ?? {};
   const effectiveConfigJson = adaptiveConfigJson(activeConfigJson, navigator.deviceMemory);
@@ -198,7 +278,9 @@ async function openOwner(passphrase) {
   // Fall back only when the API is absent. Permission, quota, and handle
   // errors must not silently select a different (possibly empty) database.
   const root = await navigator.storage?.getDirectory?.();
-  const file = root ? await root.getFileHandle(`taladb_${activeDbName}.redb`, { create: true }) : null;
+  // A reopen after an I/O failure must find the existing file, never create
+  // an empty database in its place.
+  const file = root ? await root.getFileHandle(`taladb_${activeDbName}.redb`, { create: !reopen }) : null;
   if (file?.createSyncAccessHandle) syncHandle = await file.createSyncAccessHandle();
   if (syncHandle) {
     try {
@@ -216,13 +298,51 @@ async function openOwner(passphrase) {
   db.setDurability(!immediate);
   owner = true; epoch = `${clientId}-${++sequence}`; ownerEpoch = epoch;
   storageError = null; dirty = false;
-  announce();
+  // After a reopen, announce once the failed request's reply has been posted,
+  // so a remote caller sees the I/O error rather than only an owner change.
+  if (reopen) setTimeout(announce, 0); else announce();
 }
-function disposeOwner() {
-  owner = false;
+function closeStorage() {
   // Rust must drop its database while the OPFS handle is still usable.
   db?.free(); db = null;
   syncHandle?.close(); syncHandle = null;
+}
+function disposeOwner() {
+  owner = false;
+  closeStorage();
+}
+// Canonical JSON with sorted object keys, so tabs whose configs differ only
+// in key order are treated as the same configuration (B-14).
+function canonicalConfig(json) {
+  if (json === null || json === undefined) return null;
+  try {
+    return JSON.stringify(JSON.parse(json), (_, v) => (v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]])) : v));
+  } catch { return json; }
+}
+// Wait for the ownership lock. When this tab gets it, the previous owner is
+// gone and this tab opens storage. No speculative writes are replayed.
+function requestTakeover() {
+  if (closed) return;
+  lockAbort = new AbortController();
+  navigator.locks.request(`taladb:taladb_${activeDbName}.redb`, { signal: lockAbort.signal }, async () => {
+    takingOver = true;
+    rejectPending('TalaDB owner changed; outstanding mutation outcomes are unknown');
+    if (closed) return;
+    try { await enqueue(() => openOwner(null)); } finally { takingOver = false; }
+    takeoverError = null; takeoverFailures = 0;
+    const held = new Promise(r => { releaseLock = r; });
+    if (closed) releaseLock();
+    await held; disposeOwner();
+  }).catch(e => {
+    if (closed) return;
+    // The lock is released, so another waiting tab can try. Report the cause
+    // to callers at once, and retry with bounded backoff (B-02).
+    takeoverError = String(e.message ?? e);
+    if (takeoverFailures >= MAX_TAKEOVER_RETRIES) { takeoverGaveUp = true; return; }
+    const delay = takeoverRetryMs * 2 ** takeoverFailures++;
+    takeoverTimer = setTimeout(() => { takeoverTimer = null; requestTakeover(); }, delay);
+  });
 }
 async function init(args) {
   if (activeDbName !== null) throw new Error('TalaDB worker is already initialized');
@@ -232,13 +352,14 @@ async function init(args) {
   if (!navigator.locks?.request) throw new Error('TalaDB persistent storage requires Web Locks for safe ownership');
   activeDbName = args.dbName; activeConfigJson = args.configJson ?? null;
   encrypted = typeof args.passphrase === 'string' && args.passphrase.length > 0;
+  passphrase = args.passphrase ?? null;
   connectChannel();
   let acquired = false;
   await new Promise((resolve, reject) => {
     navigator.locks.request(`taladb:taladb_${activeDbName}.redb`, { ifAvailable: true }, async lock => {
       if (!lock) { resolve(); return; }
       try {
-        await openOwner(args.passphrase ?? null);
+        await openOwner(passphrase);
         acquired = true;
         const held = new Promise(r => { releaseLock = r; });
         resolve(); await held;
@@ -252,18 +373,8 @@ async function init(args) {
   const hello = await remote('hello', {});
   ownerEpoch = hello.epoch;
   if (hello.encrypted) throw new Error('Encrypted TalaDB databases are single-tab');
-  if (hello.config !== activeConfigJson) throw new Error('TalaDB tabs must use the same database configuration');
-  lockAbort = new AbortController();
-  // Keep the ownership request pending. No speculative writes are replayed.
-  navigator.locks.request(`taladb:taladb_${activeDbName}.redb`, { signal: lockAbort.signal }, async () => {
-    takingOver = true;
-    rejectPending('TalaDB owner changed; outstanding mutation outcomes are unknown');
-    if (closed) return;
-    try { await enqueue(() => openOwner(null)); } finally { takingOver = false; }
-    const held = new Promise(r => { releaseLock = r; });
-    if (closed) releaseLock();
-    await held; disposeOwner();
-  }).catch(e => { if (!closed) storageError = String(e.message ?? e); });
+  if (canonicalConfig(hello.config) !== canonicalConfig(activeConfigJson)) throw new Error('TalaDB tabs must use the same database configuration');
+  requestTakeover();
   return null;
 }
 async function dispatch(op, args) {
@@ -272,9 +383,9 @@ async function dispatch(op, args) {
   if (op === 'isPrimary') return owner;
   if (op === 'close') {
     let failure;
-    try { if (owner) { db.flush(); await flushSnapshot(); } }
+    try { if (owner && db) { db.flush(); await flushSnapshot(); } }
     catch (e) { failure = e; }
-    closed = true; clearTimeout(flushTimer); lockAbort?.abort();
+    closed = true; clearTimeout(flushTimer); clearTimeout(takeoverTimer); takeoverTimer = null; lockAbort?.abort();
     rejectPending('TalaDB database closed; outstanding mutation outcomes are unknown');
     channel?.close(); channel = null;
     if (releaseLock) { releaseLock(); releaseLock = null; }

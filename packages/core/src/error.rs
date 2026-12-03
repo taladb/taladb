@@ -233,6 +233,42 @@ mod tests {
     use super::*;
     use std::error::Error;
 
+    /// The browser worker recognises a storage failure that redb has latched
+    /// (`STORAGE_IO_FAILURE` in `bindings/web/worker/taladb.worker.js`) by this
+    /// text, which reaches JavaScript unchanged, and reopens the database. If a
+    /// redb upgrade changes it, update the worker's pattern with it
+    /// (v0.13.4 M1 / B-03).
+    #[test]
+    fn io_failure_text_matched_by_the_browser_worker_is_stable() {
+        let io = || redb::StorageError::Io(std::io::Error::other("opfs write: QuotaExceededError"));
+        let cases = [
+            (
+                TalaDbError::from(io()),
+                "storage error: I/O error: opfs write",
+            ),
+            (
+                TalaDbError::from(redb::CommitError::Storage(io())),
+                "storage error: I/O error: opfs write",
+            ),
+            (
+                TalaDbError::from(redb::StorageError::PreviousIo),
+                "storage error: Previous I/O error",
+            ),
+            (
+                TalaDbError::from(redb::TransactionError::Storage(
+                    redb::StorageError::PreviousIo,
+                )),
+                "storage error: Previous I/O error",
+            ),
+        ];
+        for (err, prefix) in cases {
+            assert!(err.to_string().starts_with(prefix), "{err}");
+        }
+        // Other storage errors do not match, so they never trigger a reopen.
+        let other = TalaDbError::from(redb::StorageError::Corrupted("bad page".into()));
+        assert!(!other.to_string().contains("I/O error"), "{other}");
+    }
+
     /// The whole point of the split: a storage failure must still hand back the
     /// originating error, not just a sentence about it.
     #[test]
