@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.13.4 — Unreleased
+
+A reliability release. These notes cover storage reliability and recovery so far.
+
+### Fixes
+
+- **Browser: a tab that opens while another tab is still opening no longer hangs.** When several tabs opened at once, for example when the browser restored a session, every tab after the first waited 30 seconds and then failed with "TalaDB owner response timed out; mutation outcome is unknown". The connection handshake is read-only, so a waiting tab now sends it again when the owner announces itself, and joins as soon as the owner is ready. If the owner changes during the handshake, it is sent to the new owner. Mutations are still never re-sent.
+- **Browser: a failed takeover no longer leaves the tab unusable.** When the owner tab closed and the surviving tab could not open storage (for example because its Wasm file could not be loaded after a deploy), every later call waited 30 seconds and failed with a timeout, until the page was reloaded. Calls now fail at once with the cause and "request was not executed". A failed Wasm load is no longer cached, and the tab retries the takeover up to five times with increasing delays (0.1 s to 1.6 s). It stops retrying after that, and joins the queue again when another tab becomes the owner. Closing the database cancels a pending retry.
+- **Browser: an OPFS write or flush error no longer disables the database until reload.** After one failed write or flush (for example `QuotaExceededError`), the storage engine refused every later operation in every tab. The failed operation is now reported with the storage error and "outcome is unknown", and the owner reopens the file under the lock it already holds, at the last durable state. Later operations work again, and other tabs continue with the reopened database. The failed operation is not retried. If the file cannot be reopened, every call reports why and `storageInfo().storageError` shows it; an empty database is never created in its place. Other errors, such as a duplicate ID, do not reopen the database.
+- **Browser: an OPFS write that writes fewer bytes than requested is an error.** The byte count returned by the OPFS write call was ignored. A short or invalid count is now an I/O error, as it already was for reads.
+- **Browser: tabs with the same configuration in a different key order can share a database.** The configuration was compared as text, so `{"a":1,"b":2}` and `{"b":2,"a":1}` were refused as different. Configurations are now compared with their keys sorted. Different settings are still refused.
+- **Table names are no longer held for the life of the process.** Every table name was kept in a process-wide set of at most 4096 names. Each HNSW build creates a new graph table name, so after about 4,000 rebuilds (`rebuild_hnsw_indexes`, `rebuildVectorIndexes`, recreating vector indexes, or staged builds) every database in the process failed to create any table: "exceeded 4096 interned table names". Restoring a snapshot with thousands of tables did the same in one call. Table names are now used only for the operation that needs them; the limit is gone. Table names and the storage format are unchanged.
+- **Index metadata no longer leaks between a collection and one whose name adds a trailing `:`.** Collection `b` read the index definitions of collection `b:` as its own. A vector index on `b:` made valid writes to `b` fail with a dimension mismatch, `listIndexes` on `b` listed `b:`'s indexes, and `rebuild_hnsw_indexes` failed. Each collection now reads only its own definitions. Collection names ending in `:` stay valid, and stored keys are unchanged. Because 0.13.3 also kept index data for those borrowed definitions under the other collection's name, creating an index now rebuilds its tables from scratch instead of adding to any that exist, so leftover entries from 0.13.3 never appear in results.
+- **`close()` reports a failure to save batched writes.** With `flush_every_write: false` (`set_durability(true)` in Rust), writes are made durable only by `flush()` or `close()`. `close()` relied on the storage engine's own final commit, which discards a failure, so it returned success while the writes were lost (for example on a full disk). `close()` now flushes first and returns the storage error. The database is closed either way, and calling `close()` again returns success. Default durability is unchanged, and so is `close()` when every write is already durable. Rust `Database::close` and Node `close()` return the error; the C FFI `taladb_close` records it in `taladb_last_error`. The browser worker already flushed before closing and is unchanged.
+- **A corrupt HNSW graph no longer panics on insert.** A stored graph node with fewer layers than a link to it (possible only in a damaged file or a crafted snapshot) caused an index-out-of-bounds panic when a vector was added next to it. The insert now fails with an error.
+- **Dropping a vector index reports a storage failure.** A storage error while removing the index's legacy HNSW settings was ignored, which could leave those settings behind. The drop now fails and changes nothing.
+- **Legacy (redb 2) file migration keeps every backup.** Migrating a file overwrote an existing `.v2.bak` copy, and the new copy was not synced before the original was rewritten. A new backup is now written to the first free name (`.v2.bak`, then `.v2.bak.1`, and so on), synced, and given the original's permissions.
+
+### Behavior changes
+
+- `close()` can now return an error under eventual durability (`flush_every_write: false`), when the final flush fails. Code that ignored `close()` results is unaffected; code that treats an error as "still open" should note that the database is closed regardless.
+- Browser: after an OPFS I/O failure, the owner's epoch changes, so requests sent by other tabs under the old epoch are refused as "not executed", and their outstanding requests report an unknown outcome, as for any other change of owner.
+- Browser: a non-owner tab whose takeover failed rejects calls at once instead of after the 30-second timeout.
+
+### Documentation
+
+- The web guide describes storage eviction, the difference between crash recovery and eviction, the limits of `navigator.storage.persist()`, and keeping a backup.
+- The web guide explains why a write with an unknown outcome must not be retried blindly, and how a stable application-chosen `_id` makes an insert safe to retry.
+- Corrected: `storageInfo()` reports `hnsw: true`; the raw snapshot example uses `TalaDBWasm.openInMemory()` (there is no `TalaDbWeb.open()`, and the raw handle cannot open an `openDB()` database); the IndexedDB fallback limit is 32 MiB, not "about 50 MB"; `flush_every_write: false` maps to redb `Durability::None`, not `Eventual`; and an OPFS file can grow until `flush()` under eventual durability.
+
 ## 0.13.3 — 2026-11-21
 
 A React Native iOS hotfix. In 0.13.2 (and in every release checked back to 0.12.0), `@taladb/react-native` could not be installed or built in an iOS app. Android, the core engine and every other binding are unchanged.

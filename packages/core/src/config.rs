@@ -40,9 +40,11 @@ use crate::error::TalaDbError;
 pub struct DurabilityConfig {
     /// When `true` (default), every write commit is fsync'd immediately (redb
     /// `Immediate` durability) — a crash never loses an acknowledged write. When
-    /// `false`, commits are batched (redb `Eventual`) for higher write
-    /// throughput; call `db.flush()` to force a durable sync. Applies to
-    /// file-backed (Node) and OPFS (browser) storage; in-memory ignores it.
+    /// `false`, commits are not synced (redb `Durability::None`) for higher
+    /// write throughput: they become durable only on `db.flush()` or `close()`,
+    /// a crash loses writes since the last flush, and freed space is not reused
+    /// until a flush, so the file grows during long unflushed bursts. Applies
+    /// to file-backed (Node) and OPFS (browser) storage; in-memory ignores it.
     #[serde(default = "default_true")]
     pub flush_every_write: bool,
     /// Browser IndexedDB-fallback snapshot debounce, in milliseconds. `None`
