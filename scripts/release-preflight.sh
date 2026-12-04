@@ -2,18 +2,17 @@
 # Check everything a release publishes, before anything is published.
 #
 # release.yml runs this in `release-artifacts`, which every publishing job
-# depends on, and again in `publish-npm` before its first `pnpm publish`. A
-# missing or mislabeled build artifact, a version that differs from the tag, an
+# depends on. A missing or mislabeled build artifact, a version that differs from the tag, an
 # unrewritten `workspace:*` reference or an incomplete package then stops the
 # release while nothing is on crates.io, npm or GitHub yet. It cannot make the
 # release atomic: a registry or network failure part-way through publishing
 # still leaves it part-published, and a re-run completes it (each publish step
 # skips what is already there).
 #
-# Usage: scripts/release-preflight.sh <version> [--no-install]
+# Usage: scripts/release-preflight.sh <version> [--no-install] [--pack-dir <dir>]
 #
 # Run from the repository root after `pnpm install`, with the release's build
-# artifacts staged where publish-npm stages them:
+# artifacts staged where release-artifacts stages them:
 #   packages/bindings/web/pkg/                                 release-wasm (extracted)
 #   packages/bindings/node/taladb-node.*.node                  taladb-node-*
 #   packages/bindings/react-native/ios/TalaDBFfi.xcframework   release-rn-ios
@@ -21,16 +20,31 @@
 #   packages/clients/taladb/dist, packages/clients/react/dist  release-taladb(-react)
 # and, when RELEASE_ASSETS names a directory, the GitHub release assets in it.
 #
-# Each package is packed with `pnpm pack` — what `pnpm publish` uploads, with
-# `workspace:*` rewritten — and the tarball itself is checked. Unless
-# --no-install, the packed taladb, @taladb/node, @taladb/web and @taladb/react
-# are installed into an empty project outside the repository and loaded.
-# Needs: node, pnpm, npm, tar, file, python3.
+# Each package is packed with `pnpm pack`, which rewrites `workspace:*` to this
+# version, and the tarball itself is checked. Unless --no-install, the packed
+# taladb, @taladb/node, @taladb/web and @taladb/react are installed into an
+# empty project outside the repository and loaded.
+#
+# With --pack-dir, and only when every check passed, the five checked tarballs
+# are copied into <dir> with a SHA256SUMS file. publish-npm publishes exactly
+# those files (scripts/npm-publish.sh), so what npm receives is what was
+# checked here, byte for byte: nothing is packed or built again.
+# Needs: node, pnpm, npm, tar, file, python3, sha256sum or shasum.
 set -euo pipefail
 
-version="${1:?usage: scripts/release-preflight.sh <version> [--no-install]}"
+usage="usage: scripts/release-preflight.sh <version> [--no-install] [--pack-dir <dir>]"
+version="${1:?$usage}"
+shift
 install=1
-[[ "${2:-}" == "--no-install" ]] && install=0
+pack_dir=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-install) install=0 ;;
+    --pack-dir) pack_dir="${2:?$usage}"; shift ;;
+    *) echo "$usage" >&2; exit 2 ;;
+  esac
+  shift
+done
 
 root="$(pwd)"
 [[ -f "$root/pnpm-workspace.yaml" ]] || { echo "::error::run from the repository root"; exit 2; }
@@ -54,6 +68,9 @@ pkg=packages/bindings/web/pkg
 need_file "$pkg/taladb_web_bg.wasm"
 need_file "$pkg/taladb_web.js"
 need_file "$pkg/taladb_web.d.ts"
+# wasm-pack records the crate version here; without it the build cannot be
+# tied to this release.
+need_file "$pkg/package.json"
 need_file packages/bindings/web/worker/taladb.worker.js
 if [[ -s "$pkg/taladb_web_bg.wasm" ]]; then
   magic="$(head -c 4 "$pkg/taladb_web_bg.wasm" | od -An -tx1 | tr -d ' \n')"
@@ -130,8 +147,69 @@ done
 extra="$(find "$jni" -type f ! -path '*/arm64-v8a/libtaladb_ffi.so' ! -path '*/armeabi-v7a/libtaladb_ffi.so' ! -path '*/x86_64/libtaladb_ffi.so' 2>/dev/null || true)"
 [[ -z "$extra" ]] || fail "unexpected files in $jni: $extra"
 
-echo "== pack (pnpm pack: what pnpm publish uploads)"
+echo "== C header and FFI ABI version"
+# Every shipped copy of taladb.h must be the generated header (CI checks that
+# against the Rust source with gen-header.sh --check), its ABI version must be
+# the library's, and every native library must export taladb_ffi_abi_version.
+python3 - "$version" <<'PY' || status=1
+import glob, os, re, sys, zipfile
+version = sys.argv[1]
+ok = True
+def err(msg):
+    global ok
+    ok = False
+    print(f"::error::{msg}")
+
+canon_path = "packages/bindings/ffi/include/taladb.h"
+canon = open(canon_path, "rb").read()
+modmap = open("packages/bindings/ffi/include/module.modulemap", "rb").read()
+h = re.search(rb"#define TALADB_FFI_ABI_VERSION (\d+)", canon)
+r = re.search(r"pub const TALADB_FFI_ABI_VERSION: u32 = (\d+);", open("packages/bindings/ffi/src/lib.rs").read())
+if not h or not r or h.group(1).decode() != r.group(1):
+    err(f"{canon_path} declares ABI {h and h.group(1).decode()}, the library {r and r.group(1)}")
+else:
+    print(f"ok   FFI ABI version {r.group(1)} (header and library agree)")
+
+copies = {"packages/bindings/react-native/cpp/taladb.h": open("packages/bindings/react-native/cpp/taladb.h", "rb").read()}
+for p in glob.glob("packages/bindings/react-native/ios/TalaDBFfi.xcframework/*/Headers/taladb.h"):
+    copies[p] = open(p, "rb").read()
+assets = os.environ.get("RELEASE_ASSETS")
+if assets:
+    for name, want in ((f"taladb-ffi-android-{version}.zip", {"include/taladb.h"}),
+                       (f"TalaDBFFI-{version}.xcframework.zip", {"Headers/taladb.h", "Headers/module.modulemap"})):
+        path = os.path.join(assets, name)
+        if not os.path.isfile(path):
+            continue  # reported as missing below
+        with zipfile.ZipFile(path) as z:
+            found = [n for n in z.namelist() if any(n.endswith("/" + w) for w in want)]
+            if not any(n.endswith("taladb.h") for n in found):
+                err(f"{name} carries no taladb.h")
+            for n in found:
+                data = z.read(n)
+                if n.endswith("module.modulemap"):
+                    if data != modmap:
+                        err(f"{name}:{n} differs from packages/bindings/ffi/include/module.modulemap")
+                else:
+                    copies[f"{name}:{n}"] = data
+for p, data in sorted(copies.items()):
+    if data != canon:
+        err(f"{p} differs from {canon_path}")
+if ok:
+    print(f"ok   {len(copies)} shipped copies of taladb.h match {canon_path}")
+
+libs = glob.glob("packages/bindings/react-native/android/src/main/jniLibs/*/libtaladb_ffi.so") + \
+       glob.glob("packages/bindings/react-native/ios/TalaDBFfi.xcframework/*/libtaladb_ffi.a")
+for p in libs:
+    if b"taladb_ffi_abi_version" not in open(p, "rb").read():
+        err(f"{p} does not export taladb_ffi_abi_version")
+if libs and ok:
+    print(f"ok   {len(libs)} native libraries export taladb_ffi_abi_version")
+sys.exit(0 if ok else 1)
+PY
+
+echo "== pack (pnpm pack: the tarballs publish-npm uploads)"
 packages=(packages/bindings/web packages/bindings/node packages/bindings/react-native packages/clients/react packages/clients/taladb)
+packed=()
 for dir in "${packages[@]}"; do
   name="$(node -p "require('./$dir/package.json').name")"
   if ! tgz="$(cd "$dir" && pnpm pack --pack-destination "$work" 2>&1 | tail -n 1)"; then
@@ -139,6 +217,7 @@ for dir in "${packages[@]}"; do
   fi
   tgz="$work/$(basename "$tgz")"
   [[ -f "$tgz" ]] || { fail "pnpm pack wrote no tarball for $name"; continue; }
+  packed+=("$tgz")
   out="$work/unpacked/$name"
   mkdir -p "$out"
   tar -xzf "$tgz" -C "$out"
@@ -256,6 +335,19 @@ if [[ "$install" == 1 ]]; then
     ok "taladb client opened, wrote and queried through the packed @taladb/node; @taladb/react loads"
   else
     fail "the packed taladb / @taladb/react did not load"
+  fi
+fi
+
+if [[ -n "$pack_dir" && "$status" == 0 ]]; then
+  echo "== keep the checked tarballs in $pack_dir"
+  if [[ "${#packed[@]}" != "${#packages[@]}" ]]; then
+    fail "packed ${#packed[@]} tarballs, expected ${#packages[@]}"
+  elif mkdir -p "$pack_dir" && [[ -z "$(ls -A "$pack_dir")" ]]; then
+    cp "${packed[@]}" "$pack_dir/"
+    sum() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
+    (cd "$pack_dir" && sum *.tgz > SHA256SUMS && cat SHA256SUMS)
+  else
+    fail "--pack-dir $pack_dir must be a new or empty directory"
   fi
 fi
 
