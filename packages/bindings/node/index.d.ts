@@ -10,8 +10,8 @@ export declare class TalaDbNode {
   /**
    * Open a file-backed database at the given path.
    *
-   * `config_json` is an optional JSON-serialised `TalaDbConfig`; only its
-   * `durability` block is read here. Change webhooks are delivered by the
+   * `config_json` is an optional JSON-serialised `TalaDbConfig` for durability
+   * and vector cache settings. Change webhooks are delivered by the
    * `taladb` TypeScript client, not by this binding.
    */
   static open(path: string, configJson?: string | undefined | null, passphrase?: string | undefined | null): TalaDbNode
