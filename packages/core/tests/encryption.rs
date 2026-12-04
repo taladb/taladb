@@ -565,4 +565,50 @@ fn aggregate_sees_field_encrypted_values_decrypted() {
         ])
         .unwrap();
     assert_eq!(later.len(), 2);
+
+    // `$project` keeps the decrypted value.
+    let projected = people
+        .aggregate(vec![
+            Stage::Match(Filter::Eq("open".into(), s("yes"))),
+            Stage::Project {
+                fields: vec!["salary".into()],
+                include: true,
+                keep_id: true,
+            },
+        ])
+        .unwrap();
+    let mut salaries: Vec<_> = projected.iter().map(|d| d.get("salary").cloned()).collect();
+    salaries.sort_by_key(|v| format!("{v:?}"));
+    assert_eq!(
+        salaries,
+        [1, 10, 20, 5, 7].map(|n| Some(i(n))).to_vec(),
+        "projected values are plaintext"
+    );
+
+    // Aggregating decrypts in memory only: the stored values stay ciphertext.
+    let raw = db.collection("people").unwrap();
+    assert!(
+        raw.find(Filter::All).unwrap().iter().all(|d| matches!(
+            d.get("salary"),
+            Some(Value::Bytes(_))
+        ) && matches!(
+            d.get("team"),
+            Some(Value::Bytes(_))
+        )),
+        "stored encrypted fields are unchanged ciphertext"
+    );
+
+    // A value that does not decrypt fails the aggregation; it is never
+    // skipped or passed through as ciphertext.
+    let wrong = db.collection("people").unwrap().with_field_encryption(
+        vec!["salary".into(), "team".into()],
+        Zeroizing::new([7u8; 32]),
+    );
+    let err = wrong
+        .aggregate(vec![Stage::Group {
+            key: GroupKey::Null,
+            accumulators: vec![("total".into(), Accumulator::Sum("salary".into()))],
+        }])
+        .unwrap_err();
+    assert_eq!(err.code(), "Encryption", "{err}");
 }

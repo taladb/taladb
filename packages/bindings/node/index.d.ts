@@ -23,7 +23,8 @@ export declare class TalaDbNode {
   /**
    * Compact the underlying storage file, reclaiming space freed by deletes
    * and updates. Call during idle periods after large bulk deletes.
-   * Returns the number of bytes reclaimed (may be 0).
+   * Returns nothing; it throws if compaction fails or the database is
+   * closed. Works on encrypted databases without decrypting anything.
    */
   compact(): void
   /**
