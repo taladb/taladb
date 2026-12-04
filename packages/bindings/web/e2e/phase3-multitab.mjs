@@ -330,7 +330,7 @@ export async function run(browser, r) {
         const sha = db && [...new Uint8Array(await crypto.subtle.digest('SHA-256', db))]
           .map((x) => x.toString(16).padStart(2, '0')).join('');
         const text = db && new TextDecoder('latin1').decode(db);
-        return { db: sha, salt: salt && [...salt].join(','), saltBytes: salt?.length ?? null,
+        return { db: sha, dbBytes: db?.length ?? null, salt: salt && [...salt].join(','), saltBytes: salt?.length ?? null,
           plaintextOnDisk: text ? text.includes('top-secret') : null };
       };
       window.docsOf = async (name, opts) => {
@@ -345,18 +345,28 @@ export async function run(browser, r) {
       };
     });
     const PASS = { passphrase: 'synthetic e2e passphrase' };
-    const created = await R.evaluate(async (opts) => {
+    await R.evaluate(async (opts) => {
       const db = await window.taladb.openDB('enc-m2.db', opts);
       const c = db.collection('secret');
-      for (let i = 0; i < 60; i++) await c.insert({ n: i, s: `top-secret-${i}`, pad: 'x'.repeat(400) });
+      for (let i = 0; i < 200; i++) await c.insert({ n: i, s: `top-secret-${i}`, pad: 'x'.repeat(1000) });
       await c.deleteMany({ n: { $gte: 3 } });
+      await db.close();
+    }, PASS);
+    // Compact in a separate open, so the sizes on either side are of a
+    // closed file and only compaction differs between them.
+    const preCompact = await R.evaluate(() => window.opfsState('enc-m2.db'));
+    const created = await R.evaluate(async (opts) => {
+      const db = await window.taladb.openDB('enc-m2.db', opts);
       await db.compact();
-      const n = await c.count();
+      const n = await db.collection('secret').count();
       await db.close();
       return { n };
     }, PASS);
     r.eq(created.n, 3, 'encrypted compaction keeps every record');
     const base = await R.evaluate(() => window.opfsState('enc-m2.db'));
+    r.ok(base.dbBytes < preCompact.dbBytes,
+      `encrypted compaction shrank the OPFS file: ${preCompact.dbBytes} -> ${base.dbBytes} bytes`);
+    r.eq(base.salt, preCompact.salt, 'compaction left the salt byte-identical');
     r.eq(base.saltBytes, 16, 'a new encrypted database has a 16-byte salt');
     r.eq(base.plaintextOnDisk, false, 'no document plaintext in the OPFS file');
     const docs = await R.evaluate((o) => window.docsOf('enc-m2.db', o), PASS);

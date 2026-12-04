@@ -37,7 +37,7 @@ Encryption must be selected when creating a database. Passing a passphrase for a
 ## How it works
 
 - Your passphrase is never stored on disk
-- A random salt is generated when a new database is created and stored in a restricted-permission sidecar file. On Node.js and React Native, the salt is written to a temporary file, synced, and renamed into place before any data is encrypted under it.
+- A random salt is generated when a new database is created and stored in a sidecar file, readable only by its owner where the filesystem has Unix permissions (not on Windows, FAT or exFAT). On Node.js and React Native, the salt is written to a temporary file, synced, and renamed into place before any data is encrypted under it.
 - Each stored value is encrypted with AES-GCM-256 using a unique random nonce
 - Opening with the wrong passphrase fails before a database handle is returned
 

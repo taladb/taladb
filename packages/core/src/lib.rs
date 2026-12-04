@@ -166,13 +166,18 @@ fn missing_salt_error(salt_name: Option<&str>) -> TalaDbError {
 ///
 /// The bytes go to a temporary file, are synced, and are then renamed into
 /// place, so the sidecar is either absent or whole, never short. On Unix the
-/// directory is synced as well, so the new name survives power loss. Other
-/// platforms have no portable directory sync in `std`; there the file's
-/// contents are synced but the rename's durability is the filesystem's.
+/// directory is synced as well, unless the filesystem cannot do that (see
+/// [`sync_parent_dir`]). Other platforms have no portable directory sync in
+/// `std`; there the file's contents are synced but the rename's durability is
+/// the filesystem's. If the directory sync fails, the open fails with the
+/// whole salt in place, and the next open syncs it before encrypting anything
+/// ([`sync_existing_salt`]).
 ///
 /// The caller holds the database file's lock and found no salt under it, so no
 /// other TalaDB open of this database can create one meanwhile. The rename is
-/// still refused if a salt has appeared.
+/// still refused if a salt has appeared. The check and the rename are two
+/// steps, so a salt file another program writes between them is replaced;
+/// `std` has no portable rename that refuses to replace.
 #[cfg(feature = "encryption")]
 fn write_new_salt(salt_path: &Path, salt: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -221,6 +226,25 @@ fn write_new_salt(salt_path: &Path, salt: &[u8]) -> std::io::Result<()> {
     sync_parent_dir(salt_path)
 }
 
+/// Make an existing salt durable before the first data is encrypted under it.
+///
+/// Called for a salt found beside a database that holds no data. That can be
+/// a salt whose creation failed after the rename, when the directory sync
+/// failed, or one an earlier release wrote without syncing. The open that
+/// created it failed before writing, so this open is the first to encrypt
+/// anything under it: sync its contents (Unix) and its directory entry first,
+/// as [`write_new_salt`] does. The file is opened read-only and not changed.
+#[cfg(feature = "encryption")]
+fn sync_existing_salt(salt_path: &Path) -> std::io::Result<()> {
+    // Windows needs write access to flush a file, and this path never opens
+    // a salt for writing; there durability is the filesystem's, as for the
+    // rename in `write_new_salt`.
+    #[cfg(unix)]
+    std::fs::File::open(salt_path)?.sync_all()?;
+    salt_fault(SaltStep::SyncDir)?;
+    sync_parent_dir(salt_path)
+}
+
 /// Make a new directory entry in `path`'s directory durable.
 #[cfg(all(feature = "encryption", unix))]
 fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
@@ -229,10 +253,12 @@ fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
         _ => Path::new("."),
     };
     // Some filesystems (network, FUSE, VM-shared folders) cannot open or sync
-    // a directory and say so with EACCES, EINVAL or ENOTSUP. There the
-    // directory entry is as durable as the filesystem makes it, as on
-    // platforms without a directory sync; failing the open would not make it
-    // more durable. Every other error, such as EIO, fails the open.
+    // a directory and say so with EACCES, EINVAL or ENOTSUP. A directory this
+    // process may write but not read (EACCES/EPERM on the open) cannot be
+    // synced either. There the directory entry is as durable as the filesystem
+    // makes it, as on platforms without a directory sync; failing the open
+    // would not make it more durable, and every retry would fail the same way.
+    // Every other error, such as EIO, fails the open.
     let unsupported = |e: &std::io::Error| {
         matches!(
             e.kind(),
@@ -354,6 +380,14 @@ impl Database {
         // fails, and one invented for existing ciphertext derives a key that
         // can never decrypt it.
         let salt = match existing_salt {
+            // Nothing is encrypted under this salt yet, and an earlier open
+            // may have failed before making it durable: do that now.
+            Some(salt) if fresh => {
+                sync_existing_salt(&salt_path).map_err(|e| {
+                    TalaDbError::Storage(format!("cannot sync encryption salt: {e}"))
+                })?;
+                salt
+            }
             Some(salt) => salt,
             None if fresh => {
                 let mut salt = vec![0u8; SALT_LEN];
@@ -1123,11 +1157,60 @@ mod salt_durability_tests {
         assert_eq!(err.code(), "Storage", "{err}");
         assert_no_data(&db);
         // The salt's contents were synced before the rename, so it is whole.
-        // The database holds no data, so the next open uses it as is.
+        // The database holds no data, so the next open syncs it and uses it.
         let salt = std::fs::read(salt_path(&db)).unwrap();
         assert_eq!(salt.len(), SALT_LEN);
         assert_opens_and_writes(&db);
         assert_eq!(std::fs::read(salt_path(&db)).unwrap(), salt);
+    }
+
+    /// The rename succeeded and only the directory sync failed, so the salt is
+    /// in place but its name may not be durable. A retry must not encrypt
+    /// anything under it until that sync has succeeded.
+    #[test]
+    fn a_retry_after_a_failed_directory_sync_syncs_before_the_first_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("new.redb");
+
+        // Write, file sync and rename succeed; the directory sync fails.
+        let err = open_with_fault(&db, SaltStep::SyncDir).err().unwrap();
+        assert!(
+            err.to_string().contains("cannot write encryption salt"),
+            "{err}"
+        );
+        let salt = std::fs::read(salt_path(&db)).unwrap();
+        assert_eq!(salt.len(), SALT_LEN, "the renamed salt is whole");
+        assert!(!tmp_path(&db).exists());
+        assert_no_data(&db);
+
+        // A retry finds the salt beside a database with no data. It reuses the
+        // salt and syncs it first: while that sync fails, the open fails and
+        // nothing is written.
+        let err = open_with_fault(&db, SaltStep::SyncDir).err().unwrap();
+        assert_eq!(err.code(), "Storage", "{err}");
+        assert!(
+            err.to_string().contains("cannot sync encryption salt"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(salt_path(&db)).unwrap(),
+            salt,
+            "never replaced"
+        );
+        assert_no_data(&db);
+
+        // Once the sync succeeds, the open encrypts under the original salt,
+        // and the database reopens with the same passphrase.
+        assert_opens_and_writes(&db);
+        assert_eq!(std::fs::read(salt_path(&db)).unwrap(), salt);
+
+        // With data in the database, the salt was synced before that data was
+        // written, so later opens do not sync it again.
+        let d = open_with_fault(&db, SaltStep::SyncDir).unwrap();
+        assert_eq!(
+            d.collection("c").unwrap().find(Filter::All).unwrap().len(),
+            1
+        );
     }
 
     #[test]
