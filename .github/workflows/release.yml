@@ -142,7 +142,8 @@ jobs:
   # Needs CARGO_REGISTRY_TOKEN (checked in preflight): a crates.io API token
   # with publish-new until `taladb`'s first release, publish-update after.
   #
-  # Nothing publishes until every gate and build has passed, and the
+  # Nothing publishes until every gate and build has passed and
+  # `release-artifacts` has checked what will be published, and the
   # registries publish in sequence — crates.io, then npm, then the GitHub
   # release and the native-package dispatch — each only if the previous step
   # succeeded. Re-running a failed release skips what already published.
@@ -151,6 +152,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       [
+        release-artifacts,
         rust-check,
         ts-check,
         vector-performance,
@@ -721,6 +723,132 @@ jobs:
           path: packages/clients/react/dist/
 
   # ---------------------------------------------------------------------------
+  # Release artifacts — check everything that will be published, before any
+  # registry sees anything. Every publishing job depends on this one (directly
+  # or through publish-crate), so a missing, mislabeled or misversioned artifact
+  # stops the release with nothing published. Until v0.13.4 the Node binaries
+  # were checked only inside publish-npm, after crates.io and @taladb/web were
+  # already out. This does not make publishing atomic: a registry or network
+  # failure while publishing still leaves a partial release, which a re-run
+  # completes (every publish step skips what is already there).
+  # ---------------------------------------------------------------------------
+  release-artifacts:
+    name: Preflight — release artifacts (nothing published yet)
+    runs-on: ubuntu-latest
+    needs:
+      [
+        preflight,
+        vector-performance,
+        build-wasm,
+        build-node,
+        build-cli,
+        build-rn-ios,
+        build-rn-android,
+        build-taladb,
+        build-taladb-react,
+      ]
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Staged exactly as publish-npm stages them.
+      - name: Download WASM pkg
+        uses: actions/download-artifact@v4
+        with:
+          name: release-wasm
+          path: /tmp/wasm-artifact
+
+      - name: Extract WASM pkg into package
+        run: |
+          mkdir -p packages/bindings/web/pkg
+          tar -xzf /tmp/wasm-artifact/*.tar.gz -C packages/bindings/web/pkg
+          rm -f packages/bindings/web/pkg/.gitignore
+
+      - name: Download Node.js binaries (all platforms)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: taladb-node-*
+          path: packages/bindings/node
+          merge-multiple: true
+
+      - name: Download React Native iOS xcframework
+        uses: actions/download-artifact@v4
+        with:
+          name: release-rn-ios
+          path: packages/bindings/react-native/ios/TalaDBFfi.xcframework
+
+      - name: Download React Native Android libraries
+        uses: actions/download-artifact@v4
+        with:
+          name: release-rn-android
+          path: packages/bindings/react-native/android/src/main/jniLibs
+
+      - name: Download @taladb/react dist
+        uses: actions/download-artifact@v4
+        with:
+          name: release-taladb-react
+          path: packages/clients/react/dist
+
+      - name: Download taladb dist
+        uses: actions/download-artifact@v4
+        with:
+          name: release-taladb
+          path: packages/clients/taladb/dist
+
+      # The GitHub release's assets, as github-release stages them.
+      - name: Download CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-taladb-*-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Download native Android archive
+        uses: actions/download-artifact@v4
+        with:
+          name: native-android
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download Swift xcframework
+        uses: actions/download-artifact@v4
+        with:
+          name: native-swift
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Packages, binaries and release assets
+        env:
+          RELEASE_ASSETS: ${{ runner.temp }}/release-assets
+        run: |
+          cp install.sh "$RELEASE_ASSETS/install.sh"
+          scripts/release-preflight.sh "${{ needs.preflight.outputs.version }}"
+
+      # github-release archives the performance gate's results; without them it
+      # would fail after npm has published.
+      - name: Benchmark evidence exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          names="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '.artifacts[].name')"
+          echo "$names"
+          grep -q '^vector-' <<<"$names" || { echo "::error::no vector-* benchmark artifact in this run"; exit 1; }
+          grep -q '^criterion-' <<<"$names" || { echo "::error::no criterion-* benchmark artifact in this run"; exit 1; }
+
+  # ---------------------------------------------------------------------------
   # Publish npm packages
   # Publishes: taladb, @taladb/web, @taladb/node, @taladb/react-native, @taladb/react
   # ---------------------------------------------------------------------------
@@ -729,6 +857,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       [
+        release-artifacts,
         publish-crate,
         vector-performance,
         build-wasm,
@@ -757,7 +886,8 @@ jobs:
 
       - run: pnpm install
 
-      # -- @taladb/web ---------------------------------------------------------
+      # Stage every package's artifacts and check them all before the first
+      # publish: a problem found after it would leave this release half on npm.
       - name: Download WASM pkg
         uses: actions/download-artifact@v4
         with:
@@ -774,12 +904,6 @@ jobs:
           # `pnpm build` does this too, so a local pack matches what CI ships.
           rm -f packages/bindings/web/pkg/.gitignore
 
-      - name: Publish @taladb/web
-        run: scripts/npm-publish.sh packages/bindings/web
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # -- @taladb/node --------------------------------------------------------
       # One tarball carries every platform's binary; `index.js` loads the one
       # for the running platform from the package directory.
       - name: Download Node.js binaries (all platforms)
@@ -789,17 +913,6 @@ jobs:
           path: packages/bindings/node
           merge-multiple: true
 
-      - name: All advertised Node.js binaries are present
-        run: |
-          scripts/check-node-binaries.sh packages/bindings/node
-          (cd packages/bindings/node && npm pack --dry-run 2>&1 | grep -E '\.node$')
-
-      - name: Publish @taladb/node
-        run: scripts/npm-publish.sh packages/bindings/node
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # -- @taladb/react-native ------------------------------------------------
       - name: Download React Native iOS xcframework
         uses: actions/download-artifact@v4
         with:
@@ -812,39 +925,49 @@ jobs:
           name: release-rn-android
           path: packages/bindings/react-native/android/src/main/jniLibs
 
-      - name: Publish @taladb/react-native
-        run: scripts/npm-publish.sh packages/bindings/react-native
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # -- @taladb/react -------------------------------------------------------
       - name: Download @taladb/react dist
         uses: actions/download-artifact@v4
         with:
           name: release-taladb-react
           path: packages/clients/react/dist
 
-      - name: Publish @taladb/react
-        run: scripts/npm-publish.sh packages/clients/react
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # -- taladb (TS wrapper) -------------------------------------------------
       - name: Download taladb dist
         uses: actions/download-artifact@v4
         with:
           name: release-taladb
           path: packages/clients/taladb/dist
 
-      - name: Inspect pack contents
-        working-directory: packages/clients/taladb
-        run: npm pack --dry-run
+      # The same check release-artifacts ran, on the files this job publishes
+      # (without the install, which release-artifacts already did).
+      - name: Everything to publish is present and at this version
+        run: scripts/release-preflight.sh "${GITHUB_REF_NAME#v}" --no-install
 
-      # scripts/npm-publish.sh uses `pnpm publish`, not `npm publish`: this
-      # package declares its bindings as `workspace:*` peers, and only pnpm
-      # rewrites that protocol to a real version on publish. npm ships it
-      # verbatim — taladb@0.9.3 went out with `"@taladb/web": "workspace:*"` in
-      # peerDependencies, which no consumer can resolve.
+      # scripts/npm-publish.sh uses `pnpm publish`, not `npm publish`: taladb
+      # declares its bindings as `workspace:*` peers and @taladb/react-native
+      # depends on `workspace:*` taladb, and only pnpm rewrites that protocol to
+      # a real version on publish. npm ships it verbatim — taladb@0.9.3 went
+      # out with `"@taladb/web": "workspace:*"` in peerDependencies, which no
+      # consumer can resolve.
+      - name: Publish @taladb/web
+        run: scripts/npm-publish.sh packages/bindings/web
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish @taladb/node
+        run: scripts/npm-publish.sh packages/bindings/node
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish @taladb/react-native
+        run: scripts/npm-publish.sh packages/bindings/react-native
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Publish @taladb/react
+        run: scripts/npm-publish.sh packages/clients/react
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
       - name: Publish taladb
         run: scripts/npm-publish.sh packages/clients/taladb
         env:
