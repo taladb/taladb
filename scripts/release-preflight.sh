@@ -164,7 +164,11 @@ for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies',
 const refs = []
 const walk = (v) => { if (typeof v === 'string') refs.push(v); else if (v && typeof v === 'object') Object.values(v).forEach(walk) }
 walk(pj.exports); for (const k of ['main', 'module', 'types', 'typings', 'react-native']) if (pj[k]) refs.push(pj[k])
-for (const r of refs) if (!r.includes('*') && !fs.existsSync(path.join(dir, r))) err(`manifest references ${r}, not in the tarball`)
+// An entry without an extension (@taladb/react-native's "main": "src/index")
+// resolves as Node and Metro resolve it.
+const resolves = (r) => ['', '.js', '.mjs', '.cjs', '.ts', '.tsx', '/index.js', '/index.ts', '/index.tsx']
+  .some((ext) => fs.existsSync(path.join(dir, r + ext)) && fs.statSync(path.join(dir, r + ext)).isFile())
+for (const r of refs) if (!r.includes('*') && !resolves(r)) err(`manifest references ${r}, not in the tarball`)
 // What each package cannot work without.
 const required = {
   '@taladb/web': ['pkg/taladb_web_bg.wasm', 'pkg/taladb_web.js', 'pkg/taladb_web.d.ts', 'worker/taladb.worker.js'],
@@ -206,7 +210,9 @@ if [[ -n "${RELEASE_ASSETS:-}" ]]; then
   fi
   s="TalaDBFFI-$version.xcframework.zip"
   need_file "$RELEASE_ASSETS/$s"
-  if [[ -f "$RELEASE_ASSETS/$s.checksum" && -f "$RELEASE_ASSETS/$s" ]]; then
+  if [[ ! -f "$RELEASE_ASSETS/$s" ]]; then
+    :  # already reported
+  elif [[ -f "$RELEASE_ASSETS/$s.checksum" ]]; then
     # `swift package compute-checksum` is the SHA-256 of the archive.
     want="$(tr -d '[:space:]' <"$RELEASE_ASSETS/$s.checksum")"
     got="$(sha256sum "$RELEASE_ASSETS/$s" | cut -d' ' -f1)"
@@ -222,14 +228,22 @@ if [[ "$install" == 1 ]]; then
   mkdir -p "$consumer"
   cp scripts/node-package-smoke.mjs "$consumer/"
   tgz() { ls "$work"/"$1"-[0-9]*.tgz; }
-  (
-    cd "$consumer"
-    npm init -y >/dev/null
-    # One install, so the exact-version peers of taladb resolve to these
-    # tarballs rather than to the registry, where this version does not exist yet.
-    npm install --no-audit --no-fund "$(tgz taladb-node)" "$(tgz taladb-web)" "$(tgz taladb)" "$(tgz taladb-react)"
-    node node-package-smoke.mjs
-    node --input-type=module -e '
+  tarballs=()
+  for t in taladb-node taladb-web taladb taladb-react; do
+    if f="$(tgz "$t")"; then tarballs+=("$f"); else fail "no packed $t tarball"; fi
+  done
+  # Each command is checked on its own: inside `( ... ) || fail`, bash
+  # ignores `set -e`, and only the last command would count.
+  if (cd "$consumer" && npm init -y >/dev/null); then :; else fail "npm init failed"; fi
+  # One install, so the exact-version peers of taladb resolve to these
+  # tarballs rather than to the registry, where this version does not exist yet.
+  if (cd "$consumer" && npm install --no-audit --no-fund "${tarballs[@]}"); then
+    ok "installed the packed taladb, @taladb/node, @taladb/web and @taladb/react"
+  else
+    fail "the packed packages did not install"
+  fi
+  if (cd "$consumer" && node node-package-smoke.mjs); then ok "@taladb/node smoke test (five-binary tarball)"; else fail "@taladb/node smoke test failed"; fi
+  if (cd "$consumer" && node --input-type=module -e '
       import { openDB } from "taladb"
       import * as react from "@taladb/react"
       const db = await openDB("preflight.db", { config: {} })
@@ -238,9 +252,11 @@ if [[ "$install" == 1 ]]; then
       if ((await c.find({ n: 1 })).length !== 1) throw new Error("taladb client query failed")
       await db.close()
       if (typeof react.TalaDBProvider !== "function") throw new Error("@taladb/react has no TalaDBProvider")
-      console.log("ok   taladb client opened, wrote and queried through the packed @taladb/node; @taladb/react loads")
-    '
-  ) || fail "the packed packages did not install and load"
+    '); then
+    ok "taladb client opened, wrote and queried through the packed @taladb/node; @taladb/react loads"
+  else
+    fail "the packed taladb / @taladb/react did not load"
+  fi
 fi
 
 if [[ "$status" == 0 ]]; then

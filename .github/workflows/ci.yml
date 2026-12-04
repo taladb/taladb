@@ -804,8 +804,8 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # @taladb/node release dry run — on main and on manual dispatch, where all
-  # five platforms build. Runs the same pre-publish check as release.yml on the
+  # @taladb/node release dry run — on main and on a manual dispatch from any
+  # branch but dev, where all five platforms build. Runs the same pre-publish check as release.yml on the
   # artifacts above, so a broken check or a missing platform shows up before a
   # tag, not during the publish. Not part of ci-pass: pull requests and dev
   # build Linux only.
@@ -814,7 +814,8 @@ jobs:
     name: Node.js — all five binaries (release dry run)
     runs-on: ubuntu-latest
     needs: build-node
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    # Not a dispatch on dev: `setup` builds Linux only for dev.
+    if: (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/dev') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     steps:
       - uses: actions/checkout@v4
 

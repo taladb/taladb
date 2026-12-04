@@ -937,8 +937,10 @@ jobs:
           name: release-taladb
           path: packages/clients/taladb/dist
 
-      # The same check release-artifacts ran, on the files this job publishes
-      # (without the install, which release-artifacts already did).
+      # The same check release-artifacts ran, on the files staged here
+      # (without the install, which release-artifacts already did). taladb and
+      # @taladb/react still rebuild dist/ from this commit in their
+      # prepublishOnly script when `pnpm publish` runs.
       - name: Everything to publish is present and at this version
         run: scripts/release-preflight.sh "${GITHUB_REF_NAME#v}" --no-install
 
