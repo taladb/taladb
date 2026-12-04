@@ -219,6 +219,49 @@ jobs:
         run: cargo test -p taladb --all-features --locked
 
   # ---------------------------------------------------------------------------
+  # Rust tests on Windows x64 — the core (file locking, open/close/reopen,
+  # writer admission, close while a writer waits, encryption, salt handling,
+  # encrypted compaction, older-database compatibility) and the C FFI. Until
+  # v0.13.4 Windows CI only built the Node binding and the CLI, so none of these
+  # had run on Windows. Like the other Windows and macOS jobs it runs on `main`
+  # and on manual dispatch only (see `setup`), so it is not part of ci-pass.
+  # The mixed-workload example only reports: the writer gate is an OS mutex
+  # with no FIFO guarantee, and the output is evidence, not a gate.
+  # ---------------------------------------------------------------------------
+  rust-test-windows:
+    name: Rust — test (windows x64)
+    runs-on: windows-latest
+    needs: setup
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same as rust-check: `rust-toolchain.toml` decides the version.
+      - name: Sync pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      - name: cargo test (core, all features)
+        run: cargo test -p taladb --all-features --locked
+
+      - name: cargo test (C FFI)
+        run: cargo test -p taladb-ffi --locked
+
+      - name: Mixed workload (report only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for storage in file memory; do
+            cargo run -p taladb --release --locked --example mixed_workload -- \
+              --storage "$storage" --readers 1 --writers 4 --warmup 1 --duration 4
+          done
+
+  # ---------------------------------------------------------------------------
   # Benchmark Tier 0 — deterministic gates that need no baseline build
   #
   # Compared with the committed v0.12.1 references in benchmarks/baselines/:
@@ -761,16 +804,18 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # @taladb/node release dry run — on main, where all five platforms build.
-  # Runs the same pre-publish check as release.yml on the artifacts above, so a
-  # broken check or a missing platform shows up before a tag, not during the
-  # publish. Not part of ci-pass: it only runs on pushes to main.
+  # @taladb/node release dry run — on main and on a manual dispatch from any
+  # branch but dev, where all five platforms build. Runs the same pre-publish check as release.yml on the
+  # artifacts above, so a broken check or a missing platform shows up before a
+  # tag, not during the publish. Not part of ci-pass: pull requests and dev
+  # build Linux only.
   # ---------------------------------------------------------------------------
   node-package-check:
     name: Node.js — all five binaries (release dry run)
     runs-on: ubuntu-latest
     needs: build-node
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Not a dispatch on dev: `setup` builds Linux only for dev.
+    if: (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/dev') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     steps:
       - uses: actions/checkout@v4
 

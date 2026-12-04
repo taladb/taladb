@@ -31,7 +31,10 @@ if (process.argv[2] === "--check") {
   }
   found.push(["Cargo.toml", /^version\s*=\s*"([^"]*)"/m.exec(read("Cargo.toml"))?.[1]]);
   found.push(["Cargo.lock (taladb)", /name = "taladb"\nversion = "([^"]*)"/.exec(read("Cargo.lock"))?.[1]]);
-  found.push(["docs/.vitepress/config.mts", /text:\s*"v(\d+\.\d+\.\d+[^"]*)"/.exec(read("docs/.vitepress/config.mts"))?.[1]]);
+  // The docs nav badge reads the root package.json (`v${pkg.version}`) since
+  // the docs redesign; an older config spells the version out.
+  const vp = read("docs/.vitepress/config.mts");
+  found.push(["docs/.vitepress/config.mts", /`v\$\{pkg\.version\}`/.test(vp) ? version : /text:\s*"v(\d+\.\d+\.\d+[^"]*)"/.exec(vp)?.[1]]);
   const problems = found
     .filter(([, actual]) => actual !== expected)
     .map(([path, actual]) => `${path} has ${actual ?? "no version"}`);
@@ -92,6 +95,10 @@ try {
 // Sync VitePress nav version badge
 const vpConfigPath = resolve(root, "docs/.vitepress/config.mts");
 let vpConfig = readFileSync(vpConfigPath, "utf8");
-vpConfig = vpConfig.replace(/(text:\s*"v)\d+\.\d+\.\d+(")/, `$1${version}$2`);
-writeFileSync(vpConfigPath, vpConfig);
-console.log(`✓ docs/.vitepress/config.mts → v${version}`);
+if (/`v\$\{pkg\.version\}`/.test(vpConfig)) {
+  console.log("✓ docs/.vitepress/config.mts reads the version from package.json");
+} else {
+  vpConfig = vpConfig.replace(/(text:\s*"v)\d+\.\d+\.\d+(")/, `$1${version}$2`);
+  writeFileSync(vpConfigPath, vpConfig);
+  console.log(`✓ docs/.vitepress/config.mts → v${version}`);
+}
