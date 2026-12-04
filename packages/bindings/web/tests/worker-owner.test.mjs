@@ -630,6 +630,24 @@ for (const op of ['write', 'flush']) {
   });
 }
 
+// v0.13.4 M5: under eventual durability the reopened state lacks every write
+// acknowledged since the last flush. The database keeps running, so the error
+// must say so; under immediate durability nothing acknowledged is lost.
+for (const eventual of [true, false]) {
+  test(`B-03: the reopen error ${eventual ? 'says' : 'does not say'} that unflushed writes were discarded (${eventual ? 'eventual' : 'immediate'} durability)`, async () => {
+    const fs = opfsFileSystem();
+    const { e, w } = await opfsOwner(fs, eventual ? JSON.stringify({ durability: { flush_every_write: false } }) : undefined);
+    try {
+      await w.call('insert', { collection: 'docs', docJson: '{"_id":"acked"}' });
+      fs.fault = { op: 'write', times: 1 };
+      const failed = await w.call('insert', { collection: 'docs', docJson: '{"_id":"failed"}' }).then(() => null, (x) => String(x.message ?? x));
+      assert.match(failed, /outcome is unknown and it was not retried\. The database was reopened at its last durable state/);
+      const discarded = /every write acknowledged since the last successful flush\(\) \(from any tab\) was discarded/;
+      if (eventual) assert.match(failed, discarded); else assert.doesNotMatch(failed, discarded);
+    } finally { await e.close(); }
+  });
+}
+
 test('B-03: an explicit flush failure is reported and recovered the same way', async () => {
   const fs = opfsFileSystem();
   const { e, w } = await opfsOwner(fs, JSON.stringify({ durability: { flush_every_write: false } }));

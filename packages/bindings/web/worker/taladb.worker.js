@@ -234,7 +234,12 @@ async function executeOwned(op, args) {
     // durable state; the failed operation is reported, never replayed.
     const cause = String(e.message ?? e);
     storageError = cause;
-    const reopen = await reopenStorage().then(() => 'The database was reopened at its last durable state.',
+    // Under eventual durability (OPFS commits without fsync until flush()),
+    // the last durable state lacks every write acknowledged since the last
+    // successful flush, in any tab; say so, since the database keeps running.
+    const reopen = await reopenStorage().then(() => immediate
+      ? 'The database was reopened at its last durable state.'
+      : 'The database was reopened at its last durable state: with flush_every_write: false, every write acknowledged since the last successful flush() (from any tab) was discarded.',
       r => `Reopening the database failed: ${r.message ?? r}`);
     throw new Error(`TalaDB storage I/O failed; the operation's outcome is unknown and it was not retried. ${reopen} Cause: ${cause}`);
   }
