@@ -10,6 +10,8 @@ TalaDB's performance gates compare a candidate commit with a baseline commit **o
 
 The harnesses themselves live where they always have: `packages/core/benches/` (Criterion), `packages/core/examples/*_profile.rs`, and `scripts/bench-web*` (browser). The drivers are `scripts/vector-bench-ci.py` (A/B timing) and `scripts/bench-tier0.py` (deterministic checks).
 
+`packages/core/examples/mixed_workload.rs` is a report-only mixed read/write workload: concurrent readers and writers on one database (memory, file with immediate durability, or file with eventual durability), with per-operation latency, per-writer counts and a commit-order fairness measure, plus a correctness check of every acknowledged write. It builds unchanged against v0.13.1 and later, so older trees can be compared with it. No gate uses it.
+
 ## Tiers
 
 | Tier | Runs | Checks | Blocks |
