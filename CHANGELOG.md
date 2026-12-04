@@ -2,7 +2,7 @@
 
 ## 0.13.4 — Unreleased
 
-A reliability release. These notes cover storage reliability and recovery, and encryption hardening, so far.
+A reliability release. These notes cover storage reliability and recovery, encryption hardening, and fairness between concurrent writers, so far.
 
 ### Fixes
 
@@ -22,6 +22,7 @@ A reliability release. These notes cover storage reliability and recovery, and e
 - **Browser: a lost encryption salt is reported, never replaced.** When the salt file of an existing encrypted OPFS database was missing or empty, the worker created a new random salt and saved it. The new salt derives a different key, so the open failed with a bare `aead::Error`, and the original salt file's name was now taken by a useless one. A salt is now created only together with a new (empty) database file. For an existing database, the open fails with "this database is encrypted but its salt file is missing", and nothing is created or changed. This also applies when the worker reopens the database after an OPFS I/O failure.
 - **Browser: encryption errors say what went wrong, as on other platforms.** Opening a plaintext database with a passphrase reports "this database is not encrypted" and no longer leaves a salt file behind, and a wrong passphrase reports "wrong passphrase, or the file was not encrypted with it" instead of a bare `aead::Error`. The browser now uses the same checks as Node.js before anything is written. Encryption errors are never treated as storage I/O failures, so they do not reopen the database.
 - **`compact()` compacts encrypted databases.** It returned success without doing anything, so the space freed by deletes was never reclaimed. Compaction moves stored pages without decrypting or re-encrypting anything; stored values and the salt are unchanged. It now also reports errors, for example when the database is closed.
+- **Concurrent writers take turns again.** Since 0.13.2, when two or more threads wrote to one database at the same time (Rust threads, Node.js async calls, or background work through the C FFI), a thread that had just committed could start its next write ahead of a thread that was already waiting, many times in a row. Total throughput did not suffer, but a waiting write could be held back for a long time: in our runs on Linux CI runners with the default (immediate) durability and two to four busy writers, the slowest write took up to 2–6 s, where 0.13.1's slowest took at most 0.4 s (how large the difference was depended on the runner hardware). Writers that are waiting are now admitted in turn, as in 0.13.1. Reads still never wait for writers. With one writer at a time, which includes the browser (its worker runs one operation at a time), nothing changes.
 - **`aggregate` decrypts field-encrypted values (Rust).** On a collection handle with `with_field_encryption`, `aggregate` ran every stage on the ciphertext: `$sum` over an encrypted field returned 0, `$group` by it put each document in its own group, `$sort` ordered by ciphertext, and returned documents contained ciphertext. Values are now decrypted before the first stage runs, as `find` does. A leading `$match` is still evaluated on stored values, as `find`'s filter is, so it cannot match an encrypted field by value (`$eq` never matches and `$ne` always does); a `$match` after another stage sees decrypted values.
 
 ### Behavior changes
@@ -33,6 +34,8 @@ A reliability release. These notes cover storage reliability and recovery, and e
 - `compact()` on an encrypted database now does the work it always promised: it takes time proportional to the database size, blocks other operations while it runs, and can return an error.
 - Browser: opening an existing encrypted database whose salt is missing fails with a "salt file is missing" error instead of creating a new salt (the open failed in either case). Opening an existing but empty OPFS file with a passphrase and no salt also fails; delete the file to start over. The messages of other browser encryption errors changed as described above.
 - Rust: `aggregate` on a field-encrypted collection handle returns decrypted values.
+- With two or more threads writing at once to an in-memory database, or with `flush_every_write: false` (`set_durability(true)` in Rust), total write throughput is back at 0.13.1 levels. In our runs that is 12–45% lower than 0.13.3, which let one writer keep the write slot while others waited. In exchange, the slowest write in those runs took at most tens of milliseconds (0.13.3: up to 0.1–1.1 s), and reads running at the same time got more CPU time. On a file database with the default durability, total write throughput is unchanged.
+- When `close()` runs while several threads are waiting to write, the writers still waiting now get the "database is closed" error instead of each being let in first. Writes that were acknowledged are never lost, and `close()` no longer waits for every queued writer to commit.
 
 ### Documentation
 
