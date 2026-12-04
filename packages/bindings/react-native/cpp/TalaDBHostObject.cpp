@@ -140,8 +140,10 @@ std::string TalaDBHostObject::uninstall(Runtime &rt) {
         }
     } catch (const JSError &e) {
         error = e.getMessage();
+        if (error.empty()) error = "close failed";
     } catch (const std::exception &e) {
         error = e.what();
+        if (error.empty()) error = "close failed";
     }
     try {
         rt.global().setProperty(rt, "__TalaDB__", Value::undefined());

@@ -1196,7 +1196,8 @@ pub unsafe extern "C" fn taladb_drop_fts_index(
 /// Rank documents against a free-text query using BM25 (OR semantics).
 ///
 /// `filter_json` / `options_json` may be NULL. `options_json` accepts
-/// `{ k1, b }`.
+/// `{ k1, b, stopwords }`. Options that are not a JSON object, or a known
+/// option of the wrong type, are an error (NULL returned), not ignored.
 ///
 /// Returns a JSON array string `[{document, score}, ...]`, or NULL on error.
 /// Caller must free with `taladb_free_string`.
@@ -1228,7 +1229,8 @@ pub unsafe extern "C" fn taladb_search_text(
                 return std::ptr::null_mut();
             }
         };
-        let options = match optional_search_options(options_json, false) {
+        // SAFETY: `options_json` is NULL or a C string, per this function's contract.
+        let options = match unsafe { optional_search_options(options_json, false) } {
             Ok(o) => o,
             Err(e) => {
                 set_last_error(e);
@@ -1263,7 +1265,10 @@ pub unsafe extern "C" fn taladb_search_text(
 /// fusion.
 ///
 /// `vector_ptr` must point to `vector_len` consecutive `f32` values.
-/// `options_json` accepts `{ rrfK, textWeight, vectorWeight, candidates, k1, b }`.
+/// `options_json` may be NULL and accepts `{ rrfK, textWeight, vectorWeight,
+/// candidates, k1, b, stopwords }`; `candidates` is a non-negative integer.
+/// Options that are not a JSON object, or a known option of the wrong type,
+/// are an error (NULL returned), not ignored.
 ///
 /// Returns a JSON array string `[{document, score, textRank, vectorRank}, ...]`,
 /// or NULL on error. Caller must free with `taladb_free_string`.
@@ -1313,7 +1318,8 @@ pub unsafe extern "C" fn taladb_hybrid_search(
                 return std::ptr::null_mut();
             }
         };
-        let options = match optional_search_options(options_json, true) {
+        // SAFETY: `options_json` is NULL or a C string, per this function's contract.
+        let options = match unsafe { optional_search_options(options_json, true) } {
             Ok(o) => o,
             Err(e) => {
                 set_last_error(e);
@@ -1400,13 +1406,19 @@ fn optional_filter(filter_json: *const c_char) -> Result<Option<Filter>, String>
 /// with defaults and reported success — and a NULL `options_json` went through
 /// `cstr_to_string`, which left "required string argument is null" in the error
 /// slot of a call that succeeded (v0.13.4 M4, E-09).
-fn optional_search_options(
+///
+/// # Safety
+///
+/// `options_json` must be NULL or a valid NUL-terminated C string that stays
+/// alive for the duration of the call.
+unsafe fn optional_search_options(
     options_json: *const c_char,
     hybrid: bool,
 ) -> Result<Option<serde_json::Value>, String> {
     if options_json.is_null() {
         return Ok(None);
     }
+    // SAFETY: non-null here; the caller guarantees a valid C string.
     let Some(s) = (unsafe { cstr_to_string(options_json) }) else {
         return Err("search options are not valid UTF-8".into());
     };
