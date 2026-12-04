@@ -26,6 +26,11 @@ To build and test TalaDB locally, you will need:
    ```bash
    pnpm build
    ```
+   This also generates `packages/bindings/web/pkg` (the WASM package, via
+   wasm-pack) and the Node native module. Both are build output and are not
+   committed: rebuild them after changing Rust code, before running the
+   browser or Node tests (`pnpm --filter @taladb/web build`,
+   `pnpm --filter @taladb/node build`).
 
 ## Development Workflow
 

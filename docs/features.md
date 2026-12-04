@@ -339,20 +339,22 @@ taladb drop myapp.db sessions    # drop a collection
 ## Snapshot export / import
 
 ```ts
-import init, { TalaDbWeb } from '@taladb/web'
+import init, { TalaDBWasm } from '@taladb/web'
 
 await init()
-const raw = TalaDbWeb.open('myapp.db')
+const raw = TalaDBWasm.openWithSnapshot(null) // a new in-memory database
+raw.collection('notes').insert({ title: 'hello' })
 
 // Export the entire database to a portable binary snapshot
 const bytes = raw.exportSnapshot()
 
-// Restore by opening with the bytes
-const restored = TalaDbWeb.openWithSnapshot('myapp.db', bytes)
+// Restore: a new in-memory database with the same contents
+const restored = TalaDBWasm.openWithSnapshot(bytes)
 ```
 
-Available on the raw `@taladb/web` handle and in the Rust core. It is **not**
-exposed by the `taladb` wrapper that `openDB()` returns, nor by the Node
-binding — on Node, copy the database file instead.
+Available on the raw, in-memory `@taladb/web` handle and in the Rust core. It is
+**not** exposed by the `taladb` wrapper that `openDB()` returns — so the OPFS
+database that `openDB()` opens in the browser cannot be exported this way —
+nor by the Node binding; on Node, copy the database file instead.
 
 Snapshots use a compact binary format (`TDBS` magic + version + length-prefixed KV pairs) and include every table — documents and indexes — so the restored database is immediately queryable without re-indexing.

@@ -52,6 +52,11 @@ await articles.createVectorIndex('embedding', {
 
 Return the `topK` documents most similar to `vector`, most similar first.
 
+`topK` is a non-negative integer. Node and the browser take it as a 32-bit
+unsigned integer (at most 4,294,967,295); React Native and the C API take a
+platform `size_t`. Results are limited by the number of matching documents in
+any case.
+
 ```ts
 findNearest(
   field: keyof Omit<T, '_id'> & string,
