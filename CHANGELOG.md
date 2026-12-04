@@ -47,6 +47,17 @@ A reliability release, with no new features and no format change. It makes stora
 - React Native: the raw synchronous methods refuse names containing a NUL character, `TalaDBModule.initialize` refuses such a database name or configuration, and a non-string collection or field name passed to the raw methods throws.
 - When `close()` runs while several threads are waiting to write, the writers still waiting now get the "database is closed" error instead of each being let in first. Writes that were acknowledged are never lost, and `close()` no longer waits for every queued writer to commit.
 
+### Performance
+
+- No query, search or write workload is slower than in 0.13.3 by more than the release benchmark gate allows, on x86_64 or arm64 Linux, and every result (IDs, order, scores and counts) is unchanged. The exception is the write-throughput trade-off listed under Behavior changes, for two or more concurrent writers to an in-memory database or with `flush_every_write: false`.
+- **Indexed equality `count` at 100,000 documents on arm64 Linux** (`doc/count_indexed_eq/100000`), slower than in 0.12.1 since 0.13.0, measured 0.97× against 0.12.1 in the 0.13.4 release benchmark run and 1.04× against 0.13.3, within the case's normal tolerance. The existing benchmark exception (up to 8% against 0.12.1, `benchmarks/gates/exceptions.json`) is unchanged and was not needed. x86_64 is unchanged.
+
+### Known limitations
+
+- The Swift (`taladb-swift`) and Kotlin (`taladb-kotlin`) packages do not yet report the `close()` error added in this release: they still discard a failed final flush under eventual durability. They will report it in a later package release built on engine 0.13.4.
+- React Native was tested with React Native 0.83 (New Architecture) on an iOS simulator and an Android emulator, not on physical devices. React Native 0.73–0.75 remain within the supported range but were not tested for this release.
+- Browser support was tested in Chrome, Firefox and WebKit through Playwright, and in Safari 27 on macOS; Safari on iOS was not tested.
+
 ### Documentation
 
 - The encryption guide says what is not encrypted: index keys are the indexed values, full-text indexes store each word, and document IDs, collection names and value sizes are visible. It explains that a snapshot or export of an encrypted database is plaintext, that a backup must include the salt file, and that there is no built-in way to encrypt an existing database (the guide used to suggest "export/import"). The Node.js guide's backup section now says to copy the salt file. The Rust `export_snapshot` and `crypto::rekey` documentation state that snapshots are plaintext and that `rekey` needs exclusive access.
@@ -57,6 +68,8 @@ A reliability release, with no new features and no format change. It makes stora
 - The CLI guide says the CLI cannot open encrypted databases and has no `compact` command, and no longer shows a browser export through a nonexistent `TalaDbWeb.open()`; the feature overview's snapshot example uses `TalaDBWasm.openWithSnapshot`. The vector-search API page states the range of `topK` per binding.
 - `packages/bindings/web/pkg` (the generated WASM package) is no longer committed. Build it with `pnpm --filter @taladb/web build` (or `pnpm build`) before running the browser tests.
 - Corrected: `storageInfo()` reports `hnsw: true`; the raw snapshot example uses `TalaDBWasm.openInMemory()` (there is no `TalaDbWeb.open()`, and the raw handle cannot open an `openDB()` database); the IndexedDB fallback limit is 32 MiB, not "about 50 MB"; `flush_every_write: false` maps to redb `Durability::None`, not `Eventual`; and an OPFS file can grow until `flush()` under eventual durability.
+
+No storage, index, full-text, vector, snapshot or encryption format changed, and the C ABI stays at version 2 (`TALADB_FFI_ABI_VERSION`); `taladb.h` changed only in comments. Rust MSRV stays 1.90, and cache budgets and durability defaults are unchanged. No migration or index rebuild is needed. 0.13.3 opens databases, indexes, snapshots and encrypted databases written or compacted by 0.13.4, so going back to 0.13.3 needs no migration; it brings back 0.13.3's behavior for the fixes above. One effect of going back: 0.13.3 again lists the index definitions of a collection whose name ends in `:` (such as `b:`) as those of the collection without it (`b`).
 
 ## 0.13.3 — 2026-11-21
 
