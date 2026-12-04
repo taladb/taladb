@@ -42,13 +42,17 @@ lipo -create \
     "$CARGO_TARGET/x86_64-apple-ios/release/libtaladb_ffi.a" \
     -output "$SIM_DIR/libtaladb_ffi.a"
 
-# Create xcframework (device + simulator)
+# Create xcframework (device + simulator). Its Headers hold only the C header,
+# not the C++ sources that share cpp/ with it.
+HEADERS_DIR="$CARGO_TARGET/rn-ffi-headers"
+rm -rf "$HEADERS_DIR" && mkdir -p "$HEADERS_DIR"
+cp "$PACKAGE_DIR/cpp/taladb.h" "$HEADERS_DIR/"
 rm -rf "$OUT_DIR/TalaDBFfi.xcframework"
 xcodebuild -create-xcframework \
     -library "$CARGO_TARGET/aarch64-apple-ios/release/libtaladb_ffi.a" \
-    -headers "$PACKAGE_DIR/cpp" \
+    -headers "$HEADERS_DIR" \
     -library "$SIM_DIR/libtaladb_ffi.a" \
-    -headers "$PACKAGE_DIR/cpp" \
+    -headers "$HEADERS_DIR" \
     -output "$OUT_DIR/TalaDBFfi.xcframework"
 
 echo "Done → $OUT_DIR/TalaDBFfi.xcframework"

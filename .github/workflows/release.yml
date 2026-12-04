@@ -499,12 +499,17 @@ jobs:
             target/x86_64-apple-ios/release/libtaladb_ffi.a \
             -output /tmp/ios-sim-universal/libtaladb_ffi.a
 
-          # Build XCFramework (device slice + universal simulator slice)
+          # Build XCFramework (device slice + universal simulator slice). Its
+          # Headers hold only the C header: `-headers cpp` used to copy the
+          # whole folder, so every slice shipped TalaDBHostObject.cpp and the
+          # Android-only TalaDBJni.cpp as "headers" (v0.13.4 M4, X-10).
+          mkdir -p /tmp/rn-ffi-headers
+          cp packages/bindings/react-native/cpp/taladb.h /tmp/rn-ffi-headers/
           xcodebuild -create-xcframework \
             -library target/aarch64-apple-ios/release/libtaladb_ffi.a \
-            -headers packages/bindings/react-native/cpp \
+            -headers /tmp/rn-ffi-headers \
             -library /tmp/ios-sim-universal/libtaladb_ffi.a \
-            -headers packages/bindings/react-native/cpp \
+            -headers /tmp/rn-ffi-headers \
             -output packages/bindings/react-native/ios/TalaDBFfi.xcframework
 
       - uses: actions/upload-artifact@v4
