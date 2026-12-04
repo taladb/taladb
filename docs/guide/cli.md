@@ -133,21 +133,11 @@ adb pull /data/data/com.myapp/files/myapp.db ./myapp.db
 taladb studio ./myapp.db
 ```
 
-For **browser / OPFS**, export a snapshot from within your app and download it, then open the downloaded file:
-
-```ts
-// In your app — export to a downloadable file. `exportSnapshot` is on the raw
-// @taladb/web handle, not on the object openDB() returns.
-import init, { TalaDbWeb } from '@taladb/web'
-
-await init()
-const bytes = TalaDbWeb.open('myapp.db').exportSnapshot()
-const a = Object.assign(document.createElement('a'), {
-  href: URL.createObjectURL(new Blob([bytes])),
-  download: 'myapp.db',
-})
-a.click()
-```
+For **browser / OPFS** there is no export yet: the database `openDB()` opens is
+owned by its worker, and neither the `taladb` wrapper nor `@taladb/web` can
+write it out as a file the CLI opens. To inspect browser data, read it in the
+app (for example `find()` and download the JSON), then load it into a file with
+`taladb import`.
 
 ```sh
 taladb studio ~/Downloads/myapp.db
@@ -358,6 +348,14 @@ taladb inspect ./dev.db
 ```
 
 ---
+
+## Limitations
+
+- **Encrypted databases** — the CLI has no passphrase option and cannot open a
+  database created with one. It refuses such a file with an error rather than
+  reading or changing it. Inspect encrypted data through the library.
+- **No `compact` command** — call `compact()` from the library (Node, Rust,
+  browser, React Native) to reclaim space after large deletes.
 
 ## Planned commands
 

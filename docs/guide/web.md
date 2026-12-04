@@ -38,6 +38,14 @@ By default each write is acknowledged only after its snapshot is written to
 IndexedDB. With `flush_every_write: false`, snapshots are written on a short
 timer (`flush_ms`, default 500 ms) so bulk inserts stay fast.
 
+The fallback is used only when the browser has no OPFS API. When the API is
+there but the browser refuses to store data in it, `openDB` fails with the
+browser's error instead of switching to IndexedDB, because a different backend
+would silently open a different (empty) database. We have seen this in WebKit
+sessions without persistent storage, such as an automated browser's temporary
+profile ("The operation failed for an unknown transient reason"); private
+browsing windows may behave the same way.
+
 ## Installation
 
 ```bash

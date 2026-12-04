@@ -309,7 +309,8 @@ int32_t taladb_drop_fts_index(struct TalaDbHandle *handle,
  * Rank documents against a free-text query using BM25 (OR semantics).
  *
  * `filter_json` / `options_json` may be NULL. `options_json` accepts
- * `{ k1, b }`.
+ * `{ k1, b, stopwords }`. Options that are not a JSON object, or a known
+ * option of the wrong type, are an error (NULL returned), not ignored.
  *
  * Returns a JSON array string `[{document, score}, ...]`, or NULL on error.
  * Caller must free with `taladb_free_string`.
@@ -327,7 +328,10 @@ char *taladb_search_text(struct TalaDbHandle *handle,
  * fusion.
  *
  * `vector_ptr` must point to `vector_len` consecutive `f32` values.
- * `options_json` accepts `{ rrfK, textWeight, vectorWeight, candidates, k1, b }`.
+ * `options_json` may be NULL and accepts `{ rrfK, textWeight, vectorWeight,
+ * candidates, k1, b, stopwords }`; `candidates` is a non-negative integer.
+ * Options that are not a JSON object, or a known option of the wrong type,
+ * are an error (NULL returned), not ignored.
  *
  * Returns a JSON array string `[{document, score, textRank, vectorRank}, ...]`,
  * or NULL on error. Caller must free with `taladb_free_string`.

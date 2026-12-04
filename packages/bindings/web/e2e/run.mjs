@@ -1,4 +1,28 @@
+import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { startServer, launch, newTab, createRunner, summarize } from './lib.mjs';
+
+// The suite loads `pkg/`, which `wasm-pack build` writes and git does not
+// track. Refuse to run against a missing or mismatched build, and print what
+// was loaded, so a pass is always a pass of the WASM built from this tree. A
+// committed pkg/ from 0.11.4 was what CI built against until v0.13.4 (M4, X-08).
+{
+  const web = new URL('../', import.meta.url);
+  const pkgJson = new URL('pkg/package.json', web);
+  const wasm = new URL('pkg/taladb_web_bg.wasm', web);
+  if (!existsSync(pkgJson) || !existsSync(wasm)) {
+    console.error('No WASM build in packages/bindings/web/pkg. Run `pnpm --filter @taladb/web build` first.');
+    process.exit(2);
+  }
+  const built = JSON.parse(readFileSync(pkgJson, 'utf8')).version;
+  const crate = /^version\s*=\s*"([^"]+)"/m.exec(readFileSync(new URL('../../../Cargo.toml', web), 'utf8'))?.[1];
+  if (built !== crate) {
+    console.error(`pkg/ was built from TalaDB ${built}, but this tree is ${crate}. Rebuild: pnpm --filter @taladb/web build`);
+    process.exit(2);
+  }
+  const sha = createHash('sha256').update(readFileSync(wasm)).digest('hex');
+  console.log(`WASM under test: taladb_web_bg.wasm ${built} sha256 ${sha}`);
+}
 
 const only = process.argv.slice(2);
 const want = (p) => only.length === 0 || only.includes(p);

@@ -182,6 +182,7 @@ pub(super) fn execute(h: &TalaDbHandle, op: &str, args: &[Json]) -> Result<Json,
         }
         "searchText" => {
             let options = args.get(5);
+            check_search_options(options, false)?;
             let rows = core!(col.search_text_with(
                 text(args, 1)?,
                 text(args, 2)?,
@@ -199,6 +200,7 @@ pub(super) fn execute(h: &TalaDbHandle, op: &str, args: &[Json]) -> Result<Json,
             let vector: Vec<f32> =
                 serde_json::from_value(value(args, 4)?.clone()).map_err(|e| e.to_string())?;
             let options = args.get(7);
+            check_search_options(options, true)?;
             let rows = core!(
                 col.hybrid_search(taladb_core::fts::HybridQuery {
                     text_field: text(args, 1)?,

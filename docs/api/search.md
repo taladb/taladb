@@ -142,7 +142,13 @@ candidate pools stay comparable.
 | `rrfK` | `number` | `60` | RRF smoothing constant. Larger flattens the advantage of the very top ranks. |
 | `textWeight` | `number` | `1` | Weight of the text ranking. `0` disables it. |
 | `vectorWeight` | `number` | `1` | Weight of the vector ranking. `0` disables it. |
-| `candidates` | `number` | `max(topK*4, 20)` | Candidates pulled from each retriever before fusing. Raise for better recall at more cost. |
+| `candidates` | `number` | `max(topK*4, 20)` | Candidates pulled from each retriever before fusing. Raise for better recall at more cost. Must be a non-negative JSON integer (`20`, not `20.0`). |
+
+An option of the wrong type (`rrfK: "60"`, `candidates: -1`, or `candidates`
+written with a fraction or exponent such as `20.0`) is an error, not
+ignored, from 0.13.4, in the C API and the bindings built on it (React Native,
+and the Swift and Kotlin packages once they move to engine 0.13.4); they used to
+search with the default instead. Unknown keys are ignored.
 
 **Errors:**
 

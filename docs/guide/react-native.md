@@ -277,10 +277,30 @@ The fused `score` is meaningful only as an ordering inside one result set — it
 
 | Platform | Location |
 |---|---|
-| iOS | `NSDocumentDirectory` (iCloud-excluded by default) |
-| Android | `Context.getFilesDir()` (app-private, no permissions needed) |
+| iOS | Application Support (`NSApplicationSupportDirectory`), excluded from backup. A database left in `Documents` by an older release is moved there on `initialize`. |
+| Android | `Context.getNoBackupFilesDir()` (app-private, excluded from Auto Backup). A database left in `getFilesDir()` is moved there on `initialize`. |
 
 No special permissions are required on either platform.
+
+## Closing and durability
+
+`db.close()` (and `TalaDBModule.close()`) closes the native database and
+releases its file, so the same name can be opened again.
+
+With the default durability every write is synced before it is acknowledged,
+and close has nothing left to sync. With `{"durability":{"flush_every_write":false}}`
+in the `initialize` config, writes are batched and `await db.flush()` is the
+durability barrier. Close flushes what is still batched; if that final flush
+fails, close **rejects** — the database is closed anyway, and writes since the
+last successful `flush()` may not be durable. From 0.13.4; earlier releases
+resolved and dropped the error. Calling `TalaDBModule.close()` again succeeds;
+on the object `openDB()` from `taladb` returns, a second `close()` rejects with
+"TalaDB database is closed", as any call after close does.
+
+When the app or a JS reload tears the runtime down, or `initialize` reopens
+over a database that is still open, the old database is closed without anyone
+to report to: a failed final flush there is lost (iOS logs it). Call
+`flush()` or `close()` yourself when you need to know.
 
 ## Migrations
 
