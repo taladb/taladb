@@ -314,8 +314,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-node-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-node-
+          # runner.arch too: two of the five Node runners share an OS with
+          # another architecture (ubuntu x64/arm64, macOS arm64/x64).
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-node-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-node-
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -518,10 +520,9 @@ jobs:
           path: packages/bindings/react-native/ios/TalaDBFfi.xcframework
 
       # The Swift package (taladb/taladb-swift) links this through a SwiftPM
-      # binaryTarget pinned by URL and checksum. Unlike the React Native
-      # xcframework above, its Headers carry only taladb.h and the module map,
-      # so Swift can `import TalaDBFFI` — the RN one also ships the C++
-      # HostObject sources, which a module map must not see.
+      # binaryTarget pinned by URL and checksum. Its Headers carry taladb.h
+      # and the module map, so Swift can `import TalaDBFFI`; the React Native
+      # xcframework above carries only taladb.h (no module map).
       - name: Swift xcframework (iOS, iOS simulator, macOS)
         run: |
           set -euo pipefail

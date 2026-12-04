@@ -48,7 +48,7 @@ fi
 
 # The triples package.json advertises must be the same five.
 node -e '
-  const t = require(process.argv[1] + "/package.json").napi.triples.additional.slice().sort();
+  const t = require(require("path").resolve(process.argv[1], "package.json")).napi.triples.additional.slice().sort();
   const want = ["aarch64-apple-darwin","aarch64-unknown-linux-gnu","x86_64-apple-darwin","x86_64-pc-windows-msvc","x86_64-unknown-linux-gnu"];
   if (JSON.stringify(t) !== JSON.stringify(want)) { console.error("::error::napi.triples changed: " + t.join(", ")); process.exit(1); }
 ' "$dir" || status=1
