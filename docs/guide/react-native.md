@@ -293,7 +293,9 @@ in the `initialize` config, writes are batched and `await db.flush()` is the
 durability barrier. Close flushes what is still batched; if that final flush
 fails, close **rejects** — the database is closed anyway, and writes since the
 last successful `flush()` may not be durable. From 0.13.4; earlier releases
-resolved and dropped the error. Closing twice is harmless.
+resolved and dropped the error. Calling `TalaDBModule.close()` again succeeds;
+on the object `openDB()` from `taladb` returns, a second `close()` rejects with
+"TalaDB database is closed", as any call after close does.
 
 When the app or a JS reload tears the runtime down, or `initialize` reopens
 over a database that is still open, the old database is closed without anyone
