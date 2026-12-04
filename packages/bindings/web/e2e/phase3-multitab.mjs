@@ -309,6 +309,121 @@ export async function run(browser, r) {
     await Q.close();
   });
 
+  // v0.13.4 M2 (E-02, E-03): real Wasm, real OPFS. Every failed open is
+  // checked against stored state, not only against the error text: the salt
+  // file's bytes, and the exact documents a correct open reads afterwards.
+  // (Raw file bytes are not compared: redb rewrites its allocator state on
+  // every clean close, including a correct open's; the control below shows
+  // it. Stored keys and values are compared byte for byte in the core tests
+  // of the same open path, `opfs_open_classifies_every_failure_...`.)
+  await r.test('encryption failures are classified, change nothing, and never replace the salt', async (r) => {
+    const R = await newTab(browser, { label: 'R' });
+    await R.evaluate(() => {
+      window.opfsState = async (name) => {
+        const root = await navigator.storage.getDirectory();
+        const read = async (f) => {
+          try { return new Uint8Array(await (await (await root.getFileHandle(f)).getFile()).arrayBuffer()); }
+          catch (e) { if (e.name === 'NotFoundError') return null; throw e; }
+        };
+        const db = await read(`taladb_${name}.redb`);
+        const salt = await read(`taladb_${name}.redb.salt`);
+        const sha = db && [...new Uint8Array(await crypto.subtle.digest('SHA-256', db))]
+          .map((x) => x.toString(16).padStart(2, '0')).join('');
+        const text = db && new TextDecoder('latin1').decode(db);
+        return { db: sha, dbBytes: db?.length ?? null, salt: salt && [...salt].join(','), saltBytes: salt?.length ?? null,
+          plaintextOnDisk: text ? text.includes('top-secret') : null };
+      };
+      window.docsOf = async (name, opts) => {
+        const db = await window.taladb.openDB(name, opts);
+        const docs = await db.collection('secret').find({});
+        await db.close();
+        return JSON.stringify(docs.map((d) => [d._id, d.s]).sort());
+      };
+      window.tryOpen = async (name, opts) => {
+        try { const db = await window.taladb.openDB(name, opts); await db.close(); return 'OPENED'; }
+        catch (e) { return String(e.message ?? e); }
+      };
+    });
+    const PASS = { passphrase: 'synthetic e2e passphrase' };
+    await R.evaluate(async (opts) => {
+      const db = await window.taladb.openDB('enc-m2.db', opts);
+      const c = db.collection('secret');
+      for (let i = 0; i < 200; i++) await c.insert({ n: i, s: `top-secret-${i}`, pad: 'x'.repeat(1000) });
+      await c.deleteMany({ n: { $gte: 3 } });
+      await db.close();
+    }, PASS);
+    // Compact in a separate open, so the sizes on either side are of a
+    // closed file and only compaction differs between them.
+    const preCompact = await R.evaluate(() => window.opfsState('enc-m2.db'));
+    const created = await R.evaluate(async (opts) => {
+      const db = await window.taladb.openDB('enc-m2.db', opts);
+      await db.compact();
+      const n = await db.collection('secret').count();
+      await db.close();
+      return { n };
+    }, PASS);
+    r.eq(created.n, 3, 'encrypted compaction keeps every record');
+    const base = await R.evaluate(() => window.opfsState('enc-m2.db'));
+    r.ok(base.dbBytes < preCompact.dbBytes,
+      `encrypted compaction shrank the OPFS file: ${preCompact.dbBytes} -> ${base.dbBytes} bytes`);
+    r.eq(base.salt, preCompact.salt, 'compaction left the salt byte-identical');
+    r.eq(base.saltBytes, 16, 'a new encrypted database has a 16-byte salt');
+    r.eq(base.plaintextOnDisk, false, 'no document plaintext in the OPFS file');
+    const docs = await R.evaluate((o) => window.docsOf('enc-m2.db', o), PASS);
+    const control = await R.evaluate(() => window.opfsState('enc-m2.db'));
+    r.note(`control: a correct open and close ${control.db === base.db ? 'kept' : 'changed'} the raw file hash`);
+
+    const wrong = await R.evaluate((n) => window.tryOpen(n, { passphrase: 'synthetic wrong input' }), 'enc-m2.db');
+    r.ok(/wrong passphrase, or the file was not encrypted with it/.test(wrong), `wrong passphrase is named: ${wrong.slice(0, 160)}`);
+    r.ok(!wrong.includes('synthetic wrong input'), 'the passphrase is not echoed');
+    const none = await R.evaluate((n) => window.tryOpen(n, {}), 'enc-m2.db');
+    r.ok(none !== 'OPENED', `an open without the passphrase is refused: ${none.slice(0, 160)}`);
+    const afterFailures = await R.evaluate(() => window.opfsState('enc-m2.db'));
+    r.eq(afterFailures.salt, base.salt, 'failed opens left the salt byte-identical');
+    r.eq(afterFailures.plaintextOnDisk, false, 'and wrote no plaintext');
+
+    // Lose the salt: refused, and no replacement is created.
+    const saltBytes = await R.evaluate(async () => {
+      const root = await navigator.storage.getDirectory();
+      const bytes = [...new Uint8Array(await (await (await root.getFileHandle('taladb_enc-m2.db.redb.salt')).getFile()).arrayBuffer())];
+      await root.removeEntry('taladb_enc-m2.db.redb.salt');
+      return bytes;
+    });
+    const missing = await R.evaluate((a) => window.tryOpen(a.n, a.o), { n: 'enc-m2.db', o: PASS });
+    r.ok(/salt file is missing/.test(missing), `a missing salt is named: ${missing.slice(0, 160)}`);
+    const afterMissing = await R.evaluate(() => window.opfsState('enc-m2.db'));
+    r.eq(afterMissing.salt, null, 'no replacement salt was created');
+
+    // Restore it: the original data opens again.
+    const restored = await R.evaluate(async (a) => {
+      const root = await navigator.storage.getDirectory();
+      const w = await (await root.getFileHandle('taladb_enc-m2.db.redb.salt', { create: true })).createWritable();
+      await w.write(new Uint8Array(a.bytes)); await w.close();
+      return window.docsOf('enc-m2.db', a.o);
+    }, { bytes: saltBytes, o: PASS });
+    r.eq(restored, docs, 'restoring the original salt opens exactly the same documents');
+    r.ok(restored.includes('top-secret-2') && !restored.includes('top-secret-3'), 'the three surviving records');
+
+    // A plaintext database opened with a passphrase: refused, no stray salt.
+    await R.evaluate(async () => {
+      const db = await window.taladb.openDB('plain-m2.db');
+      await db.collection('notes').insert({ t: 'plain' });
+      await db.close();
+    });
+    const plain = await R.evaluate((a) => window.tryOpen(a.n, a.o), { n: 'plain-m2.db', o: PASS });
+    r.ok(/this database is not encrypted/.test(plain), `plaintext database is named: ${plain.slice(0, 160)}`);
+    const plainAfter = await R.evaluate(() => window.opfsState('plain-m2.db'));
+    r.eq(plainAfter.salt, null, 'no salt file was left behind');
+    const plainDocs = await R.evaluate(async () => {
+      const db = await window.taladb.openDB('plain-m2.db');
+      const docs = await db.collection('notes').find({});
+      await db.close();
+      return docs.map((d) => d.t);
+    });
+    r.eq(JSON.stringify(plainDocs), JSON.stringify(['plain']), 'it still opens without a passphrase, unchanged');
+    await R.close();
+  });
+
   // `page.close()` without `db.close()` destroys the owner's worker mid-session:
   // no flush, no lock release by TalaDB. Only what was acknowledged may count.
   await r.test('an owner tab destroyed without close() hands over with acknowledged data intact', async (r) => {

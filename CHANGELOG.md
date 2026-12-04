@@ -1,5 +1,74 @@
 # Changelog
 
+## 0.13.4 — 2026-12-05
+
+A reliability release. No new features, no format change.
+
+### Fixes
+
+**Storage and indexes**
+
+- Table names are no longer kept for the life of the process. After about 4,000 HNSW rebuilds, no database in the process could create a table.
+- A collection no longer reads the index definitions of a collection whose name adds a trailing `:` (`b` and `b:`).
+- An index operation never acts on another collection's index when their keys collide (for example `b` + field `:x` and `b:` + field `x`).
+- `close()` reports a failed final flush under eventual durability, in Rust, Node.js, the C FFI and React Native. Before, batched writes could be lost while `close()` succeeded.
+- `compact()` now compacts encrypted databases; it used to return success without doing anything.
+- A corrupt HNSW graph no longer panics on insert. Dropping a vector index reports storage errors.
+- Legacy (redb 2) migration no longer overwrites an existing backup, and the backup's contents are synced.
+
+**Encryption**
+
+- A new database's salt is written durably (temporary file, sync, rename, directory sync on Unix) before anything is encrypted with it.
+- Browser: a missing salt is reported and never replaced, and encryption errors say what went wrong.
+- Rust: `aggregate` on a field-encrypted collection works on decrypted values.
+
+**Browser**
+
+- Tabs that open at the same time no longer wait 30 seconds and fail.
+- A tab whose takeover failed fails at once with the cause and retries a few times, instead of timing out on every call.
+- An OPFS write or flush error no longer disables the database until reload: the owner reopens it at the last durable state.
+- Short OPFS writes are errors. Configurations that differ only in key order are treated as the same.
+
+**Concurrency**
+
+- Writers that are waiting take turns again, as in 0.13.1. A waiting write is no longer held back for seconds. Reads never wait for writers.
+
+**Bindings and packaging**
+
+- `@taladb/node` ships all five advertised platforms, including Intel macOS and Linux arm64.
+- React Native: names containing NUL no longer reach another collection, and errors carry the engine's message.
+- C FFI: malformed search options are an error instead of being ignored.
+- Releases check every package and asset before anything is published, and npm receives exactly the tarballs that were checked.
+
+### Behavior changes
+
+- `close()` can return an error under eventual durability (`flush_every_write: false`). The database is closed either way. In React Native, `close()` can reject (JSI `close()` can throw).
+- With two or more concurrent writers to an in-memory database, or with `flush_every_write: false`, total write throughput is back at 0.13.1 levels, lower than 0.13.3. File databases with default durability are unchanged.
+- Writers still waiting when `close()` runs get "database is closed".
+- Admission order between writers is not a strict queue.
+- Browser: after an OPFS I/O failure under eventual durability, writes acknowledged since the last successful `flush()` are gone, and the error says so.
+- C FFI and React Native: malformed search options fail. React Native: NUL in a name, or a non-string name, is refused.
+- Creating an index whose key collides with another collection's index fails instead of silently doing nothing.
+- `compact()` on an encrypted database takes time and can return an error.
+
+### Performance
+
+- No workload is slower than in 0.13.3 beyond the release benchmark gate, apart from the multi-writer throughput change above. Results are unchanged.
+- `doc/count_indexed_eq/100000` on arm64 Linux, slower than 0.12.1 since 0.13.0, measured 0.97× against 0.12.1. Its benchmark exception (up to 8%) is unchanged and was not needed.
+
+### Known limitations
+
+- The Swift and Kotlin packages do not yet report the new `close()` error.
+- React Native was tested with 0.83 (New Architecture) on an iOS simulator and an Android emulator, not on devices. 0.73–0.75 were not tested.
+- Browsers were tested in Chrome, Firefox, WebKit and Safari 27 on macOS, not Safari on iOS.
+
+### Documentation
+
+- Guides cover what encryption does not hide, backups (including the salt file), browser storage eviction, retrying writes with an unknown outcome, React Native close and storage locations, the Node.js platforms (glibc 2.34+), and CLI limits. Several examples and limits were corrected.
+- `packages/bindings/web/pkg` is no longer committed. Build it with `pnpm --filter @taladb/web build`.
+
+No storage, index, snapshot or encryption format changed. The C ABI stays at version 2, Rust MSRV at 1.90, and defaults are unchanged. No migration is needed. 0.13.3 can open what 0.13.4 writes.
+
 ## 0.13.3 — 2026-11-21
 
 A React Native iOS hotfix. In 0.13.2 (and in every release checked back to 0.12.0), `@taladb/react-native` could not be installed or built in an iOS app. Android, the core engine and every other binding are unchanged.

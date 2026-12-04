@@ -38,6 +38,14 @@ By default each write is acknowledged only after its snapshot is written to
 IndexedDB. With `flush_every_write: false`, snapshots are written on a short
 timer (`flush_ms`, default 500 ms) so bulk inserts stay fast.
 
+The fallback is used only when the browser has no OPFS API. When the API is
+there but the browser refuses to store data in it, `openDB` fails with the
+browser's error instead of switching to IndexedDB, because a different backend
+would silently open a different (empty) database. We have seen this in WebKit
+sessions without persistent storage, such as an automated browser's temporary
+profile ("The operation failed for an unknown transient reason"); private
+browsing windows may behave the same way.
+
 ## Installation
 
 ```bash
@@ -446,7 +454,24 @@ When the owner closes, a waiting worker acquires the lock and opens committed
 storage. Requests carry an owner epoch. Outstanding requests can reject with an
 unknown outcome if the owner disappears after committing but before replying;
 the worker does not replay them. Applications should reconcile by document ID
-before retrying non-idempotent updates such as `$inc`.
+before retrying non-idempotent writes (see [Retrying writes safely](#retrying-writes-safely)).
+
+Tabs may open at the same time, for example when the browser restores a
+session. A tab that starts while the owner is still opening waits for it and
+joins once it is ready. If a surviving tab fails to take over (for example its
+Wasm file cannot be loaded after a deploy), its calls fail at once with the
+cause and `request was not executed`. The tab retries the takeover a few times
+with increasing delays, and becomes a client again when another tab becomes
+the owner.
+
+If an OPFS write or flush fails (for example `QuotaExceededError`), the
+operation rejects with the storage error and `outcome is unknown`. The owner
+then reopens the file under the lock it already holds, at the last durable
+state, and later operations work again. The failed operation is not retried.
+Writes acknowledged under `flush_every_write: false` but not yet flushed can be
+lost at that point, as on a crash. If the file cannot be reopened, every call
+reports the failure and `storageInfo().storageError` shows it; the owner never
+creates an empty database in its place.
 
 OPFS writes update the file directly; they do not export the database to IDB.
 When OPFS APIs are absent, the single owner uses a **32 MiB limited snapshot
@@ -460,11 +485,12 @@ Failure outcomes are reported as one of three kinds:
 
 - **Not executed** — `request was not executed` (for example, a request issued
   while this tab is taking over ownership). Safe to retry.
-- **Unknown** — `outcome is unknown`: the owner disappeared before replying, or
-  a default-durability IndexedDB write was applied in memory but its snapshot
-  failed. A later successful `flush()` persists such a write and reopening
-  discards it; until then further operations are rejected. Reconcile by
-  document ID before retrying.
+- **Unknown** — `outcome is unknown`: the owner disappeared before replying, an
+  OPFS write or flush failed, or a default-durability IndexedDB write was
+  applied in memory but its snapshot failed. In the IndexedDB case a later
+  successful `flush()` persists such a write and reopening discards it; until
+  then further operations are rejected. Reconcile by document ID before
+  retrying.
 - **Eventual** — with `flush_every_write: false` a write is acknowledged before
   it is durable. A failed background snapshot appears in
   `storageInfo().storageError` and is thrown by `flush()`. On OPFS, batched
@@ -472,7 +498,8 @@ Failure outcomes are reported as one of three kinds:
   flushed can be lost if the tab or worker ends first.
 
 Web Locks are required for persistent browser access. Additional tabs require
-BroadcastChannel and identical database configurations. Encrypted databases
+BroadcastChannel and identical database configurations (the same settings; key
+order does not matter). Encrypted databases
 remain single-tab. Database names must be nonempty and cannot contain `/`, `\`,
 or `:`. Close all tabs using an older worker before upgrading: the old snapshot
 protocol is not compatible with owner RPC.
@@ -482,7 +509,7 @@ protocol is not compatible with owner RPC.
 ```ts
 const status = await db.storageInfo?.()
 // { storage: 'opfs' | 'indexeddb', durableWrites, maxSnapshotBytes,
-//   storageError, hnsw: false, owner }
+//   storageError, hnsw: true, owner }
 const ownsStorage = await db.isPrimary?.()
 ```
 
@@ -491,6 +518,45 @@ authoritative query results. Ownership may change immediately after this check,
 so it is not an application-level lock for an outbox drainer or a scheduled job.
 Use a separate Web Lock for exclusive application work. Database migrations
 provided to `openDB` already use a separate lock to serialize migration runners.
+
+### Retrying writes safely
+
+TalaDB never retries a write by itself, because a write whose outcome is
+unknown may already have committed. Retrying it blindly can apply it twice:
+
+- An `insert` without an `_id` gets a new generated ID each time, so a retry
+  after an unknown outcome can store the same document twice.
+- An update such as `$inc` adds again on every retry.
+
+To make a retry safe, give documents a stable `_id` chosen by the application,
+for example an ID created once with the data and kept with it. Retrying such an
+insert either succeeds or fails with a duplicate-ID error, which tells you the
+first attempt committed. For updates, read the document first and decide
+whether the change is already there. Only `request was not executed` errors are
+safe to retry as they are.
+
+## Storage persistence and eviction
+
+OPFS and IndexedDB are browser-managed storage. TalaDB writes there durably,
+but the browser decides how long the data stays:
+
+- **Crash recovery is not eviction protection.** A closed tab, a crashed
+  worker or a power loss leaves the database at its last durable write; the
+  next open recovers it. Eviction is different: the browser deletes the
+  origin's whole storage, and the database is gone, with nothing to recover.
+- **Browsers evict best-effort storage.** Under storage pressure the browser
+  may delete an origin's data without notice. Safari also deletes
+  script-written storage after seven days of browser use without the user
+  interacting with the site.
+  Users can clear site data at any time.
+- **Persistent storage is a request.** `navigator.storage.persist()` asks the
+  browser to exempt the origin from eviction. Browsers may refuse, or grant it
+  only for installed or frequently used sites, and it does not stop the user
+  from clearing data. TalaDB does not call it; call it from your page (it is
+  not available in workers) and check `navigator.storage.persisted()`.
+- **Keep a copy of data you cannot lose.** Sync it to a server, or export it
+  (for example with `find()` per collection) to a file the user keeps. The
+  browser is the only copy of any data you do not back up.
 
 ## Change webhook
 
@@ -588,14 +654,18 @@ const db = await openDB('myapp.db', {
 ::: warning Not available through `openDB()`
 Snapshot export lives on the raw `@taladb/web` WASM handle, not on the database
 object `openDB()` returns, and the Node binding does not expose it at all. The
-example below uses the binding directly.
+raw handle is an **in-memory** database (`TalaDBWasm.openInMemory()` or
+`TalaDBWasm.openWithSnapshot(bytes)`); it cannot open the OPFS or IndexedDB
+database that `openDB()` uses. To back up that database, read its collections
+and save the documents (see [Storage persistence and eviction](#storage-persistence-and-eviction)).
 :::
 
 ```ts
-import init, { TalaDbWeb } from '@taladb/web'
+import init, { TalaDBWasm } from '@taladb/web'
 
 await init()
-const raw = TalaDbWeb.open('myapp.db')
+const raw = TalaDBWasm.openInMemory()
+// ... write data through raw.collection(name) ...
 
 // Export the whole database to a Uint8Array
 const bytes = raw.exportSnapshot()
@@ -624,7 +694,15 @@ allows another tab to acquire the OPFS file as the new primary.
   synchronous Wasm rebuild can still block the current thread on a large index.
 
 - **Snapshot size** — `exportSnapshot` and the IndexedDB fallback path
-  serialise the entire database to a `Uint8Array` in Wasm memory. This works
-  well for databases under ~50 MB. Beyond that, the serialisation overhead
-  becomes noticeable. OPFS-backed storage (the default when OPFS is available)
-  is not affected — it writes directly to the file with no in-memory copy.
+  serialise the entire database to a `Uint8Array` in Wasm memory. The
+  IndexedDB fallback is limited to 32 MiB. With default durability, a write
+  that would make the snapshot larger is reported with an unknown outcome, and
+  later operations are rejected until the database is reopened, which reloads
+  the last saved snapshot. OPFS-backed storage (the
+  default when OPFS is available) is not affected — it writes directly to the
+  file with no in-memory copy.
+
+- **OPFS file growth before `flush()`** — with `flush_every_write: false`,
+  commits are not made durable until `flush()` or `close()`, and the storage
+  engine does not reuse freed space until then, so the OPFS file can grow
+  during a long burst of unflushed writes. Call `flush()` periodically.

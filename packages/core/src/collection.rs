@@ -31,6 +31,121 @@ use crate::vector::{
     HnswOptions, META_HNSW_TABLE, META_VECTOR_TABLE, VectorDef, VectorMetric, VectorSearchResult,
     decode_f32_vec, encode_f32_vec, value_to_f32_vec, vec_meta_key, vec_table_name,
 };
+/// An index definition stored in a meta table, which records the collection
+/// and field(s) it belongs to. See `Collection::scan_meta`.
+///
+/// Meta keys are `"{collection}::{field}"` (`"{collection}::{f1}::{f2}…"` for
+/// compound indexes), which is not one-to-one: collection `b` with field `:x`
+/// and collection `b:` with field `x` both use `"b:::x"`, and so do compound
+/// fields `["x:", "y"]` and `["x", ":y"]` of one collection. A definition read
+/// by key therefore describes this index only if [`is_index`](Self::is_index)
+/// says so; otherwise the key belongs to another index, which must be neither
+/// used nor modified (v0.13.4 M1-F, N-02 residual). Stored keys are unchanged.
+trait MetaDef {
+    fn collection(&self) -> &str;
+    /// Whether this definition indexes exactly `fields`, in order. Does not
+    /// allocate: it runs on every vector search (`vector_def_in`).
+    fn has_fields(&self, fields: &[&str]) -> bool;
+    /// The indexed field(s), for error messages.
+    fn fields(&self) -> Vec<&str>;
+    fn is_index(&self, collection: &str, fields: &[&str]) -> bool {
+        self.collection() == collection && self.has_fields(fields)
+    }
+}
+fn is_single_field(field: &str, fields: &[&str]) -> bool {
+    matches!(fields, [only] if *only == field)
+}
+impl MetaDef for IndexDef {
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+    fn has_fields(&self, fields: &[&str]) -> bool {
+        is_single_field(&self.field, fields)
+    }
+    fn fields(&self) -> Vec<&str> {
+        vec![&self.field]
+    }
+}
+impl MetaDef for CompoundIndexDef {
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+    fn has_fields(&self, fields: &[&str]) -> bool {
+        self.fields
+            .iter()
+            .map(String::as_str)
+            .eq(fields.iter().copied())
+    }
+    fn fields(&self) -> Vec<&str> {
+        self.fields.iter().map(String::as_str).collect()
+    }
+}
+impl MetaDef for FtsDef {
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+    fn has_fields(&self, fields: &[&str]) -> bool {
+        is_single_field(&self.field, fields)
+    }
+    fn fields(&self) -> Vec<&str> {
+        vec![&self.field]
+    }
+}
+impl MetaDef for VectorDef {
+    fn collection(&self) -> &str {
+        &self.collection
+    }
+    fn has_fields(&self, fields: &[&str]) -> bool {
+        is_single_field(&self.field, fields)
+    }
+    fn fields(&self) -> Vec<&str> {
+        vec![&self.field]
+    }
+}
+
+/// What a meta key holds for the index being looked up. See [`MetaDef`].
+enum MetaSlot<T> {
+    /// No definition under the key.
+    Free,
+    /// This index's own definition.
+    Own(T),
+    /// Another index's definition, stored under the same key.
+    Taken(T),
+}
+
+/// Classify the definition stored under one meta key (`stored`, as read) for
+/// the index on `fields` of `collection`.
+fn meta_slot<T: MetaDef>(
+    stored: Option<Vec<u8>>,
+    collection: &str,
+    fields: &[&str],
+    decode: impl FnOnce(&[u8]) -> Result<T, TalaDbError>,
+) -> Result<MetaSlot<T>, TalaDbError> {
+    let Some(bytes) = stored else {
+        return Ok(MetaSlot::Free);
+    };
+    let def = decode(&bytes)?;
+    Ok(if def.is_index(collection, fields) {
+        MetaSlot::Own(def)
+    } else {
+        MetaSlot::Taken(def)
+    })
+}
+
+/// Creating an index whose meta key is already used by a different index
+/// (see [`MetaDef`]) would silently do nothing and leave the caller without an
+/// index, so it is refused.
+fn index_key_conflict(collection: &str, fields: &[&str], other: &dyn MetaDef) -> TalaDbError {
+    TalaDbError::InvalidOperation(format!(
+        "cannot create an index on {fields:?} of collection {collection:?}: its storage key \
+         is already used by the index on {:?} of collection {:?}. Rename the field or the \
+         collection so that a collection name ending in ':' is not combined with a field \
+         name starting or ending with ':'",
+        other.fields(),
+        other.collection(),
+    ))
+}
+
 #[path = "vector_api.rs"]
 mod vector_api;
 pub use vector_api::*;
@@ -530,8 +645,15 @@ impl Collection {
         let mut wtxn = self.backend.begin_write()?;
 
         // Idempotent: no-op if already exists
-        if wtxn.get(META_INDEXES_TABLE, meta_key.as_bytes())?.is_some() {
-            return Ok(());
+        match meta_slot(
+            wtxn.get(META_INDEXES_TABLE, meta_key.as_bytes())?,
+            &self.name,
+            &[field],
+            |v| Ok(postcard::from_bytes::<IndexDef>(v)?),
+        )? {
+            MetaSlot::Free => {}
+            MetaSlot::Own(_) => return Ok(()),
+            MetaSlot::Taken(other) => return Err(index_key_conflict(&self.name, &[field], &other)),
         }
 
         // Write index metadata
@@ -546,6 +668,11 @@ impl Collection {
         // completed index and metadata together at commit.
         let docs_table = docs_table_name(&self.name);
         let idx_table = index_table_name(&self.name, field);
+        // A table left behind by v0.13.3 (which maintained index tables for
+        // another collection's definitions, v0.13.4 M1 / N-02) may hold stale
+        // entries. Rebuild from scratch; in a healthy database the table does
+        // not exist and this is a no-op.
+        wtxn.delete_table(&idx_table)?;
         let mut arrays = 0u64;
         for_each_document_batch(wtxn.as_mut(), &docs_table, &mut |wtxn, docs| {
             let mut keys = Vec::new();
@@ -578,7 +705,16 @@ impl Collection {
         let meta_key = meta_key(&self.name, field);
         let mut wtxn = self.backend.begin_write()?;
 
-        if wtxn.get(META_INDEXES_TABLE, meta_key.as_bytes())?.is_none() {
+        // Another index stored under the same key is not this one to drop.
+        if !matches!(
+            meta_slot(
+                wtxn.get(META_INDEXES_TABLE, meta_key.as_bytes())?,
+                &self.name,
+                &[field],
+                |v| Ok(postcard::from_bytes::<IndexDef>(v)?),
+            )?,
+            MetaSlot::Own(_)
+        ) {
             return Err(TalaDbError::IndexNotFound(meta_key));
         }
 
@@ -604,8 +740,15 @@ impl Collection {
         let mut wtxn = self.backend.begin_write()?;
 
         // Idempotent: no-op if already exists
-        if wtxn.get(META_FTS_TABLE, meta_key.as_bytes())?.is_some() {
-            return Ok(());
+        match meta_slot(
+            wtxn.get(META_FTS_TABLE, meta_key.as_bytes())?,
+            &self.name,
+            &[field],
+            |v| Ok(decode_fts_def(v)?),
+        )? {
+            MetaSlot::Free => {}
+            MetaSlot::Own(_) => return Ok(()),
+            MetaSlot::Taken(other) => return Err(index_key_conflict(&self.name, &[field], &other)),
         }
 
         let def = FtsDef {
@@ -620,6 +763,17 @@ impl Collection {
         let docs_table = docs_table_name(&self.name);
         let fts_table = fts_table_name(&self.name, field);
         let len_table = fts_len_table_name(&self.name, field);
+        // A table left behind by v0.13.3 (which maintained index tables for
+        // another collection's definitions, v0.13.4 M1 / N-02) may hold stale
+        // entries. Rebuild from scratch; in a healthy database the table does
+        // not exist and this is a no-op.
+        for table in [
+            &fts_table,
+            &len_table,
+            &fts_stats_table_name(&self.name, field),
+        ] {
+            wtxn.delete_table(table)?;
+        }
         let mut stats = FtsStats::default();
         // Batch writes without publishing metadata before the final commit.
         for_each_document_batch(wtxn.as_mut(), &docs_table, &mut |wtxn, docs| {
@@ -661,7 +815,16 @@ impl Collection {
         let meta_key = format!("{}::{}", self.name, field);
         let mut wtxn = self.backend.begin_write()?;
 
-        if wtxn.get(META_FTS_TABLE, meta_key.as_bytes())?.is_none() {
+        // Another index stored under the same key is not this one to drop.
+        if !matches!(
+            meta_slot(
+                wtxn.get(META_FTS_TABLE, meta_key.as_bytes())?,
+                &self.name,
+                &[field],
+                |v| Ok(decode_fts_def(v)?),
+            )?,
+            MetaSlot::Own(_)
+        ) {
             return Err(TalaDbError::IndexNotFound(format!("fts:{meta_key}")));
         }
 
@@ -1006,11 +1169,15 @@ impl Collection {
         let mut wtxn = self.backend.begin_write()?;
 
         // Idempotent
-        if wtxn
-            .get(META_COMPOUND_TABLE, meta_key.as_bytes())?
-            .is_some()
-        {
-            return Ok(());
+        match meta_slot(
+            wtxn.get(META_COMPOUND_TABLE, meta_key.as_bytes())?,
+            &self.name,
+            fields,
+            |v| Ok(postcard::from_bytes::<CompoundIndexDef>(v)?),
+        )? {
+            MetaSlot::Free => {}
+            MetaSlot::Own(_) => return Ok(()),
+            MetaSlot::Taken(other) => return Err(index_key_conflict(&self.name, fields, &other)),
         }
 
         let def = CompoundIndexDef {
@@ -1026,6 +1193,11 @@ impl Collection {
         // Backfill existing documents
         let docs_table = docs_table_name(&self.name);
         let ctable = compound_table_name(&self.name, fields);
+        // A table left behind by v0.13.3 (which maintained index tables for
+        // another collection's definitions, v0.13.4 M1 / N-02) may hold stale
+        // entries. Rebuild from scratch; in a healthy database the table does
+        // not exist and this is a no-op.
+        wtxn.delete_table(&ctable)?;
         for_each_document_batch(wtxn.as_mut(), &docs_table, &mut |wtxn, docs| {
             let mut keys = Vec::new();
             for doc in docs {
@@ -1055,10 +1227,16 @@ impl Collection {
         let meta_key = compound_meta_key(&self.name, fields);
         let mut wtxn = self.backend.begin_write()?;
 
-        if wtxn
-            .get(META_COMPOUND_TABLE, meta_key.as_bytes())?
-            .is_none()
-        {
+        // Another index stored under the same key is not this one to drop.
+        if !matches!(
+            meta_slot(
+                wtxn.get(META_COMPOUND_TABLE, meta_key.as_bytes())?,
+                &self.name,
+                fields,
+                |v| Ok(postcard::from_bytes::<CompoundIndexDef>(v)?),
+            )?,
+            MetaSlot::Own(_)
+        ) {
             return Err(TalaDbError::IndexNotFound(format!("compound:{meta_key}")));
         }
 
@@ -1077,13 +1255,18 @@ impl Collection {
         self.scan_meta(rtxn, META_COMPOUND_TABLE, |v| Ok(postcard::from_bytes(v)?))
     }
 
-    /// Decode every entry of a meta table whose key belongs to this collection.
+    /// Decode every entry of a meta table that belongs to this collection.
     ///
     /// Meta keys are `"{collection}::{...}"`, so the collection's entries form a
     /// contiguous key range — this seeks straight to it instead of reading the
     /// whole table and filtering, and streams the values rather than
     /// materialising every row first.
-    fn scan_meta<T>(
+    ///
+    /// The range is not exact: collection `b:` stores `"b:::v"`, which also
+    /// starts with `"b::"`. Each definition records its collection, so entries
+    /// of another collection are skipped here (v0.13.4 M1 / N-02). Stored keys
+    /// are unchanged.
+    fn scan_meta<T: MetaDef>(
         &self,
         rtxn: &dyn crate::engine::ReadTxn,
         table: &str,
@@ -1106,7 +1289,9 @@ impl Collection {
             std::ops::Bound::Excluded(end.as_slice()),
             &mut |_, v| match decode(v) {
                 Ok(def) => {
-                    out.push(def);
+                    if def.collection() == self.name {
+                        out.push(def);
+                    }
                     Ok(crate::engine::ScanFlow::Continue)
                 }
                 Err(e) => {
@@ -1173,8 +1358,17 @@ impl Collection {
         let meta_key = vec_meta_key(&self.name, field);
         let mut wtxn = self.backend.begin_write()?;
 
-        if let Some(bytes) = wtxn.get(META_VECTOR_TABLE, meta_key.as_bytes())? {
-            let existing: VectorDef = postcard::from_bytes(&bytes)?;
+        let existing = match meta_slot(
+            wtxn.get(META_VECTOR_TABLE, meta_key.as_bytes())?,
+            &self.name,
+            &[field],
+            |v| Ok(postcard::from_bytes::<VectorDef>(v)?),
+        )? {
+            MetaSlot::Free => None,
+            MetaSlot::Own(def) => Some(def),
+            MetaSlot::Taken(other) => return Err(index_key_conflict(&self.name, &[field], &other)),
+        };
+        if let Some(existing) = existing {
             if existing.dimensions != dimensions || existing.metric != metric.unwrap_or_default() {
                 return Err(TalaDbError::InvalidOperation(
                     "existing vector index has different dimensions or metric".into(),
@@ -1208,6 +1402,11 @@ impl Collection {
             std::ops::Bound::Unbounded,
         )?;
         let vtable = vec_table_name(&self.name, field);
+        // A table left behind by v0.13.3 (which maintained index tables for
+        // another collection's definitions, v0.13.4 M1 / N-02) may hold stale
+        // entries. Rebuild from scratch; in a healthy database the table does
+        // not exist and this is a no-op.
+        wtxn.delete_table(&vtable)?;
         // Flat backfill keeps a single encoded copy; graph construction reads it.
         let mut encoded: Vec<([u8; 16], Vec<u8>)> = Vec::new();
         for (_, doc_bytes) in existing {
@@ -1251,7 +1450,16 @@ impl Collection {
         let meta_key = vec_meta_key(&self.name, field);
         let mut wtxn = self.backend.begin_write()?;
 
-        if wtxn.get(META_VECTOR_TABLE, meta_key.as_bytes())?.is_none() {
+        // Another index stored under the same key is not this one to drop.
+        if !matches!(
+            meta_slot(
+                wtxn.get(META_VECTOR_TABLE, meta_key.as_bytes())?,
+                &self.name,
+                &[field],
+                |v| Ok(postcard::from_bytes::<VectorDef>(v)?),
+            )?,
+            MetaSlot::Own(_)
+        ) {
             return Err(TalaDbError::VectorIndexNotFound(format!(
                 "{}::{}",
                 self.name, field
@@ -1272,9 +1480,10 @@ impl Collection {
         wtxn.apply_batch(&vtable, &ops)?;
         bump_revision(wtxn.as_mut(), &vtable)?;
 
-        // Remove both legacy HNSW metadata and the persistent graph.
-        let hnsw_meta_key = format!("{}::{}", self.name, field);
-        let _ = wtxn.delete(META_HNSW_TABLE, hnsw_meta_key.as_bytes());
+        // Remove both legacy HNSW metadata and the persistent graph. `delete`
+        // creates a missing table rather than failing, so an error here is a
+        // real storage failure and must abort the drop (v0.13.4 M1 / N-07).
+        wtxn.delete(META_HNSW_TABLE, meta_key.as_bytes())?;
         self.drop_graph_in(wtxn.as_mut(), field)?;
 
         wtxn.delete(META_VECTOR_TABLE, meta_key.as_bytes())?;
@@ -2452,6 +2661,12 @@ impl Collection {
     /// that any available index can be used to narrow the candidate set before
     /// the remaining stages run. An unfiltered, bounded `$sort` is instead served
     /// directly from that field's index — see `aggregate_via_sorted_index`.
+    ///
+    /// With `with_field_encryption` (the `encryption` feature), every stage
+    /// sees decrypted values, except a leading `$match`: like
+    /// [`find`](Self::find), it is evaluated on stored values, so it cannot
+    /// match an encrypted field by value (`$eq` never matches, `$ne` always
+    /// does). Filter on plaintext fields there.
     pub fn aggregate(
         &self,
         pipeline: crate::aggregate::Pipeline,
@@ -2502,6 +2717,12 @@ impl Collection {
             (docs, 0usize)
         };
 
+        // Field-encrypted values are decrypted before any stage sees them, as
+        // `find` returns them. Without this, `$group`, `$sum`, `$sort` and the
+        // returned documents worked on ciphertext bytes. A leading `$match`
+        // above is planned on stored values, so it still cannot match an
+        // encrypted field by value — the same rule as `find`.
+        let initial_docs = self.decrypt_docs(initial_docs)?;
         execute_pipeline(initial_docs, &pipeline[rest_start..])
     }
 

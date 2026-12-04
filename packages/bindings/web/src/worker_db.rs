@@ -16,13 +16,6 @@ use web_sys::FileSystemSyncAccessHandle;
 #[cfg(target_arch = "wasm32")]
 use taladb_core::engine::RedbBackend;
 use taladb_core::{Database, Document, Filter, HnswOptions, Update, Value, VectorMetric};
-// Encryption is only wired on the wasm OPFS open path — gate the imports the
-// same way as `open_with_config_and_opfs` so native workspace builds (CI's
-// cargo check/clippy) don't see them as unused.
-#[cfg(target_arch = "wasm32")]
-use std::sync::Arc;
-#[cfg(target_arch = "wasm32")]
-use taladb_core::{EncryptedBackend, MIN_PBKDF2_ITERATIONS, StorageBackend, derive_key};
 
 use crate::doc_to_json;
 // Only the two OPFS constructors use this, and both are wasm32-only.
@@ -220,32 +213,22 @@ impl WorkerDB {
         // the plain and the encrypted case.
         let redb_backend = open_opfs_upgrading_if_needed(&sync_handle)?;
 
-        // When a passphrase is supplied, wrap the OPFS-backed storage in the
-        // AES-GCM-256 EncryptedBackend so every value is ciphertext at rest —
-        // the same construction as the native `open_encrypted`. The 16-byte
-        // salt is generated and persisted by the JS worker (an OPFS sidecar)
-        // and passed in, so key derivation is deterministic across opens.
-        let backend: Box<dyn StorageBackend> = match passphrase {
-            Some(passphrase) => {
-                if passphrase.is_empty() {
-                    return Err(JsValue::from_str("encryption passphrase must not be empty"));
-                }
-                let salt = salt.ok_or_else(|| {
-                    JsValue::from_str("encryption salt is required when a passphrase is given")
-                })?;
-                if salt.len() != 16 {
-                    return Err(JsValue::from_str("encryption salt must be 16 bytes"));
-                }
-                let key = derive_key(&passphrase, &salt, MIN_PBKDF2_ITERATIONS)
-                    .map_err(|e| JsValue::from_str(&e.to_string()))?;
-                let raw: Arc<dyn StorageBackend> = Arc::new(redb_backend);
-                Box::new(EncryptedBackend::new(raw, key))
-            }
-            None => Box::new(redb_backend),
-        };
-
-        let db = Database::open_with_backend(backend)
-            .map_err(|e: taladb_core::TalaDbError| JsValue::from_str(&e.to_string()))?;
+        // When a passphrase is supplied, open through the core's encrypted open:
+        // the raw bytes are classified first, exactly as the native
+        // `open_encrypted` does, so a plaintext database, a missing salt and a
+        // wrong passphrase are refused with the same messages and before
+        // anything is written. The 16-byte salt is an OPFS sidecar the JS
+        // worker reads, and creates only for a brand-new database file; it
+        // passes `null` when there is none, and no salt is ever invented here.
+        let db = match passphrase {
+            Some(passphrase) => Database::open_encrypted_backend(
+                Box::new(redb_backend),
+                &passphrase,
+                salt.as_deref(),
+            ),
+            None => Database::open_with_backend(Box::new(redb_backend)),
+        }
+        .map_err(|e: taladb_core::TalaDbError| JsValue::from_str(&e.to_string()))?;
         if let Some(json) = config_json {
             let config: taladb_core::TalaDbConfig = serde_json::from_str(&json)
                 .map_err(|e| JsValue::from_str(&format!("invalid config JSON: {e}")))?;

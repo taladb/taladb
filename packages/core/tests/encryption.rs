@@ -485,3 +485,130 @@ fn field_encryption_survives_snapshot_round_trip() {
     assert_eq!(docs[0].get("name"), Some(&s("Alice")));
     assert_eq!(docs[0].get("token"), Some(&s("abc123")));
 }
+
+/// v0.13.4 M2: `aggregate` decrypts field-encrypted values before any stage
+/// runs, as `find` does. It used to run every stage on the ciphertext bytes:
+/// `$sum` over an encrypted field returned 0, `$group` by it put each document
+/// in its own group, and returned documents carried ciphertext.
+#[test]
+fn aggregate_sees_field_encrypted_values_decrypted() {
+    use taladb::aggregate::{Accumulator, GroupKey, Stage};
+    use taladb::{SortDirection, SortSpec};
+    let (db, _key) = field_enc_db();
+    let people = db.collection("people").unwrap().with_field_encryption(
+        vec!["salary".into(), "team".into()],
+        Zeroizing::new([42u8; 32]),
+    );
+    for (team, salary) in [("a", 10), ("a", 20), ("b", 5), ("b", 7), ("b", 1)] {
+        people
+            .insert(vec![
+                ("team".into(), s(team)),
+                ("salary".into(), i(salary)),
+                ("open".into(), s("yes")),
+            ])
+            .unwrap();
+    }
+    let mut groups = people
+        .aggregate(vec![Stage::Group {
+            key: GroupKey::Field("team".into()),
+            accumulators: vec![("total".into(), Accumulator::Sum("salary".into()))],
+        }])
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.get("_id").cloned(), d.get("total").cloned()))
+        .collect::<Vec<_>>();
+    groups.sort_by_key(|(k, _)| format!("{k:?}"));
+    assert_eq!(
+        groups,
+        vec![(Some(s("a")), Some(i(30))), (Some(s("b")), Some(i(13)))]
+    );
+
+    // The leading `$match` + `$group` path decodes only the fields it needs.
+    let matched = people
+        .aggregate(vec![
+            Stage::Match(Filter::Eq("open".into(), s("yes"))),
+            Stage::Group {
+                key: GroupKey::Null,
+                accumulators: vec![("total".into(), Accumulator::Sum("salary".into()))],
+            },
+        ])
+        .unwrap();
+    assert_eq!(matched[0].get("total"), Some(&i(43)));
+
+    // Returned documents carry plaintext, sorted by the decrypted value.
+    let sorted = people
+        .aggregate(vec![
+            Stage::Sort(vec![SortSpec {
+                field: "salary".into(),
+                direction: SortDirection::Desc,
+            }]),
+            Stage::Limit(2),
+        ])
+        .unwrap();
+    let top: Vec<_> = sorted.iter().map(|d| d.get("salary").cloned()).collect();
+    assert_eq!(top, vec![Some(i(20)), Some(i(10))]);
+
+    // A leading `$match` still cannot match an encrypted field by value,
+    // exactly as `find` cannot.
+    let by_value = people
+        .aggregate(vec![Stage::Match(Filter::Eq("team".into(), s("a")))])
+        .unwrap();
+    assert!(by_value.is_empty());
+    // A `$match` after another stage sees decrypted values.
+    let later = people
+        .aggregate(vec![
+            Stage::Sort(vec![SortSpec {
+                field: "salary".into(),
+                direction: SortDirection::Asc,
+            }]),
+            Stage::Match(Filter::Eq("team".into(), s("a"))),
+        ])
+        .unwrap();
+    assert_eq!(later.len(), 2);
+
+    // `$project` keeps the decrypted value.
+    let projected = people
+        .aggregate(vec![
+            Stage::Match(Filter::Eq("open".into(), s("yes"))),
+            Stage::Project {
+                fields: vec!["salary".into()],
+                include: true,
+                keep_id: true,
+            },
+        ])
+        .unwrap();
+    let mut salaries: Vec<_> = projected.iter().map(|d| d.get("salary").cloned()).collect();
+    salaries.sort_by_key(|v| format!("{v:?}"));
+    assert_eq!(
+        salaries,
+        [1, 10, 20, 5, 7].map(|n| Some(i(n))).to_vec(),
+        "projected values are plaintext"
+    );
+
+    // Aggregating decrypts in memory only: the stored values stay ciphertext.
+    let raw = db.collection("people").unwrap();
+    assert!(
+        raw.find(Filter::All).unwrap().iter().all(|d| matches!(
+            d.get("salary"),
+            Some(Value::Bytes(_))
+        ) && matches!(
+            d.get("team"),
+            Some(Value::Bytes(_))
+        )),
+        "stored encrypted fields are unchanged ciphertext"
+    );
+
+    // A value that does not decrypt fails the aggregation; it is never
+    // skipped or passed through as ciphertext.
+    let wrong = db.collection("people").unwrap().with_field_encryption(
+        vec!["salary".into(), "team".into()],
+        Zeroizing::new([7u8; 32]),
+    );
+    let err = wrong
+        .aggregate(vec![Stage::Group {
+            key: GroupKey::Null,
+            accumulators: vec![("total".into(), Accumulator::Sum("salary".into()))],
+        }])
+        .unwrap_err();
+    assert_eq!(err.code(), "Encryption", "{err}");
+}

@@ -190,8 +190,12 @@ export async function run(browser, r) {
       return t;
     });
     const log = await hook.waitFor(3, 10000);
-    const stamps = log.map((e) => e.body.timestamp);
-    const drift = stamps.map((s, i) => s - commitTimes[i]);
+    // Pair each event with its own insert. Events for different documents
+    // are delivered concurrently, so they can reach the server in any order
+    // (WebKit reorders them about one run in three); the log index is not
+    // the commit index.
+    r.eq(log.map((e) => e.body.document.seq).sort(), [0, 1, 2], 'one event per insert');
+    const drift = log.map((e) => e.body.timestamp - commitTimes[e.body.document.seq]);
     r.ok(
       drift.every((d) => d >= 0 && d < 1000),
       `timestamps track commit time (drift ${JSON.stringify(drift)}ms)`,

@@ -148,6 +148,164 @@ const SNAPSHOT_VERSION: u32 = 1;
 /// This cap prevents that while being far larger than any real document.
 const MAX_SNAPSHOT_ENTRY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
+/// Length of the random salt stored beside an encrypted database.
+#[cfg(feature = "encryption")]
+const SALT_LEN: usize = 16;
+
+#[cfg(feature = "encryption")]
+fn missing_salt_error(salt_name: Option<&str>) -> TalaDbError {
+    let file = salt_name.map(|n| format!(" `{n}`")).unwrap_or_default();
+    TalaDbError::Encryption(format!(
+        "this database is encrypted but its salt file{file} is missing; the key \
+         cannot be derived without it. Restore the file. Nothing was changed"
+    ))
+}
+
+/// Write a new salt sidecar so that it is complete and durable before any data
+/// is encrypted under the key derived from it (E-01).
+///
+/// The bytes go to a temporary file, are synced, and are then renamed into
+/// place, so the sidecar is either absent or whole, never short. On Unix the
+/// directory is synced as well, unless the filesystem cannot do that (see
+/// [`sync_parent_dir`]). Other platforms have no portable directory sync in
+/// `std`; there the file's contents are synced but the rename's durability is
+/// the filesystem's. If the directory sync fails, the open fails with the
+/// whole salt in place, and the next open syncs it before encrypting anything
+/// ([`sync_existing_salt`]).
+///
+/// The caller holds the database file's lock and found no salt under it, so no
+/// other TalaDB open of this database can create one meanwhile. The rename is
+/// still refused if a salt has appeared. The check and the rename are two
+/// steps, so a salt file another program writes between them is replaced;
+/// `std` has no portable rename that refuses to replace.
+#[cfg(feature = "encryption")]
+fn write_new_salt(salt_path: &Path, salt: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = salt_path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp);
+    // A temporary file from an interrupted attempt holds no salt anyone used.
+    // Remove it so the new one is created with restricted permissions.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let placed = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        // Scoped so the file is closed before the rename (Windows refuses to
+        // rename an open file).
+        {
+            let mut file = options.open(&tmp)?;
+            salt_fault(SaltStep::Write)?;
+            file.write_all(salt)?;
+            salt_fault(SaltStep::SyncFile)?;
+            file.sync_all()?;
+        }
+        if salt_path.try_exists()? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "a salt file appeared while a new one was being created",
+            ));
+        }
+        std::fs::rename(&tmp, salt_path)
+    })();
+    if let Err(e) = placed {
+        // Report the original error. Removing the temporary file is best
+        // effort: a leftover one is never read as a salt.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    salt_fault(SaltStep::SyncDir)?;
+    sync_parent_dir(salt_path)
+}
+
+/// Make an existing salt durable before the first data is encrypted under it.
+///
+/// Called for a salt found beside a database that holds no data. That can be
+/// a salt whose creation failed after the rename, when the directory sync
+/// failed, or one an earlier release wrote without syncing. The open that
+/// created it failed before writing, so this open is the first to encrypt
+/// anything under it: sync its contents (Unix) and its directory entry first,
+/// as [`write_new_salt`] does. The file is opened read-only and not changed.
+#[cfg(feature = "encryption")]
+fn sync_existing_salt(salt_path: &Path) -> std::io::Result<()> {
+    // Windows needs write access to flush a file, and this path never opens
+    // a salt for writing; there durability is the filesystem's, as for the
+    // rename in `write_new_salt`.
+    #[cfg(unix)]
+    std::fs::File::open(salt_path)?.sync_all()?;
+    salt_fault(SaltStep::SyncDir)?;
+    sync_parent_dir(salt_path)
+}
+
+/// Make a new directory entry in `path`'s directory durable.
+#[cfg(all(feature = "encryption", unix))]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    // Some filesystems (network, FUSE, VM-shared folders) cannot open or sync
+    // a directory and say so with EACCES, EINVAL or ENOTSUP. A directory this
+    // process may write but not read (EACCES/EPERM on the open) cannot be
+    // synced either. There the directory entry is as durable as the filesystem
+    // makes it, as on platforms without a directory sync; failing the open
+    // would not make it more durable, and every retry would fail the same way.
+    // Every other error, such as EIO, fails the open.
+    let unsupported = |e: &std::io::Error| {
+        matches!(
+            e.kind(),
+            std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::Unsupported
+                | std::io::ErrorKind::PermissionDenied
+        )
+    };
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if unsupported(&e) => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(all(feature = "encryption", not(unix)))]
+fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The steps of [`write_new_salt`] a test can make fail.
+#[cfg(feature = "encryption")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaltStep {
+    Write,
+    SyncFile,
+    SyncDir,
+}
+
+#[cfg(all(feature = "encryption", not(test)))]
+#[inline(always)]
+fn salt_fault(_step: SaltStep) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(all(feature = "encryption", test))]
+thread_local! {
+    static SALT_FAULT: std::cell::Cell<Option<SaltStep>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(feature = "encryption", test))]
+fn salt_fault(step: SaltStep) -> std::io::Result<()> {
+    if SALT_FAULT.with(std::cell::Cell::get) == Some(step) {
+        return Err(std::io::Error::other(format!("injected {step:?} failure")));
+    }
+    Ok(())
+}
+
 /// The main TalaDB database handle.
 #[derive(Clone)]
 pub struct Database {
@@ -183,16 +341,32 @@ impl Database {
                 .map(|v| format!("{v}."))
                 .unwrap_or_default()
         ));
-        // Read the salt, but create a missing one only once the file is known to
-        // be new: a sidecar invented for a plaintext file is left behind when the
-        // open fails, and one invented for existing ciphertext derives a key that
-        // can never decrypt it.
+        let salt_name = salt_path.file_name().map_or_else(
+            || salt_path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        // Take the database file's lock before touching the salt. Every opener
+        // of this file reads, and a new one creates, the salt only while
+        // holding it, so two opens can never act on different salts.
+        let raw = RedbBackend::open(path)?;
+        // Classify the raw bytes before the salt is read, created, or used, and
+        // before anything is written (S1). `true` = a new database.
+        let fresh = Self::classify_for_encryption(&raw)?;
         let existing_salt = match std::fs::read(&salt_path) {
-            Ok(salt) if salt.len() == 16 => Some(salt),
-            Ok(_) => {
-                return Err(TalaDbError::Encryption(
-                    "invalid encryption salt file".into(),
-                ));
+            Ok(salt) if salt.len() == SALT_LEN => Some(salt),
+            Ok(salt) => {
+                // Only a release before 0.13.4 could leave a short salt. Beside
+                // a database with no data, deleting it is safe.
+                let hint = if fresh {
+                    "; the database holds no data, so the salt file can be deleted to start over"
+                } else {
+                    ""
+                };
+                return Err(TalaDbError::Encryption(format!(
+                    "invalid encryption salt file `{salt_name}` ({} bytes, expected {SALT_LEN}){hint}. \
+                     Nothing was changed",
+                    salt.len()
+                )));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => {
@@ -201,74 +375,128 @@ impl Database {
                 )));
             }
         };
-        let raw = RedbBackend::open(path)?;
-        // Classify the raw bytes before the salt is created or anything is
-        // written (S1). `true` = a new database.
-        let fresh = {
-            use migration::StoredState;
-            let txn = raw.begin_read()?;
-            match migration::stored_state(txn.as_ref())? {
-                StoredState::Empty => true,
-                // Ciphertext where plaintext metadata would be: encrypted.
-                StoredState::Unreadable(TalaDbError::Encryption(_)) => false,
-                // Malformed, but not ciphertext: no passphrase can help.
-                StoredState::Unreadable(e) => return Err(e),
-                StoredState::Readable(_) => {
-                    return Err(TalaDbError::Encryption(
-                        match migration::probe_documents(txn.as_ref())? {
-                            // A plaintext version record over encrypted documents
-                            // is what an open without the passphrase in 0.13.1
-                            // and earlier leaves behind.
-                            StoredState::Unreadable(_) => {
-                                "this database's schema version record is not encrypted but \
-                                 its documents are: the damage an open without the passphrase \
-                                 causes in TalaDB 0.13.1 and earlier. The documents are intact; \
-                                 see the 0.13.2 release notes to repair it. Nothing was changed"
-                            }
-                            _ => {
-                                "this database is not encrypted; open it without a passphrase. \
-                                 Nothing was changed"
-                            }
-                        }
-                        .into(),
-                    ));
-                }
-            }
-        };
+        // Create a missing salt only once the file is known to be new: a
+        // sidecar invented for a plaintext file is left behind when the open
+        // fails, and one invented for existing ciphertext derives a key that
+        // can never decrypt it.
         let salt = match existing_salt {
-            Some(salt) => salt,
-            None if !fresh => {
-                return Err(TalaDbError::Encryption(format!(
-                    "this database is encrypted but its salt file `{}` is missing; the key \
-                     cannot be derived without it. Restore the file. Nothing was changed",
-                    salt_path.file_name().map_or_else(
-                        || salt_path.display().to_string(),
-                        |n| n.to_string_lossy().into_owned()
-                    )
-                )));
-            }
-            None => {
-                let mut salt = vec![0u8; 16];
-                getrandom::fill(&mut salt).map_err(|e| TalaDbError::Encryption(e.to_string()))?;
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                use std::io::Write;
-                options
-                    .open(&salt_path)
-                    .and_then(|mut file| file.write_all(&salt))
-                    .map_err(|e| {
-                        TalaDbError::Storage(format!("cannot write encryption salt: {e}"))
-                    })?;
+            // Nothing is encrypted under this salt yet, and an earlier open
+            // may have failed before making it durable: do that now.
+            Some(salt) if fresh => {
+                sync_existing_salt(&salt_path).map_err(|e| {
+                    TalaDbError::Storage(format!("cannot sync encryption salt: {e}"))
+                })?;
                 salt
             }
+            Some(salt) => salt,
+            None if fresh => {
+                let mut salt = vec![0u8; SALT_LEN];
+                getrandom::fill(&mut salt).map_err(|e| TalaDbError::Encryption(e.to_string()))?;
+                write_new_salt(&salt_path, &salt).map_err(|e| {
+                    TalaDbError::Storage(format!("cannot write encryption salt: {e}"))
+                })?;
+                salt
+            }
+            None => {
+                // On a filesystem that loses a rename in a crash, the salt can
+                // survive only under its temporary name. Point at it.
+                let mut tmp = salt_path.as_os_str().to_owned();
+                tmp.push(".tmp");
+                let err = missing_salt_error(Some(&salt_name));
+                return Err(match (err, std::path::Path::new(&tmp).is_file()) {
+                    (TalaDbError::Encryption(msg), true) => TalaDbError::Encryption(format!(
+                        "{msg}. A file `{salt_name}.tmp` exists: if it is {SALT_LEN} bytes it \
+                         may be the salt; rename it to `{salt_name}` and open again"
+                    )),
+                    (err, _) => err,
+                });
+            }
         };
-        let raw: Arc<dyn StorageBackend> = Arc::new(raw);
-        let key = crypto::derive_key(passphrase, &salt, crypto::MIN_PBKDF2_ITERATIONS)?;
+        Self::open_encrypted_raw(Arc::new(raw), passphrase, &salt)
+    }
+
+    /// Open an encrypted database over a raw backend whose salt the caller
+    /// stores itself, as the browser binding does with its OPFS sidecar.
+    /// `salt` is `None` when the caller has none. Classifies the stored bytes
+    /// first, exactly as [`open_encrypted`](Self::open_encrypted) does, so the
+    /// same opens are refused with the same messages and nothing is written
+    /// before the key is known to be right.
+    ///
+    /// The caller must create a salt only for storage that is brand new (holds
+    /// no bytes at all), and must never replace one it cannot read.
+    #[cfg(feature = "encryption")]
+    #[doc(hidden)]
+    pub fn open_encrypted_backend(
+        raw: Box<dyn StorageBackend>,
+        passphrase: &str,
+        salt: Option<&[u8]>,
+    ) -> Result<Self, TalaDbError> {
+        if passphrase.is_empty() {
+            return Err(TalaDbError::Config(
+                "encryption passphrase must not be empty".into(),
+            ));
+        }
+        let raw: Arc<dyn StorageBackend> = Arc::from(raw);
+        let fresh = Self::classify_for_encryption(raw.as_ref())?;
+        match salt {
+            Some(salt) if salt.len() == SALT_LEN => Self::open_encrypted_raw(raw, passphrase, salt),
+            Some(_) => Err(TalaDbError::Encryption(
+                "invalid encryption salt file".into(),
+            )),
+            None if fresh => Err(TalaDbError::Encryption(
+                "the encryption salt file is missing, and this database already exists \
+                 (it holds no data). A new salt is created only together with a new \
+                 database: restore the salt file, or delete the database to start over. \
+                 Nothing was changed"
+                    .into(),
+            )),
+            None => Err(missing_salt_error(None)),
+        }
+    }
+
+    /// Classify a raw (undecrypted) backend for an encrypted open, before any
+    /// salt is created or anything is written (S1). `Ok(true)` = a new, empty
+    /// database; `Ok(false)` = one whose metadata is ciphertext. A plaintext,
+    /// malformed or damaged database is an error.
+    #[cfg(feature = "encryption")]
+    fn classify_for_encryption(raw: &dyn StorageBackend) -> Result<bool, TalaDbError> {
+        use migration::StoredState;
+        let txn = raw.begin_read()?;
+        match migration::stored_state(txn.as_ref())? {
+            StoredState::Empty => Ok(true),
+            // Ciphertext where plaintext metadata would be: encrypted.
+            StoredState::Unreadable(TalaDbError::Encryption(_)) => Ok(false),
+            // Malformed, but not ciphertext: no passphrase can help.
+            StoredState::Unreadable(e) => Err(e),
+            StoredState::Readable(_) => Err(TalaDbError::Encryption(
+                match migration::probe_documents(txn.as_ref())? {
+                    // A plaintext version record over encrypted documents is
+                    // what an open without the passphrase in 0.13.1 and earlier
+                    // leaves behind.
+                    StoredState::Unreadable(_) => {
+                        "this database's schema version record is not encrypted but \
+                         its documents are: the damage an open without the passphrase \
+                         causes in TalaDB 0.13.1 and earlier. The documents are intact; \
+                         see the 0.13.2 release notes to repair it. Nothing was changed"
+                    }
+                    _ => {
+                        "this database is not encrypted; open it without a passphrase. \
+                         Nothing was changed"
+                    }
+                }
+                .into(),
+            )),
+        }
+    }
+
+    /// Derive the key from `salt` and open `raw` through it.
+    #[cfg(feature = "encryption")]
+    fn open_encrypted_raw(
+        raw: Arc<dyn StorageBackend>,
+        passphrase: &str,
+        salt: &[u8],
+    ) -> Result<Self, TalaDbError> {
+        let key = crypto::derive_key(passphrase, salt, crypto::MIN_PBKDF2_ITERATIONS)?;
         // The first read decrypts the schema metadata, so a wrong passphrase
         // fails here as an AEAD tag mismatch — reported by the cipher as just
         // "aead::Error". Say what it means; the code stays "Encryption".
@@ -423,26 +651,26 @@ impl Database {
     /// Rebuild configured HNSW indexes for maintenance or legacy migration.
     /// Persistent graphs need no startup warm-up. For large indexes use the
     /// collection batch-build API instead.
+    ///
+    /// Indexes are found from their vector index definitions, which record
+    /// their collection and field, rather than by splitting the `"{collection}
+    /// ::{field}"` HNSW key: a collection named `b:` has the key `"b:::v"`,
+    /// which splits as collection `b`, field `:v` (v0.13.4 M1 / N-02).
     pub fn rebuild_hnsw_indexes(&self) -> Result<(), TalaDbError> {
         let txn = self.backend.begin_read()?;
-        let all = txn.scan_all(vector::META_HNSW_TABLE)?;
+        let mut targets = Vec::new();
+        for (_, v) in txn.scan_all(vector::META_VECTOR_TABLE)? {
+            let def: vector::VectorDef = postcard::from_bytes(&v)?;
+            let key = vector::vec_meta_key(&def.collection, &def.field);
+            if txn.get(vector::META_HNSW_TABLE, key.as_bytes())?.is_some() {
+                targets.push(def);
+            }
+        }
         drop(txn);
 
-        for (k, _) in all {
-            let key_str = match std::str::from_utf8(&k) {
-                Ok(s) => s.to_string(),
-                Err(_) => continue,
-            };
-            let mut parts = key_str.splitn(2, "::");
-            let col_name = match parts.next() {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
-            let field = match parts.next() {
-                Some(s) => s.to_string(),
-                None => continue,
-            };
-            self.collection(&col_name)?.upgrade_vector_index(&field)?;
+        for def in targets {
+            self.collection(&def.collection)?
+                .upgrade_vector_index(&def.field)?;
         }
         Ok(())
     }
@@ -466,8 +694,18 @@ impl Database {
     ///
     /// Dropping a `Database` without calling `close` keeps its old meaning:
     /// the storage stays open until every handle sharing it is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Under eventual durability (`set_durability(true)` /
+    /// `flush_every_write: false`), `close` first flushes the batched writes
+    /// and returns a storage error if that fails: writes since the last
+    /// successful [`flush`](Self::flush) may not be durable. The database is
+    /// closed regardless, and a second `close` returns `Ok`.
     pub fn close(&self) -> Result<(), TalaDbError> {
-        self.backend.close()?;
+        // The backend is closed even when its final flush fails, so finish
+        // closing this handle before reporting that failure.
+        let closed = self.backend.close();
         // Set before the registries are read, under the same lock
         // `collection` takes, so no registry is created unclosed after it.
         let registries: Vec<watch::SharedRegistry> = {
@@ -485,7 +723,7 @@ impl Database {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .evict_all();
-        Ok(())
+        closed
     }
 
     /// Compact the underlying storage file, reclaiming space freed by deletes
@@ -554,6 +792,13 @@ impl Database {
     /// [`Database::restore_from_snapshot`] to recreate an identical in-memory
     /// database. Intended for explicit export/backup and the bounded IndexedDB
     /// fallback; OPFS-backed databases write pages directly.
+    ///
+    /// **The snapshot is plaintext, even for an encrypted database.** Values
+    /// are read through the decrypting backend, so a snapshot of a database
+    /// opened with [`open_encrypted`](Self::open_encrypted) holds every document
+    /// unencrypted and restores without a passphrase. Store and transfer it as
+    /// sensitive data. To back up an encrypted database and keep it encrypted,
+    /// copy the closed database file together with its `.taladb-salt` sidecar.
     ///
     /// Format: `TDBS` magic (4 B) + version u32 LE (4 B) + table count u32 LE,
     /// then for each table: name length u32 LE, name bytes, entry count u64 LE,
@@ -835,6 +1080,160 @@ pub use collection::{
 };
 pub use search_cache::{MemoryPressure, VectorCachePolicy, VectorCacheStats};
 pub use vector_graph::{GraphOptions, Quantization};
+
+/// E-01: a new salt is complete and durable before any data is encrypted under
+/// it. Each failure point of [`write_new_salt`] is injected in turn.
+#[cfg(all(test, feature = "encryption"))]
+mod salt_durability_tests {
+    use super::*;
+
+    const PASS: &str = "salt-durability-test";
+
+    fn salt_path(db: &Path) -> std::path::PathBuf {
+        db.with_extension("redb.taladb-salt")
+    }
+
+    fn tmp_path(db: &Path) -> std::path::PathBuf {
+        db.with_extension("redb.taladb-salt.tmp")
+    }
+
+    /// Nothing TalaDB writes is in the file: no tables, no version record.
+    fn assert_no_data(db: &Path) {
+        let raw = RedbBackend::open(db).unwrap();
+        let txn = raw.begin_read().unwrap();
+        assert_eq!(txn.list_tables().unwrap(), Vec::<String>::new());
+        assert_eq!(migration::read_version(txn.as_ref()).unwrap(), 0);
+    }
+
+    fn open_with_fault(db: &Path, step: SaltStep) -> Result<Database, TalaDbError> {
+        SALT_FAULT.with(|f| f.set(Some(step)));
+        let result = Database::open_encrypted(db, PASS);
+        SALT_FAULT.with(|f| f.set(None));
+        result
+    }
+
+    fn assert_opens_and_writes(db: &Path) {
+        let d = Database::open_encrypted(db, PASS).unwrap();
+        d.collection("c")
+            .unwrap()
+            .insert(vec![("n".into(), Value::Int(1))])
+            .unwrap();
+        d.close().unwrap();
+        let d = Database::open_encrypted(db, PASS).unwrap();
+        assert_eq!(
+            d.collection("c").unwrap().find(Filter::All).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_failed_salt_write_or_file_sync_leaves_no_salt_and_no_data() {
+        for step in [SaltStep::Write, SaltStep::SyncFile] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("new.redb");
+            let err = open_with_fault(&db, step)
+                .err()
+                .unwrap_or_else(|| panic!("{step:?}: the open must fail"));
+            assert_eq!(err.code(), "Storage", "{step:?}: {err}");
+            assert!(
+                err.to_string().contains("cannot write encryption salt"),
+                "{err}"
+            );
+            assert!(!salt_path(&db).exists(), "{step:?}: no partial salt");
+            assert!(!tmp_path(&db).exists(), "{step:?}: temporary file removed");
+            assert_no_data(&db);
+            // Nothing was encrypted under a salt that was never stored, so the
+            // next open is a fresh one and creates a salt of its own.
+            assert_opens_and_writes(&db);
+            assert_eq!(std::fs::read(salt_path(&db)).unwrap().len(), SALT_LEN);
+        }
+    }
+
+    #[test]
+    fn a_failed_directory_sync_fails_the_open_before_anything_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("new.redb");
+        let err = open_with_fault(&db, SaltStep::SyncDir).err().unwrap();
+        assert_eq!(err.code(), "Storage", "{err}");
+        assert_no_data(&db);
+        // The salt's contents were synced before the rename, so it is whole.
+        // The database holds no data, so the next open syncs it and uses it.
+        let salt = std::fs::read(salt_path(&db)).unwrap();
+        assert_eq!(salt.len(), SALT_LEN);
+        assert_opens_and_writes(&db);
+        assert_eq!(std::fs::read(salt_path(&db)).unwrap(), salt);
+    }
+
+    /// The rename succeeded and only the directory sync failed, so the salt is
+    /// in place but its name may not be durable. A retry must not encrypt
+    /// anything under it until that sync has succeeded.
+    #[test]
+    fn a_retry_after_a_failed_directory_sync_syncs_before_the_first_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("new.redb");
+
+        // Write, file sync and rename succeed; the directory sync fails.
+        let err = open_with_fault(&db, SaltStep::SyncDir).err().unwrap();
+        assert!(
+            err.to_string().contains("cannot write encryption salt"),
+            "{err}"
+        );
+        let salt = std::fs::read(salt_path(&db)).unwrap();
+        assert_eq!(salt.len(), SALT_LEN, "the renamed salt is whole");
+        assert!(!tmp_path(&db).exists());
+        assert_no_data(&db);
+
+        // A retry finds the salt beside a database with no data. It reuses the
+        // salt and syncs it first: while that sync fails, the open fails and
+        // nothing is written.
+        let err = open_with_fault(&db, SaltStep::SyncDir).err().unwrap();
+        assert_eq!(err.code(), "Storage", "{err}");
+        assert!(
+            err.to_string().contains("cannot sync encryption salt"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(salt_path(&db)).unwrap(),
+            salt,
+            "never replaced"
+        );
+        assert_no_data(&db);
+
+        // Once the sync succeeds, the open encrypts under the original salt,
+        // and the database reopens with the same passphrase.
+        assert_opens_and_writes(&db);
+        assert_eq!(std::fs::read(salt_path(&db)).unwrap(), salt);
+
+        // With data in the database, the salt was synced before that data was
+        // written, so later opens do not sync it again.
+        let d = open_with_fault(&db, SaltStep::SyncDir).unwrap();
+        assert_eq!(
+            d.collection("c").unwrap().find(Filter::All).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_leftover_temporary_salt_is_replaced_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("new.redb");
+        std::fs::write(tmp_path(&db), b"abc").unwrap();
+        assert_opens_and_writes(&db);
+        assert!(!tmp_path(&db).exists());
+        let salt = std::fs::read(salt_path(&db)).unwrap();
+        assert_eq!(salt.len(), SALT_LEN);
+        assert_ne!(&salt[..3], b"abc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(salt_path(&db))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+}
 
 // Compiles the README's examples as doctests, so the crates.io page cannot
 // drift from the API it describes.

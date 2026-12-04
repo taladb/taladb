@@ -893,3 +893,420 @@ fn repair_version_record(path: &Path) {
     .unwrap();
     w.commit().unwrap();
 }
+
+// ---------------------------------------------------------------------------
+// v0.13.4 M2 — E-01: the native salt sidecar
+// ---------------------------------------------------------------------------
+
+/// Reopening never regenerates the salt, and no temporary file is left.
+#[test]
+fn reopening_an_encrypted_db_keeps_its_salt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secure.redb");
+    new_encrypted(&path, Shape::Indexed);
+    let salt = std::fs::read(salt_path(&path)).unwrap();
+    for _ in 0..3 {
+        assert_encrypted_opens(&path);
+        assert_eq!(std::fs::read(salt_path(&path)).unwrap(), salt);
+    }
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        names.iter().all(|n| !n.ends_with(".tmp")),
+        "no temporary salt file left: {names:?}"
+    );
+}
+
+/// A short salt is reported as invalid; nothing is written and it is not
+/// replaced, whether the database holds data or not.
+#[test]
+fn truncated_salt_is_refused_and_nothing_changes() {
+    for populated in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secure.redb");
+        if populated {
+            new_encrypted(&path, Shape::Indexed);
+        } else {
+            drop(RedbBackend::open(&path).unwrap());
+        }
+        std::fs::write(salt_path(&path), [1u8; 7]).unwrap();
+        let before = fingerprint(&path);
+        let err = Database::open_encrypted(&path, PASS).err().unwrap();
+        assert_eq!(err.code(), "Encryption", "{err}");
+        assert!(
+            err.to_string()
+                .contains("invalid encryption salt file `secure.redb.taladb-salt` (7 bytes"),
+            "{err}"
+        );
+        // Deleting it is suggested only where it loses nothing.
+        assert_eq!(
+            err.to_string().contains("can be deleted"),
+            !populated,
+            "{err}"
+        );
+        assert_eq!(fingerprint(&path), before);
+        assert_eq!(std::fs::read(salt_path(&path)).unwrap(), [1u8; 7]);
+    }
+}
+
+/// A salt that survived only under its temporary name (a rename lost in a
+/// crash) is pointed at, never used or replaced on its own.
+#[test]
+fn missing_salt_points_at_a_surviving_temporary_salt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secure.redb");
+    new_encrypted(&path, Shape::NoIndex);
+    let tmp = path.with_extension("redb.taladb-salt.tmp");
+    std::fs::rename(salt_path(&path), &tmp).unwrap();
+    let before = fingerprint(&path);
+    let err = Database::open_encrypted(&path, PASS).err().unwrap();
+    assert!(
+        err.to_string()
+            .contains("salt file `secure.redb.taladb-salt` is missing"),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("`secure.redb.taladb-salt.tmp` exists"),
+        "{err}"
+    );
+    assert!(
+        !salt_path(&path).exists() && tmp.exists(),
+        "neither file was touched"
+    );
+    assert_eq!(fingerprint(&path), before);
+    std::fs::rename(&tmp, salt_path(&path)).unwrap();
+    assert_encrypted_opens(&path);
+}
+
+/// A salt that cannot be created (here: a read-only directory) fails the open
+/// before anything is encrypted under a key that would be lost with it.
+#[cfg(unix)]
+#[test]
+fn failed_salt_creation_prevents_encrypted_writes() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("new.redb");
+    drop(RedbBackend::open(&path).unwrap());
+    let before = fingerprint(&path);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root ignores directory permissions; the scenario cannot be staged.
+    if std::fs::write(dir.path().join("probe"), b"").is_ok() {
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: directory permissions are not enforced for this user");
+        return;
+    }
+    let result = Database::open_encrypted(&path, PASS);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = result.err().expect("the open must fail without a salt");
+    assert_eq!(err.code(), "Storage", "{err}");
+    assert!(
+        err.to_string().contains("cannot write encryption salt"),
+        "{err}"
+    );
+    assert!(!salt_path(&path).exists());
+    assert_eq!(fingerprint(&path), before, "nothing was written");
+    // With the directory writable again it is still a new database.
+    let db = Database::open_encrypted(&path, PASS).unwrap();
+    seed(&db, Shape::Indexed);
+    db.close().unwrap();
+    assert_encrypted_opens(&path);
+}
+
+/// Many opens of one new database at once: the file lock serializes them, and
+/// the salt is read and created only under it, so every successful open uses
+/// the same salt and all their writes stay readable. An open that loses the
+/// race fails only with the lock error, never with a salt error.
+#[test]
+fn concurrent_opens_of_a_new_encrypted_db_agree_on_one_salt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = Arc::new(dir.path().join("race.redb"));
+    let threads: Vec<_> = (0..6)
+        .map(|t| {
+            let path = Arc::clone(&path);
+            std::thread::spawn(move || {
+                let mut lock_errors = 0;
+                loop {
+                    match Database::open_encrypted(&path, PASS) {
+                        Ok(db) => {
+                            db.collection("race")
+                                .unwrap()
+                                .insert(vec![("t".into(), Value::Int(t))])
+                                .unwrap();
+                            db.close().unwrap();
+                            return lock_errors;
+                        }
+                        Err(TalaDbError::StorageDatabase(
+                            taladb::redb::DatabaseError::DatabaseAlreadyOpen,
+                        )) => {
+                            lock_errors += 1;
+                            std::thread::yield_now();
+                        }
+                        Err(e) => panic!("thread {t}: unexpected error: {e}"),
+                    }
+                }
+            })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    assert_eq!(std::fs::read(salt_path(&path)).unwrap().len(), 16);
+    let db = Database::open_encrypted(&path, PASS).unwrap();
+    assert_eq!(
+        db.collection("race")
+            .unwrap()
+            .find(Filter::All)
+            .unwrap()
+            .len(),
+        6
+    );
+}
+
+/// v0.13.4 M2: the database file itself holds no document plaintext.
+#[test]
+fn encrypted_file_holds_no_document_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secure.redb");
+    new_encrypted(&path, Shape::NoIndex);
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(
+        !contains(&bytes, b"top-secret-"),
+        "document values are ciphertext on disk"
+    );
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+// ---------------------------------------------------------------------------
+// v0.13.4 M2 — E-03: compaction of an encrypted database
+// ---------------------------------------------------------------------------
+
+/// Write a file with a lot of free space: many large rows, most deleted.
+fn churn(db: &Database) {
+    let c = db.collection("churn").unwrap();
+    c.create_index("n").unwrap();
+    for n in 0..400 {
+        c.insert(vec![
+            ("n".into(), Value::Int(n)),
+            ("body".into(), s(&"x".repeat(512))),
+        ])
+        .unwrap();
+    }
+    c.delete_many(Filter::Gte("n".into(), Value::Int(20)))
+        .unwrap();
+}
+
+fn assert_churn_survivors(db: &Database) {
+    let c = db.collection("churn").unwrap();
+    assert_eq!(c.find(Filter::All).unwrap().len(), 20);
+    assert_eq!(
+        c.find(Filter::Eq("n".into(), Value::Int(7))).unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn plaintext_file_compaction_still_reclaims_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain.redb");
+    let db = Database::open(&path).unwrap();
+    churn(&db);
+    let before = std::fs::metadata(&path).unwrap().len();
+    db.compact().unwrap();
+    db.close().unwrap();
+    assert!(std::fs::metadata(&path).unwrap().len() < before);
+    assert_churn_survivors(&Database::open(&path).unwrap());
+}
+
+/// E-03: `compact()` on an encrypted database used to return `Ok` without
+/// doing anything. It now compacts: the file shrinks, every stored key/value
+/// pair is byte-identical (nothing was decrypted or re-encrypted), the salt is
+/// untouched, and the database reopens with its passphrase.
+#[test]
+fn encrypted_compaction_reclaims_space_and_changes_no_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secure.redb");
+    let db = Database::open_encrypted(&path, PASS).unwrap();
+    churn(&db);
+    db.close().unwrap();
+    let records = fingerprint(&path);
+    let salt = std::fs::read(salt_path(&path)).unwrap();
+    let size = std::fs::metadata(&path).unwrap().len();
+
+    let db = Database::open_encrypted(&path, PASS).unwrap();
+    db.compact().expect("encrypted compaction succeeds");
+    db.close().unwrap();
+
+    let compacted = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        compacted < size,
+        "compaction reclaimed space: {size} -> {compacted}"
+    );
+    assert_eq!(fingerprint(&path), records, "no stored record changed");
+    assert_eq!(std::fs::read(salt_path(&path)).unwrap(), salt);
+    assert!(!contains(
+        &std::fs::read(&path).unwrap(),
+        b"xxxxxxxxxxxxxxxx"
+    ));
+    assert_churn_survivors(&Database::open_encrypted(&path, PASS).unwrap());
+}
+
+/// The engine's own errors now reach the caller: compacting a closed encrypted
+/// database used to report success.
+#[test]
+fn encrypted_compaction_reports_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secure.redb");
+    let db = Database::open_encrypted(&path, PASS).unwrap();
+    churn(&db);
+    db.close().unwrap();
+    let err = db.compact().expect_err("a closed database cannot compact");
+    assert_eq!(err.code(), "InvalidOperation", "{err}");
+    assert_churn_survivors(&Database::open_encrypted(&path, PASS).unwrap());
+}
+
+#[test]
+fn opfs_encrypted_compaction_changes_no_record() {
+    let bytes = SharedBytes::default();
+    let salt = [4u8; 16];
+    {
+        let db = Database::open_encrypted_backend(Box::new(opfs_raw(&bytes)), PASS, Some(&salt))
+            .unwrap();
+        churn(&db);
+        db.close().unwrap();
+    }
+    let records = fingerprint_backend(&opfs_raw(&bytes));
+    let size = bytes.0.lock().unwrap().len();
+    let db =
+        Database::open_encrypted_backend(Box::new(opfs_raw(&bytes)), PASS, Some(&salt)).unwrap();
+    db.compact().unwrap();
+    db.close().unwrap();
+    assert!(bytes.0.lock().unwrap().len() < size);
+    assert_eq!(fingerprint_backend(&opfs_raw(&bytes)), records);
+}
+
+// ---------------------------------------------------------------------------
+// v0.13.4 M2 — E-02: the encrypted open the browser binding uses
+// (`Database::open_encrypted_backend`, called by `openWithConfigAndOpfs`)
+// ---------------------------------------------------------------------------
+
+fn opfs_encrypted(
+    bytes: &SharedBytes,
+    passphrase: &str,
+    salt: Option<&[u8]>,
+) -> Result<Database, TalaDbError> {
+    Database::open_encrypted_backend(Box::new(opfs_raw(bytes)), passphrase, salt)
+}
+
+fn encrypted_opfs_fixture(salt: &[u8; 16]) -> SharedBytes {
+    let bytes = SharedBytes::default();
+    let db = opfs_encrypted(&bytes, PASS, Some(salt)).unwrap();
+    seed(&db, Shape::Indexed);
+    db.close().unwrap();
+    bytes
+}
+
+#[test]
+fn opfs_open_classifies_every_failure_and_writes_nothing() {
+    let salt = [8u8; 16];
+    let bytes = encrypted_opfs_fixture(&salt);
+    let before = fingerprint_backend(&opfs_raw(&bytes));
+    let cases: [(&str, Option<&[u8]>, &str, &str); 5] = [
+        (
+            "synthetic-incorrect-input",
+            Some(&salt),
+            "Encryption",
+            "wrong passphrase, or the file was not encrypted with it",
+        ),
+        (PASS, Some(&[0u8; 16]), "Encryption", "wrong passphrase"),
+        (
+            PASS,
+            None,
+            "Encryption",
+            "salt file is missing; the key cannot be derived",
+        ),
+        (
+            PASS,
+            Some(&[1u8; 15]),
+            "Encryption",
+            "invalid encryption salt",
+        ),
+        ("", Some(&salt), "Config", "passphrase must not be empty"),
+    ];
+    for (passphrase, salt_arg, code, message) in cases {
+        let err = opfs_encrypted(&bytes, passphrase, salt_arg).err().unwrap();
+        assert_eq!(err.code(), code, "{err}");
+        assert!(err.to_string().contains(message), "{err}");
+        assert!(
+            !err.to_string().contains(PASS) && !err.to_string().contains("synthetic-incorrect"),
+            "the passphrase is never echoed: {err}"
+        );
+        assert_eq!(fingerprint_backend(&opfs_raw(&bytes)), before, "{message}");
+    }
+    // Without a passphrase: refused, never opened as plaintext.
+    assert!(opfs_open(&bytes, None).is_err());
+    assert_eq!(fingerprint_backend(&opfs_raw(&bytes)), before);
+    // After every failure, the right passphrase and salt still open it.
+    assert_contents(&opfs_encrypted(&bytes, PASS, Some(&salt)).unwrap());
+}
+
+#[test]
+fn opfs_open_of_plaintext_storage_with_a_passphrase_says_so() {
+    let bytes = SharedBytes::default();
+    {
+        let db = opfs_open(&bytes, None).unwrap();
+        seed(&db, Shape::Indexed);
+        db.close().unwrap();
+    }
+    let before = fingerprint_backend(&opfs_raw(&bytes));
+    for salt in [None, Some(&[2u8; 16][..])] {
+        let err = opfs_encrypted(&bytes, PASS, salt).err().unwrap();
+        assert!(
+            err.to_string().contains("this database is not encrypted"),
+            "{err}"
+        );
+        assert_eq!(fingerprint_backend(&opfs_raw(&bytes)), before);
+    }
+    assert_contents(&opfs_open(&bytes, None).unwrap());
+}
+
+/// Storage that exists but holds no data, with no salt: refused rather than
+/// given a salt here (only the worker creates one, and only for a new file).
+#[test]
+fn opfs_open_of_empty_storage_without_a_salt_is_refused() {
+    let bytes = SharedBytes::default();
+    drop(opfs_raw(&bytes));
+    let before = fingerprint_backend(&opfs_raw(&bytes));
+    let err = opfs_encrypted(&bytes, PASS, None).err().unwrap();
+    assert!(err.to_string().contains("salt file is missing"), "{err}");
+    assert_eq!(fingerprint_backend(&opfs_raw(&bytes)), before);
+    // With a salt it opens as a new database.
+    let db = opfs_encrypted(&bytes, PASS, Some(&[6u8; 16])).unwrap();
+    seed(&db, Shape::NoIndex);
+    assert_contents(&db);
+}
+
+// ---------------------------------------------------------------------------
+// v0.13.4 M2 — snapshot confidentiality (documented behaviour, pinned)
+// ---------------------------------------------------------------------------
+
+/// `export_snapshot` of an encrypted database is PLAINTEXT: encryption at rest
+/// covers the database file, not exports of it. Documented in
+/// docs/api/encryption.md; this pins the behaviour so a change is deliberate.
+#[test]
+fn snapshot_of_an_encrypted_db_is_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secure.redb");
+    new_encrypted(&path, Shape::NoIndex);
+    let db = Database::open_encrypted(&path, PASS).unwrap();
+    let snapshot = db.export_snapshot().unwrap();
+    assert!(contains(&snapshot, b"top-secret-0"));
+    // It restores without any passphrase.
+    let restored = Database::restore_from_snapshot(&snapshot).unwrap();
+    assert_contents(&restored);
+}

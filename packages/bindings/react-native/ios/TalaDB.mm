@@ -130,8 +130,13 @@ RCT_EXPORT_MODULE(TalaDB)
 + (NSString * _Nullable)installInRuntime:(facebook::jsi::Runtime &)rt
                   dbPath:(NSString *)path
               configJson:(NSString * _Nullable)configJson {
-    // Close any previous database before reopening the same redb file.
-    taladb::TalaDBHostObject::uninstall(rt);
+    // Close any previous database before reopening the same redb file. This is
+    // lifecycle cleanup with nobody to report to, so a failed final flush of
+    // the previous database is logged rather than failing the new open.
+    std::string previous = taladb::TalaDBHostObject::uninstall(rt);
+    if (!previous.empty()) {
+        NSLog(@"[TalaDB] closing the previous database reported: %s", previous.c_str());
+    }
     TalaDbHandle *handle = nullptr;
     if (configJson != nil) {
         handle = taladb_open_with_config(path.UTF8String, configJson.UTF8String);
@@ -208,9 +213,16 @@ RCT_EXPORT_METHOD(initialize:(NSString *)dbName
 
 RCT_EXPORT_METHOD(close:(RCTPromiseResolveBlock)resolve
                   reject:(RCTPromiseRejectBlock)reject) {
-    BOOL scheduled = [self runOnJSThread:[resolve](Runtime &rt) {
-        taladb::TalaDBHostObject::uninstall(rt);
-        resolve(nil);
+    // An explicit close: a failed final flush (eventual durability) rejects.
+    // The database is closed and its lock released either way.
+    BOOL scheduled = [self runOnJSThread:[resolve, reject](Runtime &rt) {
+        std::string error = taladb::TalaDBHostObject::uninstall(rt);
+        if (error.empty()) {
+            resolve(nil);
+        } else {
+            NSString *message = [NSString stringWithUTF8String:error.c_str()];
+            reject(@"TALADB_CLOSE_ERROR", message ?: @"taladb_close failed", nil);
+        }
     }];
     if (!scheduled) {
         reject(@"TALADB_NO_BRIDGE", @"JSI runtime not available", nil);

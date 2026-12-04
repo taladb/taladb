@@ -1196,7 +1196,8 @@ pub unsafe extern "C" fn taladb_drop_fts_index(
 /// Rank documents against a free-text query using BM25 (OR semantics).
 ///
 /// `filter_json` / `options_json` may be NULL. `options_json` accepts
-/// `{ k1, b }`.
+/// `{ k1, b, stopwords }`. Options that are not a JSON object, or a known
+/// option of the wrong type, are an error (NULL returned), not ignored.
 ///
 /// Returns a JSON array string `[{document, score}, ...]`, or NULL on error.
 /// Caller must free with `taladb_free_string`.
@@ -1228,8 +1229,14 @@ pub unsafe extern "C" fn taladb_search_text(
                 return std::ptr::null_mut();
             }
         };
-        let options =
-            unsafe { cstr_to_string(options_json) }.and_then(|s| serde_json::from_str(&s).ok());
+        // SAFETY: `options_json` is NULL or a C string, per this function's contract.
+        let options = match unsafe { optional_search_options(options_json, false) } {
+            Ok(o) => o,
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
         let bm25 = bm25_from_options(options.as_ref());
 
         let result =
@@ -1258,7 +1265,10 @@ pub unsafe extern "C" fn taladb_search_text(
 /// fusion.
 ///
 /// `vector_ptr` must point to `vector_len` consecutive `f32` values.
-/// `options_json` accepts `{ rrfK, textWeight, vectorWeight, candidates, k1, b }`.
+/// `options_json` may be NULL and accepts `{ rrfK, textWeight, vectorWeight,
+/// candidates, k1, b, stopwords }`; `candidates` is a non-negative integer.
+/// Options that are not a JSON object, or a known option of the wrong type,
+/// are an error (NULL returned), not ignored.
 ///
 /// Returns a JSON array string `[{document, score, textRank, vectorRank}, ...]`,
 /// or NULL on error. Caller must free with `taladb_free_string`.
@@ -1308,8 +1318,14 @@ pub unsafe extern "C" fn taladb_hybrid_search(
                 return std::ptr::null_mut();
             }
         };
-        let options: Option<serde_json::Value> =
-            unsafe { cstr_to_string(options_json) }.and_then(|s| serde_json::from_str(&s).ok());
+        // SAFETY: `options_json` is NULL or a C string, per this function's contract.
+        let options = match unsafe { optional_search_options(options_json, true) } {
+            Ok(o) => o,
+            Err(e) => {
+                set_last_error(e);
+                return std::ptr::null_mut();
+            }
+        };
 
         let mut query = taladb_core::fts::HybridQuery::new(&tf, &t, &vf, vector, top_k);
         query.filter = pre_filter;
@@ -1379,6 +1395,89 @@ fn optional_filter(filter_json: *const c_char) -> Result<Option<Filter>, String>
         Ok(f) => Ok(Some(f)),
         Err(e) => Err(e),
     }
+}
+
+/// Read the `options_json` argument of `taladb_search_text` and
+/// `taladb_hybrid_search`.
+///
+/// NULL, an empty string and `"null"` mean "no options". Anything else must be
+/// a JSON object whose known keys have the types [`check_search_options`]
+/// accepts. Malformed options used to be dropped silently, so the search ran
+/// with defaults and reported success — and a NULL `options_json` went through
+/// `cstr_to_string`, which left "required string argument is null" in the error
+/// slot of a call that succeeded (v0.13.4 M4, E-09).
+///
+/// # Safety
+///
+/// `options_json` must be NULL or a valid NUL-terminated C string that stays
+/// alive for the duration of the call.
+unsafe fn optional_search_options(
+    options_json: *const c_char,
+    hybrid: bool,
+) -> Result<Option<serde_json::Value>, String> {
+    if options_json.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: non-null here; the caller guarantees a valid C string.
+    let Some(s) = (unsafe { cstr_to_string(options_json) }) else {
+        return Err("search options are not valid UTF-8".into());
+    };
+    if s.is_empty() || s == "null" {
+        return Ok(None);
+    }
+    let options: serde_json::Value =
+        serde_json::from_str(&s).map_err(|e| format!("search options are not valid JSON: {e}"))?;
+    check_search_options(Some(&options), hybrid)?;
+    Ok(Some(options))
+}
+
+/// Refuse search options the parsers below would otherwise ignore: a value
+/// that is not an object, or a known key with the wrong type. `null` (the
+/// whole bag or one key) means "not set". Unknown keys are ignored, as before,
+/// so options added by a newer caller do not fail on an older library.
+/// Value ranges are not checked here: the engine ranks NaN scores last rather
+/// than failing, and that behaviour is unchanged.
+pub(crate) fn check_search_options(
+    options: Option<&serde_json::Value>,
+    hybrid: bool,
+) -> Result<(), String> {
+    enum Kind {
+        Number,
+        Bool,
+        Count,
+    }
+    const KEYS: [(&str, Kind, bool); 7] = [
+        ("k1", Kind::Number, false),
+        ("b", Kind::Number, false),
+        ("stopwords", Kind::Bool, false),
+        ("rrfK", Kind::Number, true),
+        ("textWeight", Kind::Number, true),
+        ("vectorWeight", Kind::Number, true),
+        ("candidates", Kind::Count, true),
+    ];
+    let Some(options) = options.filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let options = options
+        .as_object()
+        .ok_or("search options must be a JSON object")?;
+    for (key, kind, hybrid_only) in KEYS {
+        if hybrid_only && !hybrid {
+            continue;
+        }
+        let Some(value) = options.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let (ok, expected) = match kind {
+            Kind::Number => (value.is_number(), "a number"),
+            Kind::Bool => (value.is_boolean(), "a boolean"),
+            Kind::Count => (value.is_u64(), "a non-negative integer"),
+        };
+        if !ok {
+            return Err(format!("search option \"{key}\" must be {expected}"));
+        }
+    }
+    Ok(())
 }
 
 fn bm25_from_options(options: Option<&serde_json::Value>) -> taladb_core::bm25::Bm25Params {
@@ -4344,5 +4443,333 @@ mod parser_parity_tests {
                 "{case}"
             );
         }
+    }
+}
+
+/// v0.13.4 M4 regressions: the close-time flush error (N03-FFI) and the search
+/// option parsing (E-09).
+#[cfg(test)]
+mod m4_regressions {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// An in-memory redb disk whose `sync_data` fails while `fail_sync` is set,
+    /// the same shape as `crash_recovery.rs`'s `CrashDisk`. No production hook:
+    /// the FFI handle is built around a `Database` opened on this backend.
+    #[derive(Debug, Clone, Default)]
+    struct FlakyDisk {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        fail_sync: Arc<AtomicBool>,
+    }
+
+    impl taladb_core::redb::StorageBackend for FlakyDisk {
+        fn len(&self) -> Result<u64, std::io::Error> {
+            Ok(self.bytes.lock().unwrap().len() as u64)
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+            let bytes = self.bytes.lock().unwrap();
+            let start = usize::try_from(offset).map_err(std::io::Error::other)?;
+            let slice = bytes
+                .get(start..start + out.len())
+                .ok_or_else(|| std::io::Error::other("short read"))?;
+            out.copy_from_slice(slice);
+            Ok(())
+        }
+        fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+            let len = usize::try_from(len).map_err(std::io::Error::other)?;
+            self.bytes.lock().unwrap().resize(len, 0);
+            Ok(())
+        }
+        fn sync_data(&self) -> Result<(), std::io::Error> {
+            if self.fail_sync.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected flush failure"));
+            }
+            Ok(())
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+            let mut bytes = self.bytes.lock().unwrap();
+            let start = usize::try_from(offset).map_err(std::io::Error::other)?;
+            let end = start + data.len();
+            if bytes.len() < end {
+                bytes.resize(end, 0);
+            }
+            bytes[start..end].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    /// A handle over `disk` with eventual durability, as `taladb_open_with_config`
+    /// builds it for `{"durability":{"flush_every_write":false}}`.
+    fn eventual_handle(disk: FlakyDisk) -> *mut TalaDbHandle {
+        let backend = taladb_core::RedbBackend::open_with_redb_backend(disk).expect("backend");
+        let db = Database::open_with_backend(Box::new(backend)).expect("database");
+        db.set_durability(true);
+        Box::into_raw(Box::new(TalaDbHandle { db }))
+    }
+
+    fn last_error() -> Option<String> {
+        let ptr = taladb_last_error();
+        (!ptr.is_null()).then(|| {
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    }
+
+    fn cstr(s: &str) -> CString {
+        CString::new(s).unwrap()
+    }
+
+    /// N03-FFI: under eventual durability `taladb_close` flushes; when that
+    /// flush fails the handle is still freed and the failure is readable from
+    /// `taladb_last_error` on the same thread until the next call. A later
+    /// successful close does not report the stale failure.
+    #[test]
+    fn a_failed_close_time_flush_is_reported_and_not_reused() {
+        let disk = FlakyDisk::default();
+        let handle = eventual_handle(disk.clone());
+        let col = cstr("notes");
+        let doc = cstr(r#"{"title":"batched"}"#);
+        let id = unsafe { taladb_insert(handle, col.as_ptr(), doc.as_ptr()) };
+        assert!(
+            !id.is_null(),
+            "insert under eventual durability: {:?}",
+            last_error()
+        );
+        unsafe { taladb_free_string(id) };
+
+        disk.fail_sync.store(true, Ordering::SeqCst);
+        unsafe { taladb_close(handle) };
+        let message = last_error().expect("a failed close-time flush must set last_error");
+        assert!(
+            message.contains("close could not make batched"),
+            "unexpected close error: {message}"
+        );
+        assert!(
+            message.contains("injected flush failure"),
+            "the storage cause must be kept: {message}"
+        );
+        assert_eq!(
+            unsafe { CStr::from_ptr(taladb_last_error_code()) }.to_str(),
+            Ok("Storage")
+        );
+
+        // The next call clears it: a close that succeeds reports nothing.
+        let healthy = FlakyDisk::default();
+        let second = eventual_handle(healthy);
+        let id = unsafe { taladb_insert(second, col.as_ptr(), doc.as_ptr()) };
+        assert!(!id.is_null());
+        unsafe { taladb_free_string(id) };
+        unsafe { taladb_close(second) };
+        assert_eq!(
+            last_error(),
+            None,
+            "a successful close must not repeat a stale error"
+        );
+
+        // Closing NULL (what a wrapper passes after clearing its pointer) is a
+        // successful no-op, not a report of the earlier failure.
+        disk.fail_sync.store(false, Ordering::SeqCst);
+        unsafe { taladb_close(std::ptr::null_mut()) };
+        assert_eq!(last_error(), None);
+    }
+
+    /// Immediate durability (the default) has nothing to flush at close: a
+    /// close never reports an error, even with a failing disk afterwards.
+    #[test]
+    fn a_close_under_immediate_durability_succeeds() {
+        let disk = FlakyDisk::default();
+        let backend = taladb_core::RedbBackend::open_with_redb_backend(disk).expect("backend");
+        let db = Database::open_with_backend(Box::new(backend)).expect("database");
+        let handle = Box::into_raw(Box::new(TalaDbHandle { db }));
+        unsafe { taladb_close(handle) };
+        assert_eq!(last_error(), None);
+    }
+
+    fn search_db() -> (*mut TalaDbHandle, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = cstr(dir.path().join("s.db").to_str().unwrap());
+        let handle = unsafe { taladb_open(path.as_ptr()) };
+        assert!(!handle.is_null());
+        let col = cstr("docs");
+        let body = cstr("body");
+        let emb = cstr("emb");
+        assert_eq!(
+            unsafe { taladb_create_fts_index(handle, col.as_ptr(), body.as_ptr()) },
+            1
+        );
+        assert_eq!(
+            unsafe {
+                taladb_create_vector_index(
+                    handle,
+                    col.as_ptr(),
+                    emb.as_ptr(),
+                    2,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            1
+        );
+        for doc in [
+            r#"{"body":"rust database engine","emb":[1.0,0.0]}"#,
+            r#"{"body":"browser storage","emb":[0.0,1.0]}"#,
+        ] {
+            let doc = cstr(doc);
+            let id = unsafe { taladb_insert(handle, col.as_ptr(), doc.as_ptr()) };
+            assert!(!id.is_null());
+            unsafe { taladb_free_string(id) };
+        }
+        (handle, dir)
+    }
+
+    fn hybrid(handle: *mut TalaDbHandle, options: Option<&CStr>) -> Option<String> {
+        let col = cstr("docs");
+        let body = cstr("body");
+        let text = cstr("rust");
+        let emb = cstr("emb");
+        let vector = [1.0_f32, 0.0];
+        let out = unsafe {
+            taladb_hybrid_search(
+                handle,
+                col.as_ptr(),
+                body.as_ptr(),
+                text.as_ptr(),
+                emb.as_ptr(),
+                vector.as_ptr(),
+                vector.len(),
+                5,
+                std::ptr::null(),
+                options.map_or(std::ptr::null(), CStr::as_ptr),
+            )
+        };
+        (!out.is_null()).then(|| {
+            let s = unsafe { CStr::from_ptr(out) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { taladb_free_string(out) };
+            s
+        })
+    }
+
+    fn search_text(handle: *mut TalaDbHandle, options: Option<&CStr>) -> Option<String> {
+        let col = cstr("docs");
+        let body = cstr("body");
+        let text = cstr("rust");
+        let out = unsafe {
+            taladb_search_text(
+                handle,
+                col.as_ptr(),
+                body.as_ptr(),
+                text.as_ptr(),
+                5,
+                std::ptr::null(),
+                options.map_or(std::ptr::null(), CStr::as_ptr),
+            )
+        };
+        (!out.is_null()).then(|| {
+            let s = unsafe { CStr::from_ptr(out) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { taladb_free_string(out) };
+            s
+        })
+    }
+
+    /// E-09: absent options succeed with no error left behind; malformed or
+    /// mistyped options fail with a message; a later valid call is clean.
+    #[test]
+    fn search_options_are_validated_and_leave_no_stale_error() {
+        let (handle, _dir) = search_db();
+
+        // NULL used to succeed with "required string argument is null" set.
+        let base = hybrid(handle, None).expect("NULL options are valid");
+        assert_eq!(last_error(), None, "NULL options must not leave an error");
+        for absent in ["", "null", "{}"] {
+            let o = cstr(absent);
+            assert_eq!(
+                hybrid(handle, Some(&o)).as_deref(),
+                Some(base.as_str()),
+                "{absent:?}"
+            );
+            assert_eq!(last_error(), None, "{absent:?}");
+        }
+        assert!(search_text(handle, None).is_some());
+        assert_eq!(last_error(), None);
+
+        for (bad, expect) in [
+            ("{not json", "not valid JSON"),
+            ("[1,2]", "must be a JSON object"),
+            ("42", "must be a JSON object"),
+            (r#"{"rrfK":"60"}"#, r#""rrfK" must be a number"#),
+            (r#"{"textWeight":true}"#, r#""textWeight" must be a number"#),
+            (
+                r#"{"candidates":-1}"#,
+                r#""candidates" must be a non-negative integer"#,
+            ),
+            (
+                r#"{"candidates":2.5}"#,
+                r#""candidates" must be a non-negative integer"#,
+            ),
+            (r#"{"k1":[1]}"#, r#""k1" must be a number"#),
+            (r#"{"stopwords":"no"}"#, r#""stopwords" must be a boolean"#),
+        ] {
+            let o = cstr(bad);
+            assert_eq!(hybrid(handle, Some(&o)), None, "{bad} must fail");
+            let message = last_error().unwrap_or_default();
+            assert!(message.contains(expect), "{bad}: {message}");
+            // Then a valid call: succeeds, and the slot is clear.
+            assert!(hybrid(handle, None).is_some());
+            assert_eq!(last_error(), None, "after {bad}");
+        }
+
+        // Text search: the BM25 keys are checked, the hybrid-only keys ignored.
+        let o = cstr(r#"{"k1":"x"}"#);
+        assert_eq!(search_text(handle, Some(&o)), None);
+        assert!(last_error().unwrap().contains(r#""k1" must be a number"#));
+        let o = cstr("{oops");
+        assert_eq!(search_text(handle, Some(&o)), None);
+        assert!(last_error().unwrap().contains("not valid JSON"));
+        let o = cstr(r#"{"rrfK":"ignored here","k1":1.5,"b":0.5,"stopwords":false}"#);
+        assert!(search_text(handle, Some(&o)).is_some());
+        assert_eq!(last_error(), None);
+
+        // Valid custom options keep working and still change the ranking inputs.
+        let o = cstr(
+            r#"{"rrfK":10,"textWeight":2,"vectorWeight":0.5,"candidates":10,"k1":1.2,"b":0.75,"unknown":1}"#,
+        );
+        let custom = hybrid(handle, Some(&o)).expect("valid custom options");
+        assert_eq!(last_error(), None);
+        assert!(custom.contains("rust database engine"));
+
+        // Invalid UTF-8 options fail instead of falling back to defaults.
+        let bytes = CString::new(vec![b'{', 0xff, b'}']).unwrap();
+        assert_eq!(hybrid(handle, Some(&bytes)), None);
+        assert!(last_error().unwrap().contains("UTF-8"));
+
+        unsafe { taladb_close(handle) };
+    }
+
+    /// The JSON dispatcher (`taladb_call`, React Native `callAsync`) applies
+    /// the same checks.
+    #[test]
+    fn taladb_call_search_options_are_validated() {
+        let (handle, _dir) = search_db();
+        let op = cstr("hybridSearch");
+        let bad = cstr(r#"["docs","body","rust","emb",[1.0,0.0],5,null,{"rrfK":"60"}]"#);
+        assert!(unsafe { taladb_call(handle, op.as_ptr(), bad.as_ptr()) }.is_null());
+        assert!(last_error().unwrap().contains(r#""rrfK" must be a number"#));
+        let good = cstr(r#"["docs","body","rust","emb",[1.0,0.0],5,null,null]"#);
+        let out = unsafe { taladb_call(handle, op.as_ptr(), good.as_ptr()) };
+        assert!(!out.is_null(), "{:?}", last_error());
+        unsafe { taladb_free_string(out) };
+        assert_eq!(last_error(), None);
+
+        let op = cstr("searchText");
+        let bad = cstr(r#"["docs","body","rust",5,null,"not an object"]"#);
+        assert!(unsafe { taladb_call(handle, op.as_ptr(), bad.as_ptr()) }.is_null());
+        assert!(last_error().unwrap().contains("must be a JSON object"));
+        unsafe { taladb_close(handle) };
     }
 }

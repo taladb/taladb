@@ -301,14 +301,22 @@ impl Collection {
             }
         })
     }
+    /// This collection's vector index on `field`. A definition of another
+    /// collection stored under the same key (see `MetaDef`) is not found, so
+    /// search, status, rebuild and staged builds never act on it.
     fn vector_def_in(&self, txn: &dyn ReadTxn, field: &str) -> Result<VectorDef, TalaDbError> {
-        let bytes = txn
-            .get(
-                META_VECTOR_TABLE,
-                vec_meta_key(&self.name, field).as_bytes(),
-            )?
-            .ok_or_else(|| TalaDbError::VectorIndexNotFound(vec_meta_key(&self.name, field)))?;
-        Ok(postcard::from_bytes(&bytes)?)
+        let key = vec_meta_key(&self.name, field);
+        match super::meta_slot(
+            txn.get(META_VECTOR_TABLE, key.as_bytes())?,
+            &self.name,
+            &[field],
+            |v| Ok(postcard::from_bytes::<VectorDef>(v)?),
+        )? {
+            super::MetaSlot::Own(def) => Ok(def),
+            super::MetaSlot::Free | super::MetaSlot::Taken(_) => {
+                Err(TalaDbError::VectorIndexNotFound(key))
+            }
+        }
     }
     pub(super) fn drop_graph_in(
         &self,

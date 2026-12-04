@@ -96,11 +96,13 @@ jobs:
           # more pushes than `main`, and the full matrix costs 10x per macOS
           # minute — the cross-platform check belongs at the `main` merge, which
           # is what gates a release.
+          # Linux arm64 Node runs everywhere: arm runners cost the same as
+          # x86 Linux, and it is one of the five platforms @taladb/node ships.
           if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.ref }}" = "refs/heads/dev" ]; then
-            node='[{"os":"ubuntu-latest","artifact":"taladb-node-linux"}]'
+            node='[{"os":"ubuntu-latest","artifact":"taladb-node-linux","suffix":"linux-x64-gnu"},{"os":"ubuntu-24.04-arm","artifact":"taladb-node-linux-arm64","suffix":"linux-arm64-gnu"}]'
             cli='[{"os":"ubuntu-latest","artifact":"taladb-linux-x86_64","bin":"taladb"}]'
           else
-            node='[{"os":"ubuntu-latest","artifact":"taladb-node-linux"},{"os":"macos-latest","artifact":"taladb-node-macos"},{"os":"windows-latest","artifact":"taladb-node-windows"}]'
+            node='[{"os":"ubuntu-latest","artifact":"taladb-node-linux","suffix":"linux-x64-gnu"},{"os":"ubuntu-24.04-arm","artifact":"taladb-node-linux-arm64","suffix":"linux-arm64-gnu"},{"os":"macos-latest","artifact":"taladb-node-macos","suffix":"darwin-arm64"},{"os":"macos-15-intel","artifact":"taladb-node-macos-x64","suffix":"darwin-x64"},{"os":"windows-latest","artifact":"taladb-node-windows","suffix":"win32-x64-msvc"}]'
             cli='[{"os":"ubuntu-latest","artifact":"taladb-linux-x86_64","bin":"taladb"},{"os":"macos-latest","artifact":"taladb-macos-aarch64","bin":"taladb"},{"os":"windows-latest","artifact":"taladb-windows-x86_64","bin":"taladb.exe"}]'
           fi
           echo "node=$node" >> "$GITHUB_OUTPUT"
@@ -215,6 +217,49 @@ jobs:
 
       - name: cargo test (core, all features)
         run: cargo test -p taladb --all-features --locked
+
+  # ---------------------------------------------------------------------------
+  # Rust tests on Windows x64 — the core (file locking, open/close/reopen,
+  # writer admission, close while a writer waits, encryption, salt handling,
+  # encrypted compaction, older-database compatibility) and the C FFI. Until
+  # v0.13.4 Windows CI only built the Node binding and the CLI, so none of these
+  # had run on Windows. Like the other Windows and macOS jobs it runs on `main`
+  # and on manual dispatch only (see `setup`), so it is not part of ci-pass.
+  # The mixed-workload example only reports: the writer gate is an OS mutex
+  # with no FIFO guarantee, and the output is evidence, not a gate.
+  # ---------------------------------------------------------------------------
+  rust-test-windows:
+    name: Rust — test (windows x64)
+    runs-on: windows-latest
+    needs: setup
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same as rust-check: `rust-toolchain.toml` decides the version.
+      - name: Sync pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      - name: cargo test (core, all features)
+        run: cargo test -p taladb --all-features --locked
+
+      - name: cargo test (C FFI)
+        run: cargo test -p taladb-ffi --locked
+
+      - name: Mixed workload (report only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for storage in file memory; do
+            cargo run -p taladb --release --locked --example mixed_workload -- \
+              --storage "$storage" --readers 1 --writers 4 --warmup 1 --duration 4
+          done
 
   # ---------------------------------------------------------------------------
   # Benchmark Tier 0 — deterministic gates that need no baseline build
@@ -460,11 +505,13 @@ jobs:
       - name: tsc --noEmit (@taladb/react-native)
         run: node_modules/.bin/tsc -p packages/bindings/react-native/tsconfig.json --noEmit
 
-      - name: Build TypeScript packages and storefront example
+      # The storefront example bundles @taladb/web's WASM, so it is built in
+      # `build-wasm`, after a fresh `wasm-pack build` (v0.13.4 M4, X-08: it was
+      # built here against a pkg/ committed from 0.11.4).
+      - name: Build TypeScript packages
         run: |
           pnpm --filter taladb build
           pnpm --filter @taladb/react build
-          pnpm --filter example-vite-spa-storefront build
 
 
   # ---------------------------------------------------------------------------
@@ -636,6 +683,15 @@ jobs:
         with:
           tool: wasm-pack
 
+      # pkg/ is generated: every check below must use the WASM built from this
+      # commit, never a tracked copy (v0.13.4 M4, X-08).
+      - name: No committed WASM build
+        run: |
+          if [ -n "$(git ls-files packages/bindings/web/pkg)" ]; then
+            echo "::error::packages/bindings/web/pkg is tracked; it must be generated by wasm-pack"
+            exit 1
+          fi
+
       - name: Build WASM (release)
         run: wasm-pack build packages/bindings/web --target web --out-dir pkg --release
 
@@ -653,6 +709,11 @@ jobs:
 
       - name: Browser integration — storage, ownership, and vectors
         run: node packages/bindings/web/e2e/run.mjs 1 2 3 6
+
+      - name: Build the storefront example against the fresh WASM
+        run: |
+          pnpm --filter @taladb/react build
+          pnpm --filter example-vite-spa-storefront build
 
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v4
@@ -718,12 +779,57 @@ jobs:
         working-directory: packages/bindings/node
         run: node --test "tests/*.test.mjs"
 
+      # The package as a user installs it: packed, installed into an empty
+      # project outside the checkout, loaded from there (release.yml runs the
+      # same check on every platform before publishing).
+      - name: Packaged install smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "packages/bindings/node/taladb-node.${{ matrix.suffix }}.node"
+          tarball="$(cd packages/bindings/node && npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          consumer="$RUNNER_TEMP/consumer"
+          mkdir -p "$consumer"
+          cp scripts/node-package-smoke.mjs "$consumer/"
+          cd "$consumer"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$RUNNER_TEMP/$tarball"
+          node node-package-smoke.mjs
+
       - name: Upload native module
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: packages/bindings/node/*.node
           retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # @taladb/node release dry run — on main and on a manual dispatch from any
+  # branch but dev, where all five platforms build. Runs the same pre-publish check as release.yml on the
+  # artifacts above, so a broken check or a missing platform shows up before a
+  # tag, not during the publish. Not part of ci-pass: pull requests and dev
+  # build Linux only.
+  # ---------------------------------------------------------------------------
+  node-package-check:
+    name: Node.js — all five binaries (release dry run)
+    runs-on: ubuntu-latest
+    needs: build-node
+    # Not a dispatch on dev: `setup` builds Linux only for dev.
+    if: (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/dev') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Node.js binaries (all platforms)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: taladb-node-*
+          path: packages/bindings/node
+          merge-multiple: true
+
+      - name: All advertised Node.js binaries are present
+        run: |
+          scripts/check-node-binaries.sh packages/bindings/node
+          (cd packages/bindings/node && npm pack --dry-run 2>&1 | grep -E '\.node$')
 
   # ---------------------------------------------------------------------------
   # Build — CLI binary

@@ -257,6 +257,14 @@ impl StorageBackend for EncryptedBackend {
         }))
     }
 
+    /// Compaction moves pages and never reads or rewrites a value, so it runs
+    /// on the ciphertext as it stands: nothing is decrypted and the salt and
+    /// key are not involved. Without this forward, the trait's no-op default
+    /// reported success without reclaiming anything (E-03).
+    fn compact(&self) -> Result<(), TalaDbError> {
+        self.inner.compact()
+    }
+
     fn set_durability(&self, eventual: bool) {
         self.inner.set_durability(eventual);
     }
@@ -738,6 +746,13 @@ pub fn decrypt_fields(
 /// affected table (each table is written in its own transaction).
 ///
 /// Returns the total number of values re-encrypted.
+///
+/// # Exclusive access
+/// Nothing else may write to the database while `rekey` runs, or afterwards
+/// under `old_key`. Each table is read and then written back in separate
+/// transactions, so a write that lands between the two is overwritten, and a
+/// value written under `old_key` at any point is unreadable under `new_key`.
+/// Close every other handle first, and reopen with the new key afterwards.
 ///
 /// # When to use
 /// Call this function once after an `old_key` is suspected to be compromised.

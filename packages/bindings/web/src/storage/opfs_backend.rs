@@ -191,11 +191,81 @@ impl OpfsBackend {
         let buf = unsafe { Uint8Array::view(data) };
 
         let opts = self.opts_at(offset)?;
-        self.write_fn
+        let result = self
+            .write_fn
             .call2(self.handle.as_ref(), &buf, opts)
             .map_err(|e| io_err(&format!("opfs write: {e:?}")))?;
 
+        // As with reads, the byte count is validated rather than trusted. A
+        // short write would otherwise let redb treat a page as written when part
+        // of it never reached the file.
+        let written = result
+            .as_f64()
+            .ok_or_else(|| io_err("opfs write: non-numeric return"))?;
+        if written != f64::from(buf.length()) {
+            return Err(io_err(&format!(
+                "opfs write: handle wrote {written} bytes of a {}-byte write",
+                data.len()
+            )));
+        }
         Ok(())
+    }
+}
+
+// Runs under node: the handle is a plain JS object with `read`/`write`, which is
+// all `from_handle` resolves. No OPFS is involved.
+#[cfg(all(test, target_arch = "wasm32"))]
+mod short_write_tests {
+    use super::*;
+    use wasm_bindgen_test::wasm_bindgen_test;
+
+    fn backend_returning(write_body: &str) -> OpfsBackend {
+        let handle = js_sys::Object::new();
+        let read = js_sys::Function::new_with_args("buf, opts", "return buf.length");
+        let write = js_sys::Function::new_with_args("buf, opts", write_body);
+        js_sys::Reflect::set(&handle, &"read".into(), &read).unwrap();
+        js_sys::Reflect::set(&handle, &"write".into(), &write).unwrap();
+        OpfsBackend::from_handle(handle.unchecked_into())
+    }
+
+    #[wasm_bindgen_test]
+    fn a_full_write_succeeds() {
+        assert!(
+            backend_returning("return buf.length")
+                .js_write(0, &[1, 2, 3])
+                .is_ok()
+        );
+        assert!(
+            backend_returning("return buf.length")
+                .js_write(7, &[])
+                .is_ok()
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn a_short_write_is_an_io_error() {
+        let err = backend_returning("return buf.length - 1")
+            .js_write(0, &[1, 2, 3])
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("wrote 2 bytes of a 3-byte write"),
+            "{err}"
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn a_non_numeric_or_overlong_count_is_an_io_error() {
+        for body in [
+            "return undefined",
+            "return NaN",
+            "return buf.length + 1",
+            "return -1",
+        ] {
+            assert!(
+                backend_returning(body).js_write(0, &[1, 2, 3]).is_err(),
+                "{body}"
+            );
+        }
     }
 }
 

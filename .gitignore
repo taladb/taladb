@@ -9,6 +9,11 @@ node_modules/
 **/dist/
 **/pkg/
 *.node
+# React Native native build output (scripts/build-ios.sh, build-android.sh, or
+# the release job). Published in the npm package, never committed. The ignore
+# rule lives at the repository root, so it does not affect `npm pack`.
+packages/bindings/react-native/ios/TalaDBFfi.xcframework/
+packages/bindings/react-native/android/src/main/jniLibs/
 
 # Scratch databases. Opening a database creates a file; test runs and manual
 # pokes around the bindings leave them behind, and they are large.

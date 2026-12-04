@@ -154,9 +154,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.2"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
+checksum = "38d28fb6aa7dd680b3ffd1a3e64e115c177bdba63c0ae7f9cd48129ff05c4fa0"
 dependencies = [
  "cmov",
 ]
@@ -364,9 +364,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "polyval"
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "taladb"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "aes-gcm",
  "getrandom 0.4.3",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "taladb-ffi"
-version = "0.13.3"
+version = "0.13.4"
 dependencies = [
  "serde_json",
  "taladb",

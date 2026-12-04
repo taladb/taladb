@@ -75,8 +75,7 @@ pub fn migrate_file_if_needed(path: &Path) -> Result<bool, TalaDbError> {
 
     // Taken before anything touches the original, so there is always a copy in
     // the pre-migration format to fall back to.
-    let backup = backup_path(path);
-    std::fs::copy(path, &backup).map_err(|e| {
+    let backup = write_backup(path).map_err(|e| {
         TalaDbError::Storage(format!(
             "could not back up {} before migrating it: {e}",
             path.display()
@@ -113,6 +112,61 @@ fn backup_path(path: &Path) -> PathBuf {
     name.push(".");
     name.push(BACKUP_SUFFIX);
     PathBuf::from(name)
+}
+
+/// Copy `path` to the first free backup name and sync it to disk.
+///
+/// The upgrade then rewrites the original in place, so this copy must be
+/// durable first, and it must never replace an older backup (for example of
+/// an earlier copy of the same database that was restored and migrated
+/// again). The first backup keeps the `.v2.bak` name; later ones are
+/// `.v2.bak.1`, `.v2.bak.2` and so on (v0.13.4 M1 / N-10). The original's
+/// permissions are kept, as `fs::copy` did.
+#[cfg(all(feature = "legacy-migration", not(target_arch = "wasm32")))]
+fn write_backup(path: &Path) -> std::io::Result<PathBuf> {
+    use std::fs::{File, OpenOptions};
+    let first = backup_path(path);
+    let mut src = File::open(path)?;
+    let permissions = src.metadata()?.permissions();
+    for n in 0..1000u32 {
+        let candidate = if n == 0 {
+            first.clone()
+        } else {
+            let mut name = first.clone().into_os_string();
+            name.push(format!(".{n}"));
+            PathBuf::from(name)
+        };
+        let mut dst = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let copied = dst
+            .set_permissions(permissions)
+            .and_then(|()| std::io::copy(&mut src, &mut dst))
+            .and_then(|_| dst.sync_all());
+        if let Err(e) = copied {
+            drop(dst);
+            // Best effort: the copy error is what the caller needs, and a
+            // partial backup left behind is harmless next to an intact original.
+            if let Err(cleanup) = std::fs::remove_file(&candidate) {
+                tracing::warn!(
+                    "could not remove partial backup {}: {cleanup}",
+                    candidate.display()
+                );
+            }
+            return Err(e);
+        }
+        return Ok(candidate);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("{} and 999 numbered backups already exist", first.display()),
+    ))
 }
 
 /// Upgrade a database held in a custom [`redb::StorageBackend`] — OPFS in the
@@ -263,6 +317,40 @@ mod tests {
         let rtx = db.begin_read().expect("read");
         let t = rtx.open_table(TBL).expect("table");
         assert_eq!(t.len().expect("len"), 1);
+    }
+
+    /// v0.13.4 M1 / N-10: an existing backup is never overwritten, and a new
+    /// backup keeps the original's permissions.
+    #[test]
+    fn an_existing_backup_is_kept_and_a_new_one_is_numbered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.redb");
+        write_v2(&path, &[("k1", "Dune")]);
+        let first = backup_path(&path);
+        std::fs::write(&first, b"an earlier backup").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        assert!(migrate_file_if_needed(&path).expect("migrate"));
+
+        assert_eq!(std::fs::read(&first).unwrap(), b"an earlier backup");
+        let second = dir.path().join("legacy.redb.v2.bak.1");
+        let db = redb2::Database::open(&second).expect("the new backup opens as redb 2");
+        let rtx = db.begin_read().expect("read");
+        assert_eq!(rtx.open_table(TBL).expect("table").len().expect("len"), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&second).unwrap().permissions().mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "the backup is no more readable than the original"
+            );
+        }
     }
 
     #[test]

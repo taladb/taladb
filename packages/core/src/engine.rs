@@ -4,7 +4,7 @@ use std::ops::Bound;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use redb::ReadableDatabase as _;
 use redb::{Database, Durability, ReadableTable, TableDefinition, TableHandle};
@@ -268,13 +268,38 @@ pub struct RedbBackend {
     // that does (through `Database::backend`) can deadlock against a waiting
     // `compact`, as it already deadlocked against a queued writer before.
     //
+    // Writers additionally pass `write_gate` (below) first.
+    //
     // `None` once [`close`](StorageBackend::close) has dropped the database:
     // `Collection`s and watches share this backend through an `Arc`, so the
     // only way to release the file while they live is to drop the handle
     // they all reach through.
     db: Arc<RwLock<Option<Database>>>,
-    /// When true, write transactions commit with `Durability::Eventual`
-    /// (batched fsync) instead of the default `Immediate`. Toggled by
+    /// Lets at most one writer at a time wait for redb's write slot.
+    ///
+    /// redb hands its single write slot over through a condition variable and
+    /// re-checks it under its own mutex. A writer that has just committed and
+    /// immediately begins again usually re-takes the slot before the writer it
+    /// woke gets to run, so with two or more busy writers one of them can be
+    /// passed over for hundreds of commits (v0.13.4 M3 / C-01: waits of
+    /// seconds on Linux at equal total throughput). A writer holds this gate
+    /// while it waits for the slot, so the writer that has just committed
+    /// cannot take the slot ahead of it: it queues here instead. With two
+    /// writers they strictly alternate. With more, the order in which queued
+    /// writers pass the gate is the OS mutex's, which is not guaranteed FIFO
+    /// (strict turns were measured on Linux and macOS). The gate is released
+    /// as soon as redb returns the transaction, so it never covers a
+    /// transaction's work, and reads never take it.
+    ///
+    /// Lock order: `write_gate`, then the `db` guard, then redb's write slot.
+    /// `compact` and `close` take only the `db` guard. So when `close` runs
+    /// while writers are queued, the one holding the gate may still be
+    /// admitted; writers still queued at the gate then find the database
+    /// closed and get the closed error.
+    write_gate: Mutex<()>,
+    /// When true, write transactions commit with `Durability::None` (no sync
+    /// until [`flush`](StorageBackend::flush) or `close`) instead of the
+    /// default `Immediate`. Toggled by
     /// [`set_durability`](StorageBackend::set_durability).
     eventual: AtomicBool,
 }
@@ -301,6 +326,7 @@ impl RedbBackend {
         })?;
         Ok(Self {
             db: Arc::new(RwLock::new(Some(db))),
+            write_gate: Mutex::new(()),
             eventual: AtomicBool::new(false),
         })
     }
@@ -309,6 +335,7 @@ impl RedbBackend {
         let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
         Ok(Self {
             db: Arc::new(RwLock::new(Some(db))),
+            write_gate: Mutex::new(()),
             eventual: AtomicBool::new(false),
         })
     }
@@ -333,20 +360,33 @@ impl RedbBackend {
             })?;
         Ok(Self {
             db: Arc::new(RwLock::new(Some(db))),
+            write_gate: Mutex::new(()),
             eventual: AtomicBool::new(false),
         })
+    }
+
+    /// Wait for redb's write slot through `write_gate`, so writers are admitted
+    /// in turn (see the field). The gate guards no data, so a poisoned gate is
+    /// still a valid gate.
+    fn begin_redb_write(&self) -> Result<redb::WriteTransaction, TalaDbError> {
+        let _admission = self
+            .write_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let txn = self
+            .db
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .ok_or_else(closed_error)?
+            .begin_write()?;
+        Ok(txn)
     }
 }
 
 impl StorageBackend for RedbBackend {
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>, TalaDbError> {
-        let mut txn = self
-            .db
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .ok_or_else(closed_error)?
-            .begin_write()?;
+        let mut txn = self.begin_redb_write()?;
         // redb 4 removed `Durability::Eventual`, leaving `None` and `Immediate`.
         // `None` is the closest match and is consistent with what this API already
         // promises: `set_durability(true)` is documented as batching writes and
@@ -403,41 +443,63 @@ impl StorageBackend for RedbBackend {
     }
 
     fn flush(&self) -> Result<(), TalaDbError> {
-        // An empty commit with Immediate durability fsyncs the file, persisting
-        // any prior non-durable commits. No-op cost when already committing
-        // immediately (the data is already durable).
-        //
-        // This matters more under redb 4 than it did under redb 2: `Durability::None`
-        // — what `set_durability(true)` now maps to — never persists on its own,
-        // where redb 2's `Eventual` eventually would. This commit is the only thing
-        // that makes a batched write durable.
-        let mut txn = self
-            .db
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .ok_or_else(closed_error)?
-            .begin_write()?;
-        txn.set_durability(Durability::Immediate)
-            .map_err(|e| TalaDbError::Storage(format!("could not force durable flush: {e}")))?;
-        txn.commit()?;
-        Ok(())
+        commit_durably(self.begin_redb_write()?)
     }
 
     fn close(&self) -> Result<(), TalaDbError> {
         // Take the database out under the exclusive guard, which waits only
-        // for in-flight `begin_*` calls, then drop it after releasing the
-        // guard. redb's own close (final allocator-state write and fsync) runs
-        // in that drop — or, if a write transaction is still live on another
-        // thread, when that transaction ends — and releases the file lock.
+        // for in-flight `begin_*` calls, then flush and drop it after releasing
+        // the guard. redb's own close (final allocator-state write and fsync)
+        // runs in that drop — or, if a write transaction is still live on
+        // another thread, when that transaction ends — and releases the file
+        // lock.
         let db = self
             .db
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
+        let Some(db) = db else {
+            return Ok(()); // already closed: idempotent
+        };
+        // Under eventual durability, commits since the last flush are not
+        // synced, and redb's close discards a failure to persist them. Flush
+        // explicitly so that failure reaches the caller (v0.13.4 M1 / N-03).
+        // `begin_write` waits for a write transaction still running on another
+        // thread, so its commit is included. No TalaDB lock is held here, and
+        // none is taken by a transaction once it has begun, so this cannot
+        // deadlock. The database is dropped (and storage released) either way:
+        // a failed close is not retryable, because redb refuses further I/O on
+        // a file whose sync failed.
+        let flushed = if self.eventual.load(Ordering::Relaxed) {
+            db.begin_write()
+                .map_err(TalaDbError::from)
+                .and_then(commit_durably)
+                .map_err(|e| {
+                    TalaDbError::Storage(format!(
+                        "close could not make batched (eventual durability) writes durable; \
+                     writes since the last successful flush may be lost: {e}"
+                    ))
+                })
+        } else {
+            Ok(())
+        };
         drop(db);
-        Ok(())
+        flushed
     }
+}
+
+/// Commit `txn` (empty) with `Immediate` durability, which syncs the file and
+/// so persists every earlier non-durable commit.
+///
+/// This matters more under redb 4 than it did under redb 2: `Durability::None`
+/// — what `set_durability(true)` now maps to — never persists on its own, where
+/// redb 2's `Eventual` eventually would. This commit is the only thing that
+/// makes a batched write durable. Cheap when commits are already immediate.
+fn commit_durably(mut txn: redb::WriteTransaction) -> Result<(), TalaDbError> {
+    txn.set_durability(Durability::Immediate)
+        .map_err(|e| TalaDbError::Storage(format!("could not force durable flush: {e}")))?;
+    txn.commit()?;
+    Ok(())
 }
 
 // --- Write transaction ---
@@ -446,70 +508,22 @@ struct RedbWriteTxn {
     txn: redb::WriteTransaction,
 }
 
-/// Maximum number of distinct table names that may be interned per process.
-/// Each name is `Box::leak`ed exactly once (~50–200 bytes each), so this
-/// caps total memory growth from interning at well under a megabyte.
-const MAX_INTERNED_NAMES: usize = 4096;
-
-/// Intern a table name string so we can hand a `&'static str` to redb's
-/// `TableDefinition::new`, which requires `'static`.
+/// A table definition borrowing `name` for the length of one call.
 ///
-/// Each unique name is leaked exactly once; subsequent calls return the same
-/// pointer. The intern set is bounded by [`MAX_INTERNED_NAMES`] to prevent
-/// unbounded memory growth when a workload generates many distinct names.
-/// Returns [`TalaDbError::InvalidOperation`] if the cap is exceeded — the
-/// caller then sees the limit as a runtime error rather than a process crash.
-fn intern_name(name: &str) -> Result<&'static str, TalaDbError> {
-    use std::collections::HashSet;
-    use std::sync::{Mutex, OnceLock};
-
-    static INTERNED: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
-    let set = INTERNED.get_or_init(|| Mutex::new(HashSet::new()));
-    // Recover from a poisoned mutex: the only content is interned strings
-    // (immutable &'static str), so the state is always valid even after panic.
-    let mut guard = set.lock().unwrap_or_else(|p| {
-        tracing::warn!("intern_name: mutex was poisoned; recovering");
-        p.into_inner()
-    });
-    if let Some(&existing) = guard.get(name) {
-        return Ok(existing);
+/// redb 4's `TableDefinition<'a, ..>` takes any lifetime, and an opened table
+/// keeps its own copy of the name. Up to v0.13.3 every name was leaked into a
+/// process-wide set capped at 4096 entries, which HNSW rebuilds (each minting a
+/// new graph table name) and large snapshot restores used up for every database
+/// in the process (v0.13.4 M1 / N-01).
+///
+/// redb asserts a non-empty name; refuse it here as an error instead.
+fn table_def(name: &str) -> Result<TableDefinition<'_, &'static [u8], &'static [u8]>, TalaDbError> {
+    if name.is_empty() {
+        return Err(TalaDbError::InvalidName(
+            "table name must not be empty".into(),
+        ));
     }
-    if guard.len() >= MAX_INTERNED_NAMES {
-        return Err(TalaDbError::InvalidOperation(format!(
-            "exceeded {MAX_INTERNED_NAMES} interned table names; avoid dynamically \
-             generating unbounded collection or index names"
-        )));
-    }
-    let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
-    guard.insert(leaked);
-    Ok(leaked)
-}
-
-fn table_def(
-    name: &str,
-) -> Result<TableDefinition<'static, &'static [u8], &'static [u8]>, TalaDbError> {
-    Ok(TableDefinition::new(intern_name_cached(name)?))
-}
-
-thread_local! {
-    /// Per-thread memo of names already interned, so the steady state never
-    /// touches the process-global `INTERNED` mutex.
-    ///
-    /// Table names are resolved on *every* key operation, and the global lock —
-    /// while individually cheap (~75 ns) — serialises otherwise-independent
-    /// readers on multi-threaded runtimes. The set of names is tiny and bounded
-    /// by `MAX_INTERNED_NAMES`, so a per-thread copy costs nothing meaningful.
-    static LOCAL_NAMES: RefCell<HashMap<Box<str>, &'static str>> =
-        RefCell::new(HashMap::new());
-}
-
-fn intern_name_cached(name: &str) -> Result<&'static str, TalaDbError> {
-    if let Some(hit) = LOCAL_NAMES.with(|c| c.borrow().get(name).copied()) {
-        return Ok(hit);
-    }
-    let interned = intern_name(name)?;
-    LOCAL_NAMES.with(|c| c.borrow_mut().insert(name.into(), interned));
-    Ok(interned)
+    Ok(TableDefinition::new(name))
 }
 
 impl WriteTxn for RedbWriteTxn {
@@ -752,6 +766,134 @@ impl ReadTxn for RedbReadTxn {
         match self.table(table)? {
             Some(tbl) => Ok(tbl.len()?),
             None => Ok(0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod writer_admission_tests {
+    use super::*;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    fn backends() -> Vec<(&'static str, RedbBackend, Option<tempfile::TempDir>)> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = RedbBackend::open(&dir.path().join("admission.redb")).expect("open file");
+        vec![
+            (
+                "memory",
+                RedbBackend::open_in_memory().expect("open memory"),
+                None,
+            ),
+            ("file", file, Some(dir)),
+        ]
+    }
+
+    /// Returns once another thread is inside `begin_write` holding the shared
+    /// `db` guard, which it keeps until redb hands it the write slot. While the
+    /// test holds a write transaction, that means it is queued for the slot.
+    /// Not a timing assumption: the deadline only turns a hang into a failure.
+    fn wait_until_a_writer_is_queued(backend: &RedbBackend) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while backend.db.try_write().is_ok() {
+            assert!(Instant::now() < deadline, "the second writer never queued");
+            thread::yield_now();
+        }
+    }
+
+    /// C-01: a writer that commits and immediately begins again must not take
+    /// the slot ahead of a writer already waiting for it. Without the gate the
+    /// committing thread almost always wins redb's condvar race.
+    #[test]
+    fn a_queued_writer_is_admitted_before_the_writer_that_just_committed() {
+        for (kind, backend, _dir) in backends() {
+            let backend = Arc::new(backend);
+            for round in 0..20 {
+                let order = Arc::new(Mutex::new(Vec::new()));
+                let first = backend.begin_write().expect("A begins");
+                let queued = {
+                    let backend = Arc::clone(&backend);
+                    let order = Arc::clone(&order);
+                    thread::spawn(move || {
+                        let mut txn = backend.begin_write().expect("B begins");
+                        order.lock().expect("order").push("B");
+                        txn.put("admission", b"b", b"1").expect("B writes");
+                        txn.commit().expect("B commits");
+                    })
+                };
+                wait_until_a_writer_is_queued(&backend);
+                first.commit().expect("A commits");
+                let mut again = backend.begin_write().expect("A begins again");
+                order.lock().expect("order").push("A again");
+                again.put("admission", b"a", b"2").expect("A writes");
+                again.commit().expect("A commits again");
+                queued.join().expect("B thread");
+                assert_eq!(
+                    *order.lock().expect("order"),
+                    ["B", "A again"],
+                    "{kind} round {round}: the committing writer barged ahead of the queued one"
+                );
+            }
+        }
+    }
+
+    /// The gate sits in front of the `db` guard, and `close` takes only the
+    /// guard. Closing while one writer is live and another is queued must not
+    /// deadlock, must not lose an acknowledged commit, and must refuse later
+    /// writers. This is a regression check for the lock order, not a test of
+    /// the barging fix: it also passes without the gate.
+    #[test]
+    fn close_while_a_writer_is_queued_does_not_deadlock() {
+        for eventual in [false, true] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("close.redb");
+            let backend = Arc::new(RedbBackend::open(&path).expect("open"));
+            backend.set_durability(eventual);
+            let mut first = backend.begin_write().expect("A begins");
+            first.put("admission", b"a", b"1").expect("A writes");
+            let queued = {
+                let backend = Arc::clone(&backend);
+                thread::spawn(move || {
+                    // Either outcome is valid: admitted before `close` took the
+                    // database, or refused because it already had.
+                    match backend.begin_write() {
+                        Ok(mut txn) => {
+                            txn.put("admission", b"b", b"1").expect("B writes");
+                            txn.commit().expect("B commits");
+                            true
+                        }
+                        Err(e) => {
+                            assert!(e.to_string().contains("closed"), "unexpected error: {e}");
+                            false
+                        }
+                    }
+                })
+            };
+            wait_until_a_writer_is_queued(&backend);
+            let closer = {
+                let backend = Arc::clone(&backend);
+                thread::spawn(move || backend.close())
+            };
+            first.commit().expect("A commits");
+            let b_committed = queued.join().expect("B thread");
+            closer.join().expect("close thread").expect("close");
+            assert!(
+                backend.begin_write().is_err(),
+                "writes after close must fail"
+            );
+            drop(backend);
+
+            let reopened = RedbBackend::open(&path).expect("reopen");
+            let read = reopened.begin_read().expect("read");
+            assert_eq!(
+                read.get("admission", b"a").expect("get a"),
+                Some(b"1".to_vec())
+            );
+            assert_eq!(
+                read.get("admission", b"b").expect("get b").is_some(),
+                b_committed,
+                "eventual={eventual}: B's acknowledged commit must survive close"
+            );
         }
     }
 }

@@ -52,7 +52,8 @@ class TalaDBModule(private val reactContext: ReactApplicationContext) :
      * Called once from [initialize].
      */
     private external fun nativeInstall(jsContextNativePtr: Long, dbPath: String, configJson: String?): String?
-    private external fun nativeClose(jsContextNativePtr: Long)
+    /** Returns null on success, else the close error (the database is closed regardless). */
+    private external fun nativeClose(jsContextNativePtr: Long): String?
 
     // -----------------------------------------------------------------------
     // TurboModule: initialize(dbName, configJson?) → Promise<void>
@@ -103,13 +104,15 @@ class TalaDBModule(private val reactContext: ReactApplicationContext) :
     override fun close(promise: Promise) {
         // nativeClose closes the database through the HostObject, then clears
         // `global.__TalaDB__`. Clearing the global alone would leave the file
-        // open until the JS GC collected the HostObject.
+        // open until the JS GC collected the HostObject. A failed final flush
+        // (eventual durability) rejects; the database is closed either way.
         try {
             reactContext.runOnJSQueueThread {
                 try {
                     val ptr = reactContext.javaScriptContextHolder?.get() ?: 0L
-                    if (ptr != 0L) nativeClose(ptr)
-                    promise.resolve(null)
+                    val error = if (ptr != 0L) nativeClose(ptr) else null
+                    if (error == null) promise.resolve(null)
+                    else promise.reject("TALADB_CLOSE_ERROR", error)
                 } catch (e: Exception) {
                     promise.reject("TALADB_CLOSE_ERROR", e.message, e)
                 }

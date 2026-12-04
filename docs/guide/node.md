@@ -10,7 +10,7 @@ TalaDB's Node.js integration uses a prebuilt native `.node` module via [napi-rs]
 ## Requirements
 
 - Node.js **18+**
-- Prebuilt binaries: `linux-x64` (glibc), `darwin-arm64` (Apple Silicon), `win32-x64`. Other targets, such as Intel macOS and Linux arm64, have no prebuilt binary yet.
+- Prebuilt binaries, all in the one `@taladb/node` package: `linux-x64` and `linux-arm64` (glibc 2.34+), `darwin-arm64` (Apple Silicon), `darwin-x64` (Intel), `win32-x64`. Intel macOS and Linux arm64 are included from **0.13.4**; earlier releases shipped only `linux-x64`, `darwin-arm64` and `win32-x64`, and fail to load elsewhere. musl (Alpine) and Windows arm64 have no prebuilt binary.
 
 ## Installation
 
@@ -308,6 +308,10 @@ await fs.copyFile('./myapp.db', './backup.db')
 
 Copy it while the database is closed, or from a filesystem snapshot. Copying an
 open database can capture a torn write.
+
+For an encrypted database (opened with a `passphrase`), also copy its salt
+sidecar, `myapp.db.taladb-salt`. Without it the copy can never be decrypted,
+even with the right passphrase.
 
 ## Testing with an in-memory database
 

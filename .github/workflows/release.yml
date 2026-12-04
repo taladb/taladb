@@ -142,7 +142,8 @@ jobs:
   # Needs CARGO_REGISTRY_TOKEN (checked in preflight): a crates.io API token
   # with publish-new until `taladb`'s first release, publish-update after.
   #
-  # Nothing publishes until every gate and build has passed, and the
+  # Nothing publishes until every gate and build has passed and
+  # `release-artifacts` has checked what will be published, and the
   # registries publish in sequence — crates.io, then npm, then the GitHub
   # release and the native-package dispatch — each only if the previous step
   # succeeded. Re-running a failed release skips what already published.
@@ -151,6 +152,7 @@ jobs:
     runs-on: ubuntu-latest
     needs:
       [
+        release-artifacts,
         rust-check,
         ts-check,
         vector-performance,
@@ -264,10 +266,14 @@ jobs:
           path: taladb-web-${{ needs.preflight.outputs.version }}.tar.gz
 
   # ---------------------------------------------------------------------------
-  # Build Node.js native module (linux / macos / windows)
+  # Build Node.js native module — one runner per platform package.json lists
+  # in `napi.triples`. Each builds its own host triple natively, so the binary
+  # can be loaded and smoke-tested on the machine that built it. 0.9.3–0.13.3
+  # built only three of the five advertised triples (no darwin-x64 or
+  # linux-arm64), and `require('@taladb/node')` failed there (v0.13.4 M4, X-01).
   # ---------------------------------------------------------------------------
   build-node:
-    name: Build — Node.js (${{ matrix.os }})
+    name: Build — Node.js (${{ matrix.suffix }})
     runs-on: ${{ matrix.os }}
     needs: rust-check
 
@@ -276,10 +282,19 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            suffix: linux-x64-gnu
             artifact: taladb-node-linux
+          - os: ubuntu-24.04-arm
+            suffix: linux-arm64-gnu
+            artifact: taladb-node-linux-arm64
           - os: macos-latest
+            suffix: darwin-arm64
             artifact: taladb-node-macos
+          - os: macos-15-intel
+            suffix: darwin-x64
+            artifact: taladb-node-macos-x64
           - os: windows-latest
+            suffix: win32-x64-msvc
             artifact: taladb-node-windows
 
     steps:
@@ -301,8 +316,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-node-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-node-
+          # runner.arch too: two of the five Node runners share an OS with
+          # another architecture (ubuntu x64/arm64, macOS arm64/x64).
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-node-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-cargo-node-
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -321,6 +338,29 @@ jobs:
       - name: Build native module
         working-directory: packages/bindings/node
         run: pnpm build
+
+      - name: Built the expected binary
+        shell: bash
+        run: |
+          find packages/bindings/node -maxdepth 1 -name '*.node' -print
+          test -f "packages/bindings/node/taladb-node.${{ matrix.suffix }}.node"
+          test "$(find packages/bindings/node -maxdepth 1 -name '*.node' | wc -l | tr -d ' ')" = 1
+
+      # Pack this platform's binary into a tarball and install it into an
+      # empty project outside the checkout: the same path a user's
+      # `npm install` takes, with nothing from the workspace to fall back on.
+      - name: Packaged install smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          tarball="$(cd packages/bindings/node && npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          consumer="$RUNNER_TEMP/consumer"
+          mkdir -p "$consumer"
+          cp scripts/node-package-smoke.mjs "$consumer/"
+          cd "$consumer"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$RUNNER_TEMP/$tarball"
+          node node-package-smoke.mjs
 
       - name: Upload native module
         uses: actions/upload-artifact@v4
@@ -463,12 +503,17 @@ jobs:
             target/x86_64-apple-ios/release/libtaladb_ffi.a \
             -output /tmp/ios-sim-universal/libtaladb_ffi.a
 
-          # Build XCFramework (device slice + universal simulator slice)
+          # Build XCFramework (device slice + universal simulator slice). Its
+          # Headers hold only the C header: `-headers cpp` used to copy the
+          # whole folder, so every slice shipped TalaDBHostObject.cpp and the
+          # Android-only TalaDBJni.cpp as "headers" (v0.13.4 M4, X-10).
+          mkdir -p /tmp/rn-ffi-headers
+          cp packages/bindings/react-native/cpp/taladb.h /tmp/rn-ffi-headers/
           xcodebuild -create-xcframework \
             -library target/aarch64-apple-ios/release/libtaladb_ffi.a \
-            -headers packages/bindings/react-native/cpp \
+            -headers /tmp/rn-ffi-headers \
             -library /tmp/ios-sim-universal/libtaladb_ffi.a \
-            -headers packages/bindings/react-native/cpp \
+            -headers /tmp/rn-ffi-headers \
             -output packages/bindings/react-native/ios/TalaDBFfi.xcframework
 
       - uses: actions/upload-artifact@v4
@@ -477,10 +522,9 @@ jobs:
           path: packages/bindings/react-native/ios/TalaDBFfi.xcframework
 
       # The Swift package (taladb/taladb-swift) links this through a SwiftPM
-      # binaryTarget pinned by URL and checksum. Unlike the React Native
-      # xcframework above, its Headers carry only taladb.h and the module map,
-      # so Swift can `import TalaDBFFI` — the RN one also ships the C++
-      # HostObject sources, which a module map must not see.
+      # binaryTarget pinned by URL and checksum. Its Headers carry taladb.h
+      # and the module map, so Swift can `import TalaDBFFI`; the React Native
+      # xcframework above carries only taladb.h (no module map).
       - name: Swift xcframework (iOS, iOS simulator, macOS)
         run: |
           set -euo pipefail
@@ -679,14 +723,173 @@ jobs:
           path: packages/clients/react/dist/
 
   # ---------------------------------------------------------------------------
+  # Release artifacts — check everything that will be published, before any
+  # registry sees anything. Every publishing job depends on this one (directly
+  # or through publish-crate), so a missing, mislabeled or misversioned artifact
+  # stops the release with nothing published. Until v0.13.4 the Node binaries
+  # were checked only inside publish-npm, after crates.io and @taladb/web were
+  # already out. This does not make publishing atomic: a registry or network
+  # failure while publishing still leaves a partial release, which a re-run
+  # completes (every publish step skips what is already there).
+  # ---------------------------------------------------------------------------
+  release-artifacts:
+    name: Preflight — release artifacts (nothing published yet)
+    runs-on: ubuntu-latest
+    needs:
+      [
+        preflight,
+        vector-performance,
+        build-wasm,
+        build-node,
+        build-cli,
+        build-rn-ios,
+        build-rn-android,
+        build-taladb,
+        build-taladb-react,
+      ]
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      # SHA-256 of the SHA256SUMS file listing the checked npm tarballs.
+      # publish-npm refuses to publish unless the file it downloads matches.
+      npm-sums: ${{ steps.npm-packages.outputs.sums }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # Staged where the packages expect them; `pnpm pack` below packs these
+      # files, and the tarballs it makes are the ones publish-npm publishes.
+      - name: Download WASM pkg
+        uses: actions/download-artifact@v4
+        with:
+          name: release-wasm
+          path: /tmp/wasm-artifact
+
+      - name: Extract WASM pkg into package
+        run: |
+          mkdir -p packages/bindings/web/pkg
+          tar -xzf /tmp/wasm-artifact/*.tar.gz -C packages/bindings/web/pkg
+          rm -f packages/bindings/web/pkg/.gitignore
+
+      - name: Download Node.js binaries (all platforms)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: taladb-node-*
+          path: packages/bindings/node
+          merge-multiple: true
+
+      - name: Download React Native iOS xcframework
+        uses: actions/download-artifact@v4
+        with:
+          name: release-rn-ios
+          path: packages/bindings/react-native/ios/TalaDBFfi.xcframework
+
+      - name: Download React Native Android libraries
+        uses: actions/download-artifact@v4
+        with:
+          name: release-rn-android
+          path: packages/bindings/react-native/android/src/main/jniLibs
+
+      - name: Download @taladb/react dist
+        uses: actions/download-artifact@v4
+        with:
+          name: release-taladb-react
+          path: packages/clients/react/dist
+
+      - name: Download taladb dist
+        uses: actions/download-artifact@v4
+        with:
+          name: release-taladb
+          path: packages/clients/taladb/dist
+
+      # The GitHub release's assets, as github-release stages them.
+      - name: Download CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-taladb-*-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Download native Android archive
+        uses: actions/download-artifact@v4
+        with:
+          name: native-android
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Download Swift xcframework
+        uses: actions/download-artifact@v4
+        with:
+          name: native-swift
+          path: ${{ runner.temp }}/release-assets
+
+      # Packs the five npm packages, checks and installs the tarballs, and
+      # keeps them (with SHA256SUMS) only if every check passed.
+      - name: Packages, binaries and release assets
+        env:
+          RELEASE_ASSETS: ${{ runner.temp }}/release-assets
+        run: |
+          cp install.sh "$RELEASE_ASSETS/install.sh"
+          scripts/release-preflight.sh "${{ needs.preflight.outputs.version }}" \
+            --pack-dir "$RUNNER_TEMP/npm-packages"
+
+      - name: Record the checked npm tarballs
+        id: npm-packages
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/npm-packages"
+          test "$(ls *.tgz | wc -l | tr -d ' ')" = 5
+          echo "sums=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          cat SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/npm-packages/
+          if-no-files-found: error
+          # A re-run of this job packs and checks again; its tarballs and its
+          # npm-sums output replace the earlier attempt's together.
+          overwrite: true
+
+      # github-release archives the performance gate's results; without them it
+      # would fail after npm has published.
+      - name: Benchmark evidence exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          names="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --jq '.artifacts[].name')"
+          echo "$names"
+          grep -q '^vector-' <<<"$names" || { echo "::error::no vector-* benchmark artifact in this run"; exit 1; }
+          grep -q '^criterion-' <<<"$names" || { echo "::error::no criterion-* benchmark artifact in this run"; exit 1; }
+
+  # ---------------------------------------------------------------------------
   # Publish npm packages
   # Publishes: taladb, @taladb/web, @taladb/node, @taladb/react-native, @taladb/react
+  #
+  # Publishes the tarballs release-artifacts packed, checked and installed,
+  # byte for byte: nothing is packed or built again here. Until v0.13.4 this
+  # job ran `pnpm publish` on the package folders, which packed them again and
+  # ran the `prepublishOnly` build of taladb and @taladb/react, so their dist/
+  # on npm was a rebuild rather than the checked one (v0.13.4 M5, PUB-03).
   # ---------------------------------------------------------------------------
   publish-npm:
     name: Publish — npm
     runs-on: ubuntu-latest
     needs:
       [
+        release-artifacts,
         publish-crate,
         vector-performance,
         build-wasm,
@@ -703,112 +906,60 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
           registry-url: https://registry.npmjs.org
 
-      - run: pnpm install
-
-      # -- @taladb/web ---------------------------------------------------------
-      - name: Download WASM pkg
+      - name: Download the checked npm tarballs
         uses: actions/download-artifact@v4
         with:
-          name: release-wasm
-          path: /tmp/wasm-artifact
+          name: npm-packages
+          path: ${{ runner.temp }}/npm-packages
 
-      - name: Extract WASM pkg into package
+      # The checksum list must be the one release-artifacts wrote, and every
+      # tarball must match it; npm-publish.sh checks its own tarball again.
+      - name: Tarballs are the ones release-artifacts checked
+        env:
+          WANT: ${{ needs.release-artifacts.outputs.npm-sums }}
         run: |
-          mkdir -p packages/bindings/web/pkg
-          tar -xzf /tmp/wasm-artifact/*.tar.gz -C packages/bindings/web/pkg
-          # wasm-pack generates pkg/.gitignore containing `*`, which npm-packlist
-          # honours — silently excluding the whole pkg/ directory during publish.
-          # Remove it so the files field in package.json is the only authority.
-          # `pnpm build` does this too, so a local pack matches what CI ships.
-          rm -f packages/bindings/web/pkg/.gitignore
+          set -euo pipefail
+          cd "$RUNNER_TEMP/npm-packages"
+          got="$(sha256sum SHA256SUMS | cut -d' ' -f1)"
+          if [ -z "$WANT" ] || [ "$got" != "$WANT" ]; then
+            echo "::error::SHA256SUMS is $got; release-artifacts recorded ${WANT:-nothing}"
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS
+          test "$(ls *.tgz | wc -l | tr -d ' ')" = 5
 
+      # Order: every package after the ones it depends on, so a run that
+      # stops part-way never leaves a published package whose dependency is
+      # missing. taladb peers on exact @taladb/web and @taladb/node;
+      # @taladb/react peers on ^taladb; @taladb/react-native depends on exact
+      # taladb.
       - name: Publish @taladb/web
-        run: scripts/npm-publish.sh packages/bindings/web
+        run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-web-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # -- @taladb/node --------------------------------------------------------
-      - name: Download Node.js binaries (linux)
-        uses: actions/download-artifact@v4
-        with:
-          name: taladb-node-linux
-          path: packages/bindings/node
-
-      - name: Download Node.js binaries (macos)
-        uses: actions/download-artifact@v4
-        with:
-          name: taladb-node-macos
-          path: packages/bindings/node
-
-      - name: Download Node.js binaries (windows)
-        uses: actions/download-artifact@v4
-        with:
-          name: taladb-node-windows
-          path: packages/bindings/node
 
       - name: Publish @taladb/node
-        run: scripts/npm-publish.sh packages/bindings/node
+        run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-node-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      # -- @taladb/react-native ------------------------------------------------
-      - name: Download React Native iOS xcframework
-        uses: actions/download-artifact@v4
-        with:
-          name: release-rn-ios
-          path: packages/bindings/react-native/ios/TalaDBFfi.xcframework
-
-      - name: Download React Native Android libraries
-        uses: actions/download-artifact@v4
-        with:
-          name: release-rn-android
-          path: packages/bindings/react-native/android/src/main/jniLibs
-
-      - name: Publish @taladb/react-native
-        run: scripts/npm-publish.sh packages/bindings/react-native
+      - name: Publish taladb
+        run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-
-      # -- @taladb/react -------------------------------------------------------
-      - name: Download @taladb/react dist
-        uses: actions/download-artifact@v4
-        with:
-          name: release-taladb-react
-          path: packages/clients/react/dist
 
       - name: Publish @taladb/react
-        run: scripts/npm-publish.sh packages/clients/react
+        run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-react-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      # -- taladb (TS wrapper) -------------------------------------------------
-      - name: Download taladb dist
-        uses: actions/download-artifact@v4
-        with:
-          name: release-taladb
-          path: packages/clients/taladb/dist
-
-      - name: Inspect pack contents
-        working-directory: packages/clients/taladb
-        run: npm pack --dry-run
-
-      # scripts/npm-publish.sh uses `pnpm publish`, not `npm publish`: this
-      # package declares its bindings as `workspace:*` peers, and only pnpm
-      # rewrites that protocol to a real version on publish. npm ships it
-      # verbatim — taladb@0.9.3 went out with `"@taladb/web": "workspace:*"` in
-      # peerDependencies, which no consumer can resolve.
-      - name: Publish taladb
-        run: scripts/npm-publish.sh packages/clients/taladb
+      - name: Publish @taladb/react-native
+        run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-react-native-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -890,6 +1041,9 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }} # v1.0.0-beta.1 → pre-release
           generate_release_notes: true
           files: /tmp/release-assets/*
+          # A re-run must not replace an asset the Kotlin or Swift package may
+          # already pin by checksum; assets already attached are kept.
+          overwrite_files: false
 
   # ---------------------------------------------------------------------------
   # Notify the native package repositories

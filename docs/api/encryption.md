@@ -32,18 +32,18 @@ All reads and writes behave the same after opening. Keep the generated salt side
 Encryption in the browser depends on OPFS (available in all current browsers). If OPFS is unavailable, `openDB({ passphrase })` **fails closed** rather than falling back to the plaintext in-memory/IndexedDB path. Encrypted browser databases are also **single-tab**: the multi-tab fallback works by sharing a decrypted snapshot through IndexedDB, which would defeat encryption, so a second tab opening the same encrypted database is refused. Unencrypted databases keep full multi-tab support.
 :::
 
-Encryption must be selected when creating a database. Passing a passphrase for an existing plaintext database fails rather than silently mixing plaintext and ciphertext; export/import into a newly encrypted database to migrate existing data.
+Encryption must be selected when creating a database. Passing a passphrase for an existing plaintext database fails ("this database is not encrypted") rather than silently mixing plaintext and ciphertext. TalaDB has no built-in conversion: to encrypt existing data, read the documents from the plaintext database and insert them into a new database opened with a passphrase.
 
 ## How it works
 
 - Your passphrase is never stored on disk
-- A random salt is generated on first open and stored in a restricted-permission sidecar file
+- A random salt is generated when a new database is created and stored in a sidecar file, readable only by its owner where the filesystem has Unix permissions (not on Windows, FAT or exFAT). On Node.js and React Native, the salt is written to a temporary file, synced, and renamed into place before any data is encrypted under it.
 - Each stored value is encrypted with AES-GCM-256 using a unique random nonce
 - Opening with the wrong passphrase fails before a database handle is returned
 
-## Wrong passphrase
+## Wrong passphrase, missing salt
 
-If the passphrase is incorrect, TalaDB rejects the open operation:
+If the passphrase is incorrect, TalaDB rejects the open operation. The error says "wrong passphrase, or the file was not encrypted with it" on every platform:
 
 ```ts
 try {
@@ -52,6 +52,8 @@ try {
   console.error('Wrong passphrase or corrupted database.');
 }
 ```
+
+If the salt sidecar of an existing database is missing, the open fails with "this database is encrypted but its salt file is missing". TalaDB never creates a replacement salt for a database that already exists, because a new salt derives a different key that cannot decrypt the existing data. Restore the original salt file and open again. A failed open, for any of these reasons, changes no stored data and never creates or replaces the salt file.
 
 ## Security tips
 
@@ -66,5 +68,26 @@ try {
 | Document content | ✅ Yes |
 | Document IDs | No |
 | Index keys | No |
+| Full-text index terms | No |
+| Collection and field names | No |
+| Snapshots and exports | No |
 
 Document content (all your fields and values) is fully encrypted. Document IDs and index entries are not — this is the trade-off that allows range queries and index scans to work without decrypting every record first.
+
+What that means in practice:
+
+- **An index key is the indexed value itself.** Every value of an indexed field is readable in the database file. Index only fields whose values may be stored in plaintext.
+- **A full-text index stores each word** of the indexed field in plaintext.
+- **Document IDs are ULIDs**, which contain their creation time.
+- Collection names, field names of indexes, and the size of each stored value are visible.
+
+## Backups, snapshots and exports
+
+Encryption at rest protects the database file. It does not protect copies made from the opened database.
+
+- **A snapshot of an encrypted database is plaintext.** `export_snapshot()` (Rust) reads through the decrypting layer, so the snapshot holds every document unencrypted and restores without a passphrase. Treat snapshots and anything exported from an open database (query results, JSON exports) as sensitive data, and encrypt them yourself if they leave the device.
+- **To back up an encrypted database and keep it encrypted,** close it and copy the database file **together with its salt sidecar** (`*.taladb-salt` on Node.js and React Native). The copy opens only with the same passphrase. A copy without the salt cannot be decrypted.
+
+## Compaction
+
+`compact()` works on encrypted databases and reclaims the space freed by deletes and updates. It moves stored pages without decrypting or re-encrypting any value, and does not touch the salt. (Before 0.13.4 it returned success without compacting.)
