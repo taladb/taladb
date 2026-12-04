@@ -264,10 +264,14 @@ jobs:
           path: taladb-web-${{ needs.preflight.outputs.version }}.tar.gz
 
   # ---------------------------------------------------------------------------
-  # Build Node.js native module (linux / macos / windows)
+  # Build Node.js native module — one runner per platform package.json lists
+  # in `napi.triples`. Each builds its own host triple natively, so the binary
+  # can be loaded and smoke-tested on the machine that built it. 0.9.3–0.13.3
+  # built only three of the five advertised triples (no darwin-x64 or
+  # linux-arm64), and `require('@taladb/node')` failed there (v0.13.4 M4, X-01).
   # ---------------------------------------------------------------------------
   build-node:
-    name: Build — Node.js (${{ matrix.os }})
+    name: Build — Node.js (${{ matrix.suffix }})
     runs-on: ${{ matrix.os }}
     needs: rust-check
 
@@ -276,10 +280,19 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            suffix: linux-x64-gnu
             artifact: taladb-node-linux
+          - os: ubuntu-24.04-arm
+            suffix: linux-arm64-gnu
+            artifact: taladb-node-linux-arm64
           - os: macos-latest
+            suffix: darwin-arm64
             artifact: taladb-node-macos
+          - os: macos-15-intel
+            suffix: darwin-x64
+            artifact: taladb-node-macos-x64
           - os: windows-latest
+            suffix: win32-x64-msvc
             artifact: taladb-node-windows
 
     steps:
@@ -321,6 +334,29 @@ jobs:
       - name: Build native module
         working-directory: packages/bindings/node
         run: pnpm build
+
+      - name: Built the expected binary
+        shell: bash
+        run: |
+          find packages/bindings/node -maxdepth 1 -name '*.node' -print
+          test -f "packages/bindings/node/taladb-node.${{ matrix.suffix }}.node"
+          test "$(find packages/bindings/node -maxdepth 1 -name '*.node' | wc -l | tr -d ' ')" = 1
+
+      # Pack this platform's binary into a tarball and install it into an
+      # empty project outside the checkout: the same path a user's
+      # `npm install` takes, with nothing from the workspace to fall back on.
+      - name: Packaged install smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          tarball="$(cd packages/bindings/node && npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          consumer="$RUNNER_TEMP/consumer"
+          mkdir -p "$consumer"
+          cp scripts/node-package-smoke.mjs "$consumer/"
+          cd "$consumer"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$RUNNER_TEMP/$tarball"
+          node node-package-smoke.mjs
 
       - name: Upload native module
         uses: actions/upload-artifact@v4
@@ -738,23 +774,19 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
       # -- @taladb/node --------------------------------------------------------
-      - name: Download Node.js binaries (linux)
+      # One tarball carries every platform's binary; `index.js` loads the one
+      # for the running platform from the package directory.
+      - name: Download Node.js binaries (all platforms)
         uses: actions/download-artifact@v4
         with:
-          name: taladb-node-linux
+          pattern: taladb-node-*
           path: packages/bindings/node
+          merge-multiple: true
 
-      - name: Download Node.js binaries (macos)
-        uses: actions/download-artifact@v4
-        with:
-          name: taladb-node-macos
-          path: packages/bindings/node
-
-      - name: Download Node.js binaries (windows)
-        uses: actions/download-artifact@v4
-        with:
-          name: taladb-node-windows
-          path: packages/bindings/node
+      - name: All advertised Node.js binaries are present
+        run: |
+          scripts/check-node-binaries.sh packages/bindings/node
+          (cd packages/bindings/node && npm pack --dry-run 2>&1 | grep -E '\.node$')
 
       - name: Publish @taladb/node
         run: scripts/npm-publish.sh packages/bindings/node

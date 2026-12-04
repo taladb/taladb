@@ -96,11 +96,13 @@ jobs:
           # more pushes than `main`, and the full matrix costs 10x per macOS
           # minute — the cross-platform check belongs at the `main` merge, which
           # is what gates a release.
+          # Linux arm64 Node runs everywhere: arm runners cost the same as
+          # x86 Linux, and it is one of the five platforms @taladb/node ships.
           if [ "${{ github.event_name }}" = "pull_request" ] || [ "${{ github.ref }}" = "refs/heads/dev" ]; then
-            node='[{"os":"ubuntu-latest","artifact":"taladb-node-linux"}]'
+            node='[{"os":"ubuntu-latest","artifact":"taladb-node-linux","suffix":"linux-x64-gnu"},{"os":"ubuntu-24.04-arm","artifact":"taladb-node-linux-arm64","suffix":"linux-arm64-gnu"}]'
             cli='[{"os":"ubuntu-latest","artifact":"taladb-linux-x86_64","bin":"taladb"}]'
           else
-            node='[{"os":"ubuntu-latest","artifact":"taladb-node-linux"},{"os":"macos-latest","artifact":"taladb-node-macos"},{"os":"windows-latest","artifact":"taladb-node-windows"}]'
+            node='[{"os":"ubuntu-latest","artifact":"taladb-node-linux","suffix":"linux-x64-gnu"},{"os":"ubuntu-24.04-arm","artifact":"taladb-node-linux-arm64","suffix":"linux-arm64-gnu"},{"os":"macos-latest","artifact":"taladb-node-macos","suffix":"darwin-arm64"},{"os":"macos-15-intel","artifact":"taladb-node-macos-x64","suffix":"darwin-x64"},{"os":"windows-latest","artifact":"taladb-node-windows","suffix":"win32-x64-msvc"}]'
             cli='[{"os":"ubuntu-latest","artifact":"taladb-linux-x86_64","bin":"taladb"},{"os":"macos-latest","artifact":"taladb-macos-aarch64","bin":"taladb"},{"os":"windows-latest","artifact":"taladb-windows-x86_64","bin":"taladb.exe"}]'
           fi
           echo "node=$node" >> "$GITHUB_OUTPUT"
@@ -717,6 +719,23 @@ jobs:
       - name: Native module tests
         working-directory: packages/bindings/node
         run: node --test "tests/*.test.mjs"
+
+      # The package as a user installs it: packed, installed into an empty
+      # project outside the checkout, loaded from there (release.yml runs the
+      # same check on every platform before publishing).
+      - name: Packaged install smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "packages/bindings/node/taladb-node.${{ matrix.suffix }}.node"
+          tarball="$(cd packages/bindings/node && npm pack --silent --pack-destination "$RUNNER_TEMP")"
+          consumer="$RUNNER_TEMP/consumer"
+          mkdir -p "$consumer"
+          cp scripts/node-package-smoke.mjs "$consumer/"
+          cd "$consumer"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$RUNNER_TEMP/$tarball"
+          node node-package-smoke.mjs
 
       - name: Upload native module
         uses: actions/upload-artifact@v4
