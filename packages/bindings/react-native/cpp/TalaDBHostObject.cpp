@@ -33,6 +33,22 @@ JSError ffiError(Runtime &rt, const char *prefix) {
     return JSError(rt, msg);
 }
 
+// A JS string for a `const char *` parameter of the C API. `c_str()` ends the
+// string at its first NUL, so "notes\0x" would silently address collection
+// "notes". Refuse such a string instead of truncating it (v0.13.4 M4, E-10).
+// A non-string is refused too: `Value::getString` on one is undefined
+// behaviour in release builds of JSI.
+std::string cArg(Runtime &rt, const Value &v, const char *what) {
+    if (!v.isString()) {
+        throw JSError(rt, std::string(what) + " must be a string");
+    }
+    std::string s = v.getString(rt).utf8(rt);
+    if (s.find('\0') != std::string::npos) {
+        throw JSError(rt, std::string(what) + " must not contain a NUL character");
+    }
+    return s;
+}
+
 // Convert a JS number to an unsigned integer for the C API. A C++ cast from a
 // double is undefined behaviour for NaN, an infinity, or a value whose integer
 // part does not fit the target, so those are refused with a JS error. Every
@@ -73,10 +89,28 @@ float toFloat(Runtime &rt, double d) {
 TalaDBHostObject::TalaDBHostObject(TalaDbHandle *db) : db_(db) {}
 
 TalaDBHostObject::~TalaDBHostObject() {
+    // Best-effort lifecycle cleanup (the JS object was collected, or the
+    // runtime is going away): nothing can receive an error here, and a
+    // destructor must not throw. An application that needs to know whether
+    // the final flush succeeded calls `close()` explicitly.
     if (db_) {
         taladb_close(db_);
         db_ = nullptr;
     }
+}
+
+std::string TalaDBHostObject::closeHandle() {
+    TalaDbHandle *db = db_;
+    if (!db) {
+        return std::string(); // already closed: nothing to report, no stale error
+    }
+    // Cleared first: whatever `taladb_close` reports, the handle is freed, so
+    // no later call may use or close it again.
+    db_ = nullptr;
+    taladb_close(db);
+    // Read on this thread before any other taladb_* call replaces it. Set only
+    // when the close-time flush (eventual durability) failed.
+    return lastError();
 }
 
 // ---------------------------------------------------------------------------
@@ -89,10 +123,13 @@ void TalaDBHostObject::install(Runtime &rt, TalaDbHandle *db) {
     rt.global().setProperty(rt, "__TalaDB__", std::move(jsiObject));
 }
 
-void TalaDBHostObject::uninstall(Runtime &rt) {
-    // Our own `close` never throws. The global is writable from JS, so it may
-    // hold something else whose `close` does; that must not escape into the
-    // JNI / Objective-C caller, and the global is cleared either way.
+std::string TalaDBHostObject::uninstall(Runtime &rt) {
+    // `close` throws when the database's final flush failed (it is closed
+    // regardless). The global is writable from JS, so it may also hold
+    // something else whose `close` throws. Neither may escape into the JNI /
+    // Objective-C caller: the message is returned instead, and the global is
+    // cleared either way.
+    std::string error;
     try {
         auto current = rt.global().getProperty(rt, "__TalaDB__");
         if (current.isObject()) {
@@ -101,9 +138,17 @@ void TalaDBHostObject::uninstall(Runtime &rt) {
                 close.getObject(rt).getFunction(rt).call(rt);
             }
         }
-    } catch (const JSIException &) {
+    } catch (const JSError &e) {
+        error = e.getMessage();
+    } catch (const std::exception &e) {
+        error = e.what();
     }
-    rt.global().setProperty(rt, "__TalaDB__", Value::undefined());
+    try {
+        rt.global().setProperty(rt, "__TalaDB__", Value::undefined());
+    } catch (const std::exception &e) {
+        if (error.empty()) error = e.what();
+    }
+    return error;
 }
 
 // ---------------------------------------------------------------------------
@@ -326,6 +371,7 @@ std::vector<PropNameID> TalaDBHostObject::getPropertyNames(Runtime &rt) {
         "createCompoundIndex", "dropCompoundIndex",
         "createFtsIndex", "dropFtsIndex",
         "createVectorIndex", "dropVectorIndex", "upgradeVectorIndex",
+        "rebuildVectorIndexes",
         "findNearest", "findNearestAsync",
         "searchText", "hybridSearch",
         "findAsync", "callAsync",
@@ -355,7 +401,7 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
         return Function::createFromHostFunction(rt, PropNameID::forAscii(rt, "callAsync"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, "callAsync requires an operation and argument array");
-                auto op = args[0].getString(rt).utf8(rt);
+                auto op = cArg(rt, args[0], "operation");
                 auto json = stringify(rt, args[1]);
                 return awaitJobAsPromise(rt, taladb_call_start(self->db_, op.c_str(), json.c_str()), true);
             });
@@ -368,10 +414,10 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "insert"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, "insert requires 2 arguments");
-                auto col     = args[0].getString(rt).utf8(rt);
+                auto col     = cArg(rt, args[0], "collection");
                 auto docJson = stringify(rt, args[1]);
                 char *result = taladb_insert(self->db_, col.c_str(), docJson.c_str());
-                if (!result) throw JSError(rt, "taladb_insert failed");
+                if (!result) throw ffiError(rt, "taladb_insert failed");
                 std::string id(result);
                 taladb_free_string(result);
                 return String::createFromUtf8(rt, id);
@@ -386,10 +432,10 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "insertMany"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, "insertMany requires 2 arguments");
-                auto col      = args[0].getString(rt).utf8(rt);
+                auto col      = cArg(rt, args[0], "collection");
                 auto docsJson = stringify(rt, args[1]);
                 char *result  = taladb_insert_many(self->db_, col.c_str(), docsJson.c_str());
-                if (!result) throw JSError(rt, "taladb_insert_many failed");
+                if (!result) throw ffiError(rt, "taladb_insert_many failed");
                 std::string json(result);
                 taladb_free_string(result);
                 return parse(rt, json);
@@ -404,10 +450,10 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "find"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 1) throw JSError(rt, "find requires at least 1 argument");
-                auto col        = args[0].getString(rt).utf8(rt);
+                auto col        = cArg(rt, args[0], "collection");
                 auto filterJson = count > 1 ? valueToFilterJson(rt, args[1]) : "{}";
                 char *result    = taladb_find(self->db_, col.c_str(), filterJson.c_str());
-                if (!result) throw JSError(rt, "taladb_find failed");
+                if (!result) throw ffiError(rt, "taladb_find failed");
                 std::string json(result);
                 taladb_free_string(result);
                 return parse(rt, json);
@@ -422,10 +468,10 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "findOne"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 1) throw JSError(rt, "findOne requires at least 1 argument");
-                auto col        = args[0].getString(rt).utf8(rt);
+                auto col        = cArg(rt, args[0], "collection");
                 auto filterJson = count > 1 ? valueToFilterJson(rt, args[1]) : "{}";
                 char *result    = taladb_find_one(self->db_, col.c_str(), filterJson.c_str());
-                if (!result) throw JSError(rt, "taladb_find_one failed");
+                if (!result) throw ffiError(rt, "taladb_find_one failed");
                 std::string json(result);
                 taladb_free_string(result);
                 return parse(rt, json);
@@ -440,12 +486,12 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "updateOne"), 3,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 3) throw JSError(rt, "updateOne requires 3 arguments");
-                auto col        = args[0].getString(rt).utf8(rt);
+                auto col        = cArg(rt, args[0], "collection");
                 auto filterJson = stringify(rt, args[1]);
                 auto updateJson = stringify(rt, args[2]);
                 int32_t res = taladb_update_one(
                     self->db_, col.c_str(), filterJson.c_str(), updateJson.c_str());
-                if (res < 0) throw JSError(rt, "taladb_update_one failed");
+                if (res < 0) throw ffiError(rt, "taladb_update_one failed");
                 return Value(res == 1);
             });
     }
@@ -458,12 +504,12 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "updateMany"), 3,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 3) throw JSError(rt, "updateMany requires 3 arguments");
-                auto col        = args[0].getString(rt).utf8(rt);
+                auto col        = cArg(rt, args[0], "collection");
                 auto filterJson = stringify(rt, args[1]);
                 auto updateJson = stringify(rt, args[2]);
                 int32_t res = taladb_update_many(
                     self->db_, col.c_str(), filterJson.c_str(), updateJson.c_str());
-                if (res < 0) throw JSError(rt, "taladb_update_many failed");
+                if (res < 0) throw ffiError(rt, "taladb_update_many failed");
                 return Value(static_cast<double>(res));
             });
     }
@@ -476,10 +522,10 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "deleteOne"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, "deleteOne requires 2 arguments");
-                auto col        = args[0].getString(rt).utf8(rt);
+                auto col        = cArg(rt, args[0], "collection");
                 auto filterJson = stringify(rt, args[1]);
                 int32_t res = taladb_delete_one(self->db_, col.c_str(), filterJson.c_str());
-                if (res < 0) throw JSError(rt, "taladb_delete_one failed");
+                if (res < 0) throw ffiError(rt, "taladb_delete_one failed");
                 return Value(res == 1);
             });
     }
@@ -492,10 +538,10 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "deleteMany"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, "deleteMany requires 2 arguments");
-                auto col        = args[0].getString(rt).utf8(rt);
+                auto col        = cArg(rt, args[0], "collection");
                 auto filterJson = stringify(rt, args[1]);
                 int32_t res = taladb_delete_many(self->db_, col.c_str(), filterJson.c_str());
-                if (res < 0) throw JSError(rt, "taladb_delete_many failed");
+                if (res < 0) throw ffiError(rt, "taladb_delete_many failed");
                 return Value(static_cast<double>(res));
             });
     }
@@ -508,10 +554,10 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "count"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 1) throw JSError(rt, "count requires at least 1 argument");
-                auto col        = args[0].getString(rt).utf8(rt);
+                auto col        = cArg(rt, args[0], "collection");
                 auto filterJson = count > 1 ? valueToFilterJson(rt, args[1]) : "{}";
                 int32_t res = taladb_count(self->db_, col.c_str(), filterJson.c_str());
-                if (res < 0) throw JSError(rt, "taladb_count failed");
+                if (res < 0) throw ffiError(rt, "taladb_count failed");
                 return Value(static_cast<double>(res));
             });
     }
@@ -524,10 +570,10 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "aggregate"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, "aggregate requires 2 arguments");
-                auto col          = args[0].getString(rt).utf8(rt);
+                auto col          = cArg(rt, args[0], "collection");
                 auto pipelineJson = stringify(rt, args[1]);
                 char *result      = taladb_aggregate(self->db_, col.c_str(), pipelineJson.c_str());
-                if (!result) throw JSError(rt, "taladb_aggregate failed");
+                if (!result) throw ffiError(rt, "taladb_aggregate failed");
                 std::string json(result);
                 taladb_free_string(result);
                 return parse(rt, json);
@@ -542,7 +588,7 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "listCollectionNames"), 0,
             [self](Runtime &rt, const Value &, const Value *, size_t) -> Value {
                 char *result = taladb_list_collection_names(self->db_);
-                if (!result) throw JSError(rt, "taladb_list_collection_names failed");
+                if (!result) throw ffiError(rt, "taladb_list_collection_names failed");
                 std::string json(result);
                 taladb_free_string(result);
                 return parse(rt, json);  // JSON array → JS string[]
@@ -557,7 +603,7 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "userVersion"), 0,
             [self](Runtime &rt, const Value &, const Value *, size_t) -> Value {
                 int64_t v = taladb_user_version(self->db_);
-                if (v < 0) throw JSError(rt, "taladb_user_version failed");
+                if (v < 0) throw ffiError(rt, "taladb_user_version failed");
                 return Value(static_cast<double>(v));
             });
     }
@@ -569,7 +615,7 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
                 if (count < 1) throw JSError(rt, "setUserVersion requires 1 argument");
                 uint32_t version = toUnsigned<uint32_t>(rt, args[0], "version");
                 if (taladb_set_user_version(self->db_, version) < 0)
-                    throw JSError(rt, "taladb_set_user_version failed");
+                    throw ffiError(rt, "taladb_set_user_version failed");
                 return Value::undefined();
             });
     }
@@ -578,7 +624,7 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
         return Function::createFromHostFunction(
             rt, PropNameID::forAscii(rt, "flush"), 0,
             [self](Runtime &rt, const Value &, const Value *, size_t) -> Value {
-                if (taladb_flush(self->db_) < 0) throw JSError(rt, "taladb_flush failed");
+                if (taladb_flush(self->db_) < 0) throw ffiError(rt, "taladb_flush failed");
                 return Value::undefined();
             });
     }
@@ -592,8 +638,8 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forUtf8(rt, name), 2,
             [self, name](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, (name + " requires 2 arguments").c_str());
-                auto col   = args[0].getString(rt).utf8(rt);
-                auto field = args[1].getString(rt).utf8(rt);
+                auto col   = cArg(rt, args[0], "collection");
+                auto field = cArg(rt, args[1], "field");
                 int32_t res;
                 if      (name == "createIndex")    res = taladb_create_index    (self->db_, col.c_str(), field.c_str());
                 else if (name == "dropIndex")      res = taladb_drop_index      (self->db_, col.c_str(), field.c_str());
@@ -612,7 +658,7 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forUtf8(rt, name), 2,
             [self, name](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, (name + " requires 2 arguments").c_str());
-                auto col        = args[0].getString(rt).utf8(rt);
+                auto col        = cArg(rt, args[0], "collection");
                 auto fieldsJson = stringify(rt, args[1]);   // string[] → JSON array
                 int32_t res = name == "createCompoundIndex"
                     ? taladb_create_compound_index(self->db_, col.c_str(), fieldsJson.c_str())
@@ -631,8 +677,8 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "createVectorIndex"), 4,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 3) throw JSError(rt, "createVectorIndex requires (collection, field, dimensions, opts?)");
-                auto col   = args[0].getString(rt).utf8(rt);
-                auto field = args[1].getString(rt).utf8(rt);
+                auto col   = cArg(rt, args[0], "collection");
+                auto field = cArg(rt, args[1], "field");
                 size_t dims = toUnsigned<size_t>(rt, args[2], "dimensions");
 
                 std::string metricStr;
@@ -644,7 +690,7 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
                     if (opts.hasProperty(rt, "metric")) {
                         auto m = opts.getProperty(rt, "metric");
                         if (m.isString()) {
-                            metricStr = m.getString(rt).utf8(rt);
+                            metricStr = cArg(rt, m, "metric");
                             metricPtr = metricStr.c_str();
                         }
                     }
@@ -672,8 +718,8 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "dropVectorIndex"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, "dropVectorIndex requires 2 arguments");
-                auto col   = args[0].getString(rt).utf8(rt);
-                auto field = args[1].getString(rt).utf8(rt);
+                auto col   = cArg(rt, args[0], "collection");
+                auto field = cArg(rt, args[1], "field");
                 int32_t res = taladb_drop_vector_index(self->db_, col.c_str(), field.c_str());
                 if (res < 0) throw ffiError(rt, "taladb_drop_vector_index failed");
                 return Value::undefined();
@@ -688,8 +734,8 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "upgradeVectorIndex"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, "upgradeVectorIndex requires 2 arguments");
-                auto col   = args[0].getString(rt).utf8(rt);
-                auto field = args[1].getString(rt).utf8(rt);
+                auto col   = cArg(rt, args[0], "collection");
+                auto field = cArg(rt, args[1], "field");
                 int32_t res = taladb_upgrade_vector_index(self->db_, col.c_str(), field.c_str());
                 if (res < 0) throw ffiError(rt, "taladb_upgrade_vector_index failed");
                 return Value::undefined();
@@ -723,8 +769,8 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "findNearest"), 5,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 4) throw JSError(rt, "findNearest requires (collection, field, query, topK, filter?)");
-                auto col   = args[0].getString(rt).utf8(rt);
-                auto field = args[1].getString(rt).utf8(rt);
+                auto col   = cArg(rt, args[0], "collection");
+                auto field = cArg(rt, args[1], "field");
                 std::vector<float> qbuf;
                 extractF32Query(rt, args[2], qbuf);
                 size_t topK = toUnsigned<size_t>(rt, args[3], "topK");
@@ -752,8 +798,8 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "findNearestAsync"), 5,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 4) throw JSError(rt, "findNearestAsync requires (collection, field, query, topK, filter?)");
-                auto col   = args[0].getString(rt).utf8(rt);
-                auto field = args[1].getString(rt).utf8(rt);
+                auto col   = cArg(rt, args[0], "collection");
+                auto field = cArg(rt, args[1], "field");
                 std::vector<float> qbuf;
                 extractF32Query(rt, args[2], qbuf);
                 size_t topK = toUnsigned<size_t>(rt, args[3], "topK");
@@ -778,9 +824,9 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "searchText"), 6,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 4) throw JSError(rt, "searchText requires (collection, field, query, topK, filter?, options?)");
-                auto col   = args[0].getString(rt).utf8(rt);
-                auto field = args[1].getString(rt).utf8(rt);
-                auto query = args[2].getString(rt).utf8(rt);
+                auto col   = cArg(rt, args[0], "collection");
+                auto field = cArg(rt, args[1], "field");
+                auto query = cArg(rt, args[2], "query");
                 size_t topK = toUnsigned<size_t>(rt, args[3], "topK");
 
                 std::string filterJson = count > 4 ? valueToFilterJson(rt, args[4]) : std::string();
@@ -808,10 +854,10 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "hybridSearch"), 8,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 6) throw JSError(rt, "hybridSearch requires (collection, textField, text, vectorField, vector, topK, filter?, options?)");
-                auto col   = args[0].getString(rt).utf8(rt);
-                auto tf    = args[1].getString(rt).utf8(rt);
-                auto text  = args[2].getString(rt).utf8(rt);
-                auto vf    = args[3].getString(rt).utf8(rt);
+                auto col   = cArg(rt, args[0], "collection");
+                auto tf    = cArg(rt, args[1], "textField");
+                auto text  = cArg(rt, args[2], "text");
+                auto vf    = cArg(rt, args[3], "vectorField");
                 std::vector<float> vbuf;
                 extractF32Query(rt, args[4], vbuf);
                 size_t topK = toUnsigned<size_t>(rt, args[5], "topK");
@@ -840,7 +886,7 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "findAsync"), 2,
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 1) throw JSError(rt, "findAsync requires at least 1 argument");
-                auto col        = args[0].getString(rt).utf8(rt);
+                auto col        = cArg(rt, args[0], "collection");
                 auto filterJson = count > 1 ? valueToFilterJson(rt, args[1]) : std::string("{}");
                 TalaDbJob *job = taladb_find_start(self->db_, col.c_str(), filterJson.c_str());
                 return awaitJobAsPromise(rt, job, /*parseAsJson=*/true);
@@ -855,21 +901,26 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             rt, PropNameID::forAscii(rt, "compact"), 0,
             [self](Runtime &rt, const Value &, const Value *, size_t) -> Value {
                 int32_t res = taladb_compact(self->db_);
-                if (res < 0) throw JSError(rt, "taladb_compact failed");
+                if (res < 0) throw ffiError(rt, "taladb_compact failed");
                 return Value::undefined();
             });
     }
 
     // ------------------------------------------------------------------
-    // close(): void  (synchronous — the destructor does the real work)
+    // close(): void
+    //
+    // Closes the database and releases its file lock. Under eventual
+    // durability the final flush can fail; the database is closed anyway and
+    // the failure is thrown, because writes since the last successful flush
+    // may not be durable. A second close is a no-op that succeeds.
     // ------------------------------------------------------------------
     if (name == "close") {
         return Function::createFromHostFunction(
             rt, PropNameID::forAscii(rt, "close"), 0,
-            [self](Runtime &, const Value &, const Value *, size_t) -> Value {
-                if (self->db_) {
-                    taladb_close(self->db_);
-                    self->db_ = nullptr;
+            [self](Runtime &rt, const Value &, const Value *, size_t) -> Value {
+                std::string error = self->closeHandle();
+                if (!error.empty()) {
+                    throw JSError(rt, "taladb_close failed (the database is closed): " + error);
                 }
                 return Value::undefined();
             });

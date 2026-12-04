@@ -29,9 +29,11 @@ Java_com_taladb_TalaDBModule_nativeInstall(
         jstring  dbPathJ,
         jstring  configJsonJ)
 {
-    // Close any previous database before reopening the same redb file.
+    // Close any previous database before reopening the same redb file. This is
+    // lifecycle cleanup with nobody to report to: a failed final flush of the
+    // previous database does not fail the new open.
     auto &rt = *reinterpret_cast<Runtime *>(jsContextNativePtr);
-    taladb::TalaDBHostObject::uninstall(rt);
+    (void)taladb::TalaDBHostObject::uninstall(rt);
 
     // Resolve db path
     const char *dbPathC = env->GetStringUTFChars(dbPathJ, nullptr);
@@ -57,8 +59,15 @@ Java_com_taladb_TalaDBModule_nativeInstall(
     return nullptr;
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_taladb_TalaDBModule_nativeClose(JNIEnv *, jobject, jlong jsContextNativePtr) {
+// Returns null on success, otherwise the close error (a failed final flush
+// under eventual durability; the database is closed regardless). The JNI
+// symbol does not encode the return type; Kotlin declares `String?`.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_taladb_TalaDBModule_nativeClose(JNIEnv *env, jobject, jlong jsContextNativePtr) {
     auto &rt = *reinterpret_cast<Runtime *>(jsContextNativePtr);
-    taladb::TalaDBHostObject::uninstall(rt);
+    std::string error = taladb::TalaDBHostObject::uninstall(rt);
+    if (error.empty()) {
+        return nullptr;
+    }
+    return env->NewStringUTF(error.c_str());
 }

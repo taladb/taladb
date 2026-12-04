@@ -50,11 +50,22 @@ public:
      * global. Clearing the global alone only closes the database when the JS
      * garbage collector next frees the HostObject, so the file stays locked and
      * an immediate reopen of the same path fails.
+     *
+     * Never throws. Returns an empty string on success, otherwise the error
+     * `close` reported — for this module, a failed final flush under eventual
+     * durability, after which the database is closed regardless. An explicit
+     * application close turns it into a rejection; a teardown that has nobody
+     * to report to may ignore it.
      */
-    static void uninstall(facebook::jsi::Runtime &rt);
+    static std::string uninstall(facebook::jsi::Runtime &rt);
 
 private:
     TalaDbHandle *db_;
+
+    // Close the handle once and clear it. Returns the FFI error message
+    // (empty on success), read on the calling thread right after
+    // `taladb_close`. A closed object returns an empty string.
+    std::string closeHandle();
 
     // JSON helpers
     static std::string stringify(facebook::jsi::Runtime &rt,

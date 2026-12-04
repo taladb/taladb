@@ -20,10 +20,26 @@ export type {
   MemoryPressure, VectorCacheStats, VectorClient, VectorQueryOptions, VectorRebuildOptions, VectorBuildProgress, VectorIndexStatus, VectorQueryResult, VectorRecall, VectorGraphOptions, VectorQuantization,
 } from 'taladb';
 
+// The native layers pass these strings to C as NUL-terminated paths and JSON,
+// so a NUL would end them early: "app.db\0x" would open "app.db". Refuse it.
+function rejectNul(value: string | undefined, what: string): Error | null {
+  return typeof value === 'string' && value.includes('\0')
+    ? new TypeError(`TalaDB ${what} must not contain a NUL character`)
+    : null;
+}
+
 export const TalaDBModule = {
   /** Open the native database with durability, encryption and vector cache settings. */
-  initialize: (dbName: string, configJson?: string) =>
-    NativeTalaDB.initialize(dbName, configJson),
+  initialize: (dbName: string, configJson?: string) => {
+    const invalid = rejectNul(dbName, 'database name') ?? rejectNul(configJson, 'config JSON');
+    if (invalid) return Promise.reject(invalid);
+    return NativeTalaDB.initialize(dbName, configJson);
+  },
+  /**
+   * Close the database and release its file. Rejects when the final flush of
+   * batched (eventual durability) writes fails; the database is closed anyway,
+   * and writes since the last successful `flush()` may not be durable.
+   */
   close: () => NativeTalaDB.close(),
 };
 
