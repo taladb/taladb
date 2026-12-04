@@ -68,6 +68,9 @@ pkg=packages/bindings/web/pkg
 need_file "$pkg/taladb_web_bg.wasm"
 need_file "$pkg/taladb_web.js"
 need_file "$pkg/taladb_web.d.ts"
+# wasm-pack records the crate version here; without it the build cannot be
+# tied to this release.
+need_file "$pkg/package.json"
 need_file packages/bindings/web/worker/taladb.worker.js
 if [[ -s "$pkg/taladb_web_bg.wasm" ]]; then
   magic="$(head -c 4 "$pkg/taladb_web_bg.wasm" | od -An -tx1 | tr -d ' \n')"

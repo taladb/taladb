@@ -858,6 +858,9 @@ jobs:
           name: npm-packages
           path: ${{ runner.temp }}/npm-packages/
           if-no-files-found: error
+          # A re-run of this job packs and checks again; its tarballs and its
+          # npm-sums output replace the earlier attempt's together.
+          overwrite: true
 
       # github-release archives the performance gate's results; without them it
       # would fail after npm has published.
@@ -930,6 +933,11 @@ jobs:
           sha256sum -c SHA256SUMS
           test "$(ls *.tgz | wc -l | tr -d ' ')" = 5
 
+      # Order: every package after the ones it depends on, so a run that
+      # stops part-way never leaves a published package whose dependency is
+      # missing. taladb peers on exact @taladb/web and @taladb/node;
+      # @taladb/react peers on ^taladb; @taladb/react-native depends on exact
+      # taladb.
       - name: Publish @taladb/web
         run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-web-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
         env:
@@ -940,8 +948,8 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      - name: Publish @taladb/react-native
-        run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-react-native-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
+      - name: Publish taladb
+        run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -950,8 +958,8 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      - name: Publish taladb
-        run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
+      - name: Publish @taladb/react-native
+        run: scripts/npm-publish.sh "$RUNNER_TEMP/npm-packages/taladb-react-native-${GITHUB_REF_NAME#v}.tgz" "$RUNNER_TEMP/npm-packages/SHA256SUMS"
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -1033,6 +1041,9 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }} # v1.0.0-beta.1 → pre-release
           generate_release_notes: true
           files: /tmp/release-assets/*
+          # A re-run must not replace an asset the Kotlin or Swift package may
+          # already pin by checksum; assets already attached are kept.
+          overwrite_files: false
 
   # ---------------------------------------------------------------------------
   # Notify the native package repositories
