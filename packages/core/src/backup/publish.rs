@@ -1,0 +1,482 @@
+//! Native restore staging and no-clobber publication.
+//!
+//! A restore never replaces anything. It builds the database under a staging
+//! name next to the destination and then gives it the destination's name with
+//! `hard_link`, which the operating system refuses atomically when that name
+//! already exists (POSIX `link(2)` → `EEXIST`, Windows `CreateHardLinkW` →
+//! `ERROR_ALREADY_EXISTS`). An application that opens, and so creates, the
+//! destination while a restore runs keeps its file; the restore fails.
+//!
+//! There is deliberately **no fallback**. Where a filesystem cannot create a
+//! hard link (FAT, exFAT, some Android shared storage), a check followed by a
+//! `rename` would replace a destination created between the two, so restore is
+//! refused there instead.
+//!
+//! **Two files.** An encrypted destination is a database file plus its salt
+//! sidecar. The database is linked first and the salt second. A crash between
+//! the two leaves a database without its salt, which every open refuses
+//! without writing (an encrypted open reports the missing salt; a plaintext
+//! open cannot read the encrypted version record). The reverse order would
+//! fail open: an encrypted open adopts an existing salt for a *fresh* file and
+//! would hand the application an empty database. Nothing ever adopts a salt
+//! by its name: if a salt appears at the destination during publication, the
+//! restore rolls its database link back and fails, and leaves that salt alone.
+//!
+//! **Ownership.** The job removes only names it created: the staging names,
+//! created with `create_new`, and the destination names, created by its own
+//! successful `hard_link`. On Unix each removal also checks that the name
+//! still refers to the file (device and inode) the job created, so a file a
+//! competing process put there is never removed. `std` exposes no stable
+//! file identity on Windows; there ownership rests on exclusive creation of
+//! the name alone. There is no scan for leftovers by name pattern or age.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::error::TalaDbError;
+
+use super::restore::{FaultPoint, fault_io};
+
+/// The salt sidecar path for a database path: the rule `open_encrypted` uses.
+pub(crate) fn salt_path_for(db: &Path) -> PathBuf {
+    db.with_extension(format!(
+        "{}taladb-salt",
+        db.extension()
+            .and_then(|v| v.to_str())
+            .map(|v| format!("{v}."))
+            .unwrap_or_default()
+    ))
+}
+
+/// Identity of a file the job created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        FileId {}
+    }
+}
+
+/// Whether `path` still names the file `id` identifies. Never follows a
+/// symbolic link: a link someone put in place of a staging file is not ours.
+fn still_ours(path: &Path, id: FileId) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.file_type().is_file() && file_id(&meta) == id,
+        Err(_) => false,
+    }
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn destination_exists() -> TalaDbError {
+    TalaDbError::InvalidOperation(
+        "restore destination already exists (the database or its salt file); \
+         restore only creates new databases. Nothing was changed"
+            .into(),
+    )
+}
+
+fn io_error(what: &str, e: &io::Error) -> TalaDbError {
+    TalaDbError::Storage(format!("restore {what}: {e}"))
+}
+
+/// Make `dir`'s entries durable (Unix). Filesystems that cannot sync a
+/// directory say so with EINVAL/ENOTSUP/EACCES; there the entry is as durable
+/// as the filesystem makes it, as for the salt sidecar today.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let unsupported = |e: &io::Error| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::Unsupported
+                    | io::ErrorKind::PermissionDenied
+            )
+        };
+        match File::open(dir).and_then(|d| d.sync_all()) {
+            Err(e) if unsupported(&e) => Ok(()),
+            other => other,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// A random 128-bit name component.
+fn random_suffix() -> Result<String, TalaDbError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| TalaDbError::Storage(format!("restore staging name: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Create `path` exclusively, owner-only on Unix.
+fn create_new(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// One name the job created, and the file it created there.
+#[derive(Debug)]
+struct Owned {
+    path: PathBuf,
+    id: FileId,
+}
+
+impl Owned {
+    /// Remove the name if it still refers to the job's file.
+    fn remove(&self) -> io::Result<()> {
+        if !still_ours(&self.path, self.id) {
+            return Ok(());
+        }
+        match std::fs::remove_file(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+}
+
+/// Where a staging set stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublishState {
+    Staged,
+    /// The destination database name exists and is the job's file; its salt
+    /// is not yet published.
+    DatabaseLinked,
+    Published,
+}
+
+/// Staging files for one restore, and their publication.
+#[derive(Debug)]
+pub(crate) struct Staging {
+    dir: PathBuf,
+    dest: PathBuf,
+    dest_salt: PathBuf,
+    db: Owned,
+    salt: Option<Owned>,
+    linked_db: Option<Owned>,
+    linked_salt: Option<Owned>,
+    state: PublishState,
+    /// Tests only: behave like a killed process, removing nothing.
+    #[cfg(test)]
+    abandoned: bool,
+}
+
+impl Staging {
+    /// Refuse an existing destination, then create the staging database file
+    /// (empty) and, for an encrypted destination, a staging salt holding
+    /// `salt`, written and synced. Returns the open staging database file for
+    /// redb to take over.
+    pub(crate) fn create(dest: &Path, salt: Option<&[u8]>) -> Result<(Self, File), TalaDbError> {
+        let dest_salt = salt_path_for(dest);
+        // A friendly early answer only: publication is what guarantees that
+        // nothing is replaced.
+        if exists(dest).map_err(|e| io_error("destination check", &e))?
+            || exists(&dest_salt).map_err(|e| io_error("destination check", &e))?
+        {
+            return Err(destination_exists());
+        }
+        let file_name = dest
+            .file_name()
+            .ok_or_else(|| {
+                TalaDbError::InvalidOperation("restore destination has no file name".into())
+            })?
+            .to_os_string();
+        let dir = match dest.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        let mut staged = file_name;
+        staged.push(format!(".restoring-{}", random_suffix()?));
+        let db_path = dir.join(staged);
+
+        fault_io(FaultPoint::CreateStaging).map_err(|e| io_error("staging", &e))?;
+        let file = create_new(&db_path).map_err(|e| io_error("staging", &e))?;
+        let db_id = file
+            .metadata()
+            .map(|m| file_id(&m))
+            .map_err(|e| io_error("staging", &e));
+        let db_id = match db_id {
+            Ok(id) => id,
+            Err(e) => {
+                // Created by us a moment ago and nothing else knows the name.
+                let _ = std::fs::remove_file(&db_path);
+                return Err(e);
+            }
+        };
+        // Refuse a filesystem without hard links now, before any work, rather
+        // than at publication. It also keeps the ownership check meaningful:
+        // FAT-family filesystems, which cannot link, also renumber a file
+        // once data is written to it, so a staging file there could neither be
+        // published nor recognised as ours afterwards. The probe link is a
+        // second name for the empty file just created, removed at once.
+        let mut probe = db_path.clone().into_os_string();
+        probe.push(".link");
+        let probe = PathBuf::from(probe);
+        let probed =
+            fault_io(FaultPoint::LinkProbe).and_then(|()| std::fs::hard_link(&db_path, &probe));
+        if let Err(e) = probed {
+            drop(file);
+            let _ = std::fs::remove_file(&db_path);
+            return Err(if links_unsupported(&e) {
+                link_unsupported(&e)
+            } else {
+                io_error("staging", &e)
+            });
+        }
+        if let Err(e) = std::fs::remove_file(&probe) {
+            drop(file);
+            let _ = std::fs::remove_file(&db_path);
+            return Err(io_error("staging", &e));
+        }
+
+        let mut staging = Self {
+            dir,
+            dest: dest.to_path_buf(),
+            dest_salt,
+            db: Owned {
+                path: db_path,
+                id: db_id,
+            },
+            salt: None,
+            linked_db: None,
+            linked_salt: None,
+            state: PublishState::Staged,
+            #[cfg(test)]
+            abandoned: false,
+        };
+        if let Some(salt) = salt {
+            let salt_path = salt_path_for(&staging.db.path);
+            let written = (|| -> io::Result<FileId> {
+                let mut f = create_new(&salt_path)?;
+                let id = file_id(&f.metadata()?);
+                staging.salt = Some(Owned {
+                    path: salt_path.clone(),
+                    id,
+                });
+                fault_io(FaultPoint::WriteSalt)?;
+                f.write_all(salt)?;
+                f.sync_all()?;
+                Ok(id)
+            })();
+            if let Err(e) = written {
+                staging.cleanup();
+                return Err(io_error("staging salt", &e));
+            }
+        }
+        Ok((staging, file))
+    }
+
+    pub(crate) fn staging_db_path(&self) -> &Path {
+        &self.db.path
+    }
+
+    /// Publish the closed, synced staging files at the destination without
+    /// replacing anything: database first, salt second, then the directory
+    /// sync, then the staging names go.
+    ///
+    /// On failure everything this job linked is rolled back and the staging
+    /// files are removed; the destination is left as the job found it.
+    pub(crate) fn publish(&mut self) -> Result<(), TalaDbError> {
+        let result = self.publish_inner();
+        if result.is_err() && self.state != PublishState::Published {
+            self.cleanup();
+        }
+        result
+    }
+
+    fn publish_inner(&mut self) -> Result<(), TalaDbError> {
+        if !still_ours(&self.db.path, self.db.id) {
+            return Err(TalaDbError::Storage(
+                "restore staging file was replaced or removed; nothing was published".into(),
+            ));
+        }
+        if let Some(salt) = &self.salt
+            && !still_ours(&salt.path, salt.id)
+        {
+            return Err(TalaDbError::Storage(
+                "restore staging salt was replaced or removed; nothing was published".into(),
+            ));
+        }
+
+        fault_io(FaultPoint::LinkDatabase).map_err(|e| io_error("publication", &e))?;
+        link(&self.db.path, &self.dest)?;
+        self.linked_db = Some(Owned {
+            path: self.dest.clone(),
+            id: self.db.id,
+        });
+        self.state = PublishState::DatabaseLinked;
+
+        if let Some(salt) = &self.salt {
+            // The database link must be durable before the salt link can be:
+            // otherwise a crash could keep only the salt, and an encrypted
+            // open would adopt it for a fresh file and hand out an empty
+            // database (the fail-open order). A failure here rolls back: the
+            // destination is still unusable without its salt, so nothing can
+            // have opened it successfully.
+            fault_io(FaultPoint::SyncDirAfterDatabase).map_err(|e| io_error("publication", &e))?;
+            sync_dir(&self.dir).map_err(|e| io_error("publication", &e))?;
+            fault_io(FaultPoint::LinkSalt).map_err(|e| io_error("publication", &e))?;
+            link(&salt.path, &self.dest_salt)?;
+            self.linked_salt = Some(Owned {
+                path: self.dest_salt.clone(),
+                id: salt.id,
+            });
+        }
+
+        // The destination is complete and openable from here on, so it is
+        // never rolled back: another process may already have opened it and
+        // written to it. A failed directory sync is reported, with the
+        // database in place.
+        self.state = PublishState::Published;
+        let synced = fault_io(FaultPoint::SyncDir).and_then(|()| sync_dir(&self.dir));
+
+        // The staging names are now second names for the published files;
+        // removing them cannot affect the destination. A failure here leaves a
+        // harmless extra name, reported by `leftovers`.
+        let _ = self.remove_staging_names();
+        let _ = sync_dir(&self.dir);
+        synced.map_err(|e| {
+            TalaDbError::Storage(format!(
+                "restore published the database, but syncing its directory failed ({e}); \
+                 the database is in place and complete, but its directory entry may not \
+                 survive a crash"
+            ))
+        })
+    }
+
+    fn remove_staging_names(&self) -> io::Result<()> {
+        fault_io(FaultPoint::RemoveStaging)?;
+        let mut first_err = None;
+        for owned in std::iter::once(&self.db).chain(self.salt.as_ref()) {
+            if let Err(e) = owned.remove() {
+                first_err.get_or_insert(e);
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    /// Staging names still present (after a publication whose clean-up
+    /// failed, or a crash).
+    pub(crate) fn leftovers(&self) -> Vec<PathBuf> {
+        std::iter::once(&self.db)
+            .chain(self.salt.as_ref())
+            .filter(|o| still_ours(&o.path, o.id))
+            .map(|o| o.path.clone())
+            .collect()
+    }
+
+    /// Undo everything not yet published: destination links this job made
+    /// (salt first), then the staging files. Each only if it is still the
+    /// job's file. Best effort: a removal that fails leaves a file that no
+    /// open accepts as a restored database (see the module docs).
+    pub(crate) fn cleanup(&mut self) {
+        if self.state == PublishState::Published {
+            return;
+        }
+        #[cfg(test)]
+        if self.abandoned {
+            return;
+        }
+        if let Some(linked) = self.linked_salt.take() {
+            let _ = linked.remove();
+        }
+        if let Some(linked) = self.linked_db.take() {
+            let _ = linked.remove();
+        }
+        let _ = fault_io(FaultPoint::Cleanup).and_then(|()| self.remove_staging_names());
+        self.state = PublishState::Staged;
+    }
+
+    /// From now on, fail like a killed process: leave every name in place.
+    /// Tests only.
+    #[cfg(test)]
+    pub(crate) fn abandon(&mut self) {
+        self.abandoned = true;
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// `hard_link`, with the refusals told apart: the destination exists; the
+/// filesystem cannot make links (and so cannot publish safely); or another
+/// I/O failure (space, permissions).
+fn link(from: &Path, to: &Path) -> Result<(), TalaDbError> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(destination_exists()),
+        Err(e) if links_unsupported(&e) => Err(link_unsupported(&e)),
+        Err(e) => Err(io_error("publication", &e)),
+    }
+}
+
+/// `ENOTSUP`/`EOPNOTSUPP` (macOS exFAT/FAT), `EPERM` (Linux FAT-family and
+/// some FUSE filesystems: "Operation not permitted" for link(2)), and
+/// Windows' "invalid function" on volumes without hard links.
+fn links_unsupported(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::Unsupported)
+        || matches!(e.raw_os_error(), Some(code) if is_unsupported_code(code))
+}
+
+#[cfg(unix)]
+fn is_unsupported_code(code: i32) -> bool {
+    // EPERM = 1 on every Unix; ENOTSUP/EOPNOTSUPP map to `Unsupported`.
+    code == 1
+}
+
+#[cfg(windows)]
+fn is_unsupported_code(code: i32) -> bool {
+    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED.
+    code == 1 || code == 50
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_unsupported_code(_code: i32) -> bool {
+    false
+}
+
+fn link_unsupported(e: &io::Error) -> TalaDbError {
+    TalaDbError::Storage(format!(
+        "restore refused: this filesystem could not create a hard link ({e}), \
+         which restore needs to publish a database without risking replacing \
+         one; restore to a directory on a filesystem that supports hard links. \
+         Nothing was published"
+    ))
+}

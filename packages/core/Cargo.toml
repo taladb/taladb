@@ -79,6 +79,16 @@ config-yaml  = ["dep:serde_norway"]
 # TalaDB release has no v2 databases in the field and should not pay for the
 # reader. One that has been live needs it, or its users' data becomes unreachable.
 legacy-migration = ["dep:redb2"]
+# UNSTABLE, NOT A SUPPORTED API. Compiles the internal streaming backup and
+# restore engine (`taladb::backup`) for TalaDB's own fuzz targets and
+# benchmarks. Its payload is unauthenticated until the v0.14.0 backup container
+# lands; it may change or disappear in any release. Applications must not
+# enable it.
+backup-internals = []
+
+[[example]]
+name = "backup_memory"
+required-features = ["backup-internals"]
 
 [[bench]]
 name = "engine"

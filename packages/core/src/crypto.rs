@@ -226,7 +226,9 @@ pub fn decrypt(
 
 pub struct EncryptedBackend {
     inner: Arc<dyn StorageBackend>,
-    key: EncryptionKey,
+    /// Shared, not copied, with the owned read transactions this hands out
+    /// ([`StorageBackend::begin_owned_read`]): one zeroizing copy of the key.
+    key: Arc<EncryptionKey>,
 }
 
 impl EncryptedBackend {
@@ -236,7 +238,10 @@ impl EncryptedBackend {
     /// does not exist, making misconfiguration a compile-time error.
     #[cfg(feature = "encryption")]
     pub fn new(inner: Arc<dyn StorageBackend>, key: EncryptionKey) -> Self {
-        Self { inner, key }
+        Self {
+            inner,
+            key: Arc::new(key),
+        }
     }
 }
 
@@ -253,7 +258,19 @@ impl StorageBackend for EncryptedBackend {
         let inner_txn = self.inner.begin_read()?;
         Ok(Box::new(EncryptedReadTxn {
             inner: inner_txn,
-            key: &self.key,
+            key: &*self.key,
+        }))
+    }
+
+    /// The inner backend's owned transaction, decrypted with a shared handle
+    /// on the key. A table that a partial [`rekey`] has already moved to
+    /// another key fails authentication on its first value, so a backup read
+    /// through this never yields a mixed-key result (see `rekey`).
+    fn begin_owned_read(&self) -> Result<Box<dyn ReadTxn + Send>, TalaDbError> {
+        let inner_txn = self.inner.begin_owned_read()?;
+        Ok(Box::new(EncryptedReadTxn {
+            inner: inner_txn,
+            key: Arc::clone(&self.key),
         }))
     }
 
@@ -348,6 +365,11 @@ impl<'a> WriteTxn for EncryptedWriteTxn<'a> {
         self.inner.delete_table(table)
     }
 
+    // An empty table holds no value, so there is nothing to encrypt.
+    fn create_table(&mut self, table: &str) -> Result<(), TalaDbError> {
+        self.inner.create_table(table)
+    }
+
     fn get_many(&self, table: &str, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, TalaDbError> {
         self.inner
             .get_many(table, keys)?
@@ -394,15 +416,21 @@ impl<'a> WriteTxn for EncryptedWriteTxn<'a> {
 // EncryptedReadTxn
 // ---------------------------------------------------------------------------
 
-struct EncryptedReadTxn<'a> {
-    inner: Box<dyn ReadTxn + 'a>,
-    key: &'a EncryptionKey,
+/// `K` is how the key is held: borrowed from the backend for an ordinary
+/// read, or an `Arc` for an owned one that outlives the borrow.
+struct EncryptedReadTxn<T: ?Sized, K> {
+    inner: Box<T>,
+    key: K,
 }
 
-impl<'a> ReadTxn for EncryptedReadTxn<'a> {
+impl<T, K> ReadTxn for EncryptedReadTxn<T, K>
+where
+    T: ReadTxn + ?Sized,
+    K: std::ops::Deref<Target = EncryptionKey>,
+{
     fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, TalaDbError> {
         match self.inner.get(table, key)? {
-            Some(data) => Ok(Some(decrypt(self.key, table, key, &data)?)),
+            Some(data) => Ok(Some(decrypt(&self.key, table, key, &data)?)),
             None => Ok(None),
         }
     }
@@ -416,7 +444,7 @@ impl<'a> ReadTxn for EncryptedReadTxn<'a> {
         let raw = self.inner.range(table, start, end)?;
         raw.into_iter()
             .map(|(k, v)| {
-                let plain = decrypt(self.key, table, &k, &v)?;
+                let plain = decrypt(&self.key, table, &k, &v)?;
                 Ok((k, plain))
             })
             .collect()
@@ -426,7 +454,7 @@ impl<'a> ReadTxn for EncryptedReadTxn<'a> {
         let raw = self.inner.scan_all(table)?;
         raw.into_iter()
             .map(|(k, v)| {
-                let plain = decrypt(self.key, table, &k, &v)?;
+                let plain = decrypt(&self.key, table, &k, &v)?;
                 Ok((k, plain))
             })
             .collect()
@@ -446,7 +474,7 @@ impl<'a> ReadTxn for EncryptedReadTxn<'a> {
             .into_iter()
             .zip(keys)
             .map(|(v, k)| match v {
-                Some(data) => Ok(Some(decrypt(self.key, table, k, &data)?)),
+                Some(data) => Ok(Some(decrypt(&self.key, table, k, &data)?)),
                 None => Ok(None),
             })
             .collect()
@@ -468,7 +496,7 @@ impl<'a> ReadTxn for EncryptedReadTxn<'a> {
             table,
             start,
             end,
-            &mut |k, v| match decrypt(self.key, table, k, v) {
+            &mut |k, v| match decrypt(&self.key, table, k, v) {
                 Ok(plain) => f(k, &plain),
                 Err(e) => {
                     err = Some(e);

@@ -20,7 +20,9 @@ libfuzzer-sys = "0.4"
 # Postcard's default heapless feature pulls in unmaintained atomic-polyfill.
 postcard = { version = "1.0", default-features = false, features = ["alloc"] }
 serde_json = "1.0"
-taladb-core = { package = "taladb", path = "..", features = ["encryption"] }
+# `backup-internals` exposes the internal streaming backup reader for
+# `fuzz_backup_reader`; it is off in every shipping build.
+taladb-core = { package = "taladb", path = "..", features = ["encryption", "backup-internals"] }
 # The JSON→Filter/Update parsers live in the bindings, not the core. This is the
 # one binding reachable from a fuzzer without a napi or wasm toolchain; the
 # `fuzzing` feature exposes its parsers and is off in shipping builds.
@@ -53,5 +55,11 @@ doc = false
 [[bin]]
 name = "fuzz_pipeline"
 path = "fuzz_targets/fuzz_pipeline.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_backup_reader"
+path = "fuzz_targets/fuzz_backup_reader.rs"
 test = false
 doc = false
