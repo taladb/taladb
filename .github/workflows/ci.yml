@@ -154,6 +154,19 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --all-features
 
+      # v0.14.0 M1 Gate B: no-clobber restore publication on this runner's
+      # filesystem. The type is printed, not assumed: the probe's verdict is
+      # only evidence for the filesystem it actually ran on.
+      - name: Backup publication probe (filesystem reported)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/taladb-publish-probe"
+          mkdir -p "$dir"
+          echo "probe dir: $dir, filesystem: $(stat -f -c %T "$dir")"
+          df -T "$dir"
+          TALADB_PUBLISH_PROBE_DIR="$dir" cargo test -p taladb --all-features --locked --lib publication_probe -- --ignored --nocapture
+
       # The web binding is only ever *built* by wasm-pack elsewhere in this
       # workflow, so nothing lints it. `usize` is 32-bit on wasm32 and several
       # findings only exist there, which makes this the target most worth linting.
@@ -167,6 +180,12 @@ jobs:
       # twice while being written, both times invisibly to the default build.
       - name: clippy — wasm32 without the legacy reader
         run: cargo clippy -p taladb-web --target wasm32-unknown-unknown --no-default-features -- -D warnings
+
+      # The internal backup engine (v0.14.0 M1) has a browser path (restore
+      # into an empty backend) that no shipping build enables yet. Lint it for
+      # wasm32 through the web crate, which supplies the wasm getrandom backend.
+      - name: clippy — wasm32 with the internal backup engine
+        run: cargo clippy -p taladb-web --target wasm32-unknown-unknown --features taladb-core/backup-internals -- -D warnings
 
       # The web binding has 17 `#[wasm_bindgen_test]` tests and, until now, nothing
       # ran them: they were configured `run_in_browser`, which needs a webdriver,
@@ -218,6 +237,19 @@ jobs:
       - name: cargo test (core, all features)
         run: cargo test -p taladb --all-features --locked
 
+      # v0.14.0 M1 Gate B: no-clobber restore publication on this runner's
+      # filesystem. The type is printed, not assumed: the probe's verdict is
+      # only evidence for the filesystem it actually ran on.
+      - name: Backup publication probe (filesystem reported)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/taladb-publish-probe"
+          mkdir -p "$dir"
+          echo "probe dir: $dir, filesystem: $(stat -f -c %T "$dir")"
+          df -T "$dir"
+          TALADB_PUBLISH_PROBE_DIR="$dir" cargo test -p taladb --all-features --locked --lib publication_probe -- --ignored --nocapture
+
   # ---------------------------------------------------------------------------
   # Rust tests on Windows x64 — the core (file locking, open/close/reopen,
   # writer admission, close while a writer waits, encryption, salt handling,
@@ -251,6 +283,23 @@ jobs:
 
       - name: cargo test (C FFI)
         run: cargo test -p taladb-ffi --locked
+
+      # v0.14.0 M1 Gate B, on both volumes tests touch: RUNNER_TEMP (the
+      # workspace drive) and TEMP (where `tempfile` puts the other tests).
+      - name: Backup publication probe (filesystem reported)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($base in @($env:RUNNER_TEMP, $env:TEMP)) {
+            $dir = Join-Path $base 'taladb-publish-probe'
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $drive = (Get-Item $dir).PSDrive.Name
+            Write-Host "probe dir: $dir"
+            Get-Volume -DriveLetter $drive | Format-List DriveLetter,FileSystemType,FileSystemLabel
+            $env:TALADB_PUBLISH_PROBE_DIR = $dir
+            cargo test -p taladb --all-features --locked --lib publication_probe -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Mixed workload (report only)
         shell: bash
