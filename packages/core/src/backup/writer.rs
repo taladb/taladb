@@ -203,6 +203,12 @@ impl BackupJob {
             Ok(step) => {
                 if matches!(step, BackupStep::Finished(_)) {
                     self.end(Ended::Finished);
+                } else if self.cancel.load(Ordering::SeqCst) {
+                    // Cancelled during the step after its last check: the
+                    // token could not release a held slot, so release here.
+                    self.end(Ended::Cancelled);
+                } else if self.db_closed.load(Ordering::SeqCst) {
+                    self.end(Ended::Closed);
                 }
                 Ok(step)
             }
@@ -239,6 +245,12 @@ impl BackupJob {
             // always makes progress.
             if used.records > 0 && used.exhausted(budget) {
                 return Ok(BackupStep::Pending(self.progress));
+            }
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(cancelled_error());
+            }
+            if self.db_closed.load(Ordering::SeqCst) {
+                return Err(closed_during_backup());
             }
             match &mut self.cursor {
                 Cursor::Done => return Ok(BackupStep::Finished(self.progress)),

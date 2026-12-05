@@ -247,6 +247,12 @@ impl RestoreJob {
     pub fn push(&mut self, fragment: &[u8]) -> Result<RestoreProgress, TalaDbError> {
         let result = self.check_live().and_then(|()| self.push_inner(fragment));
         match result {
+            // Cancelled during the step after its last check: the token could
+            // not release a held slot, so release here.
+            Ok(()) if self.cancel.load(Ordering::SeqCst) => {
+                self.abort();
+                Err(cancelled_error())
+            }
             Ok(()) => Ok(self.progress()),
             Err(e) => {
                 self.abort();
@@ -270,7 +276,9 @@ impl RestoreJob {
 
     /// Complete the restore: the stream must have ended exactly; then
     /// validation, migration, a durable flush and, for a path, close and
-    /// publication.
+    /// publication. A cancel during validation or migration is honoured
+    /// before publication; one that arrives after publication has begun
+    /// does not undo it.
     pub fn finish(mut self) -> Result<Restored, TalaDbError> {
         let result = self.check_live().and_then(|()| self.finish_inner());
         if result.is_err() {
@@ -287,6 +295,12 @@ impl RestoreJob {
         let backend = res.backend.clone().ok_or_else(cancelled_error)?;
         load::validate_and_migrate(&backend, &self.state)?;
         backend.set_durability(false);
+        // Last point at which a cancel is honoured: publication, once begun,
+        // runs to its end (a token cannot release the slot meanwhile; it only
+        // sets the flag, which is checked here).
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(cancelled_error());
+        }
         match res.target.as_mut() {
             Some(Target::Backend) => {
                 // Hand the backend over: `Resources` must not close it now.

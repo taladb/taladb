@@ -545,6 +545,14 @@ impl Database {
             .backup_slots
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `close` sets `closed` before it drains this registry, so checking
+        // under the registry lock leaves no window: a job that began while
+        // `close` ran is released here instead of registered too late.
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(slots);
+            backup::release_if_idle(slot);
+            return;
+        }
         slots.retain(|w| w.strong_count() > 0);
         slots.push(Arc::downgrade(slot));
     }
@@ -746,9 +754,8 @@ impl Database {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .evict_all();
-        // Release every backup job's read transaction now. `closed` is set,
-        // so a step in progress stops at its next record; locking its slot
-        // waits for that. Collected first so no two locks are held at once.
+        // Release every backup job's read transaction now. Collected first so
+        // no two locks are held at once.
         #[cfg(any(test, feature = "backup-internals"))]
         {
             let slots: Vec<_> = self
@@ -758,8 +765,10 @@ impl Database {
                 .drain(..)
                 .collect();
             for slot in slots.iter().filter_map(std::sync::Weak::upgrade) {
-                let released = backup::lock(&slot).take();
-                drop(released);
+                // A step in progress (even one whose sink called `close` on
+                // this thread) is not waited for: it sees `closed` and
+                // releases on its way out.
+                backup::release_if_idle(&slot);
             }
         }
         closed

@@ -79,8 +79,20 @@ pub fn begin_backup(db: &Database) -> Result<BackupJob, TalaDbError> {
 /// What a job holds between steps, shared with its [`CancelToken`] (and, for
 /// a backup, with its database) so that cancellation and close release it
 /// immediately rather than at the job's next step or drop. A step holds the
-/// lock for its duration; releasing waits at most for the current record.
+/// lock for its duration. Releasing never waits for it: if a step is running
+/// (possibly on the releasing thread itself, from inside the caller's sink),
+/// the flags are already set and the step releases on its way out.
 pub(crate) type Slot<T> = Arc<Mutex<Option<T>>>;
+
+/// Empty `slot` unless a step holds it (see [`Slot`]).
+pub(crate) fn release_if_idle<T>(slot: &Mutex<Option<T>>) {
+    let released = match slot.try_lock() {
+        Ok(mut guard) => guard.take(),
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().take(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    };
+    drop(released);
+}
 
 /// Locking a slot never fails: a poisoned slot still holds either the
 /// resource or nothing, and releasing it is always safe.
@@ -114,8 +126,7 @@ impl CancelToken {
             flag: Arc::clone(flag),
             release: Arc::new(move || {
                 if let Some(slot) = weak.upgrade() {
-                    let released = lock(&slot).take();
-                    drop(released);
+                    release_if_idle(&slot);
                 }
             }),
         }

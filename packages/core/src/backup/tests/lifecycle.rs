@@ -369,3 +369,48 @@ fn a_backup_after_an_interrupted_rekey_fails() {
     };
     assert_eq!(err.code(), "Encryption", "{err}");
 }
+
+/// A sink that cancels (or closes the database) from inside a step, on the
+/// step's own thread, must not deadlock; the job ends and releases.
+#[test]
+fn cancel_or_close_from_inside_the_sink_does_not_deadlock() {
+    use std::io::Write;
+    struct Trigger<F: FnMut()>(Option<F>);
+    impl<F: FnMut()> Write for Trigger<F> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            if let Some(mut f) = self.0.take() {
+                f();
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let db = small_db();
+    let mut job = begin_backup(&db).expect("begin");
+    let token = job.cancel_token();
+    let r = job.step(
+        &mut Trigger(Some(move || token.cancel())),
+        StepBudget::default(),
+    );
+    assert!(r.is_err() || !job.holds_transaction());
+    assert!(
+        !job.holds_transaction(),
+        "released on the way out of the step"
+    );
+
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = file_db(&dir, "inside.redb");
+    let mut job = begin_backup(&db).expect("begin");
+    let closer = db;
+    let r = job.step(
+        &mut Trigger(Some(move || closer.close().expect("close"))),
+        StepBudget::default(),
+    );
+    assert!(r.is_err() || !job.holds_transaction());
+    assert!(
+        !job.holds_transaction(),
+        "released on the way out of the step"
+    );
+}
