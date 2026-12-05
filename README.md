@@ -122,14 +122,14 @@ React apps can add `@taladb/react` for hooks ([guide](https://taladb.dev/guide/r
 
 ```kotlin
 dependencies {
-    implementation("dev.taladb:taladb-android:0.2.3")
+    implementation("dev.taladb:taladb-android:0.3.0")
 }
 ```
 
 **iOS & macOS (Swift)**, iOS 13+ / macOS 10.15+, Swift 5.9+:
 
 ```swift
-.package(url: "https://github.com/taladb/taladb-swift", from: "0.2.3")
+.package(url: "https://github.com/taladb/taladb-swift", from: "0.3.0")
 // target dependency: .product(name: "TalaDB", package: "taladb-swift")
 ```
 

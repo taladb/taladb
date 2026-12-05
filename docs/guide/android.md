@@ -32,7 +32,7 @@ plugins {
 }
 
 dependencies {
-    implementation("dev.taladb:taladb-android:0.2.3")
+    implementation("dev.taladb:taladb-android:0.3.0")
 }
 ```
 
@@ -87,6 +87,10 @@ One `TalaDB` can be shared across threads and coroutines.
 - **Untyped access**: `db.collection("name")` works with raw `JsonObject`s.
 - **Errors**: engine errors throw `TalaDBException`; calls after `close()`
   throw `IllegalStateException`.
+- **Closing**: `close()` does not report a failed final flush. With
+  `flushEveryWrite = false`, close with `db.closeChecked()`, which throws
+  `TalaDBException` (usually code `STORAGE`) if the batched writes could not
+  be written. The database is closed either way. Requires taladb-android 0.3.0.
 
 ## Live queries
 
