@@ -44,6 +44,14 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::crypto::MIN_PBKDF2_ITERATIONS;
 use crate::error::TalaDbError;
 
+// The STREAM cipher's AES-256 key schedule and GHASH key are wiped when it is
+// dropped (`aes-gcm/zeroize`, enabled by `backup-internals`). This fails to
+// compile if that feature is ever dropped from the build.
+const _: () = {
+    const fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    wiped_on_drop::<Aes256Gcm>();
+};
+
 /// `"TDBK"`.
 pub const MAGIC: &[u8; 4] = b"TDBK";
 /// The container version this build writes and reads.

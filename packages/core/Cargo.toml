@@ -89,9 +89,12 @@ legacy-migration = ["dep:redb2"]
 # benchmarks. Its payload is unauthenticated until the v0.14.0 backup container
 # lands; it may change or disappear in any release. Applications must not
 # enable it. The authenticated container (`TDBK`, M2) needs the encryption
-# primitives and the STREAM construction, and wipes the AES key schedule and
-# HMAC key state on drop (`zeroize` features of crates already in the tree).
-backup-internals = ["encryption", "dep:aead-stream", "hmac/zeroize"]
+# primitives and the STREAM construction, and wipes the AES key schedule, the
+# GHASH key and the HMAC key state on drop (`zeroize` features of crates
+# already in the tree; `aes/zeroize` needs `zeroize` 1.9 or later). Only the
+# backup container gains the wipe: at-rest value encryption builds a cipher
+# per value and is unchanged unless this feature is also enabled.
+backup-internals = ["encryption", "dep:aead-stream", "hmac/zeroize", "aes-gcm/zeroize"]
 
 [[example]]
 name = "backup_memory"
@@ -107,6 +110,8 @@ tempfile = "3.10"
 zeroize  = { version = "1.7", features = ["derive"] }
 # The backup container's unit tests compile whenever `encryption` is on (for
 # example `cargo test --workspace`, where the FFI crate enables it), not only
-# with `backup-internals`.
+# with `backup-internals`. The same builds need the cipher's key-schedule wipe,
+# which `container.rs` asserts at compile time.
 aead-stream = "0.6.0"
+aes-gcm     = { version = "0.11", features = ["zeroize"] }
 
