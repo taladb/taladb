@@ -100,15 +100,18 @@ Uploading from a browser straight to a bucket needs a CORS rule on that bucket. 
   "AllowedOrigins": ["https://app.example.com"],
   "AllowedMethods": ["PUT", "GET"],
   "AllowedHeaders": ["if-none-match", "content-type"],
+  "ExposeHeaders": ["content-encoding"],
   "MaxAgeSeconds": 3000
 }]
 ```
+
+Exposing `Content-Encoding` matters only if objects are ever served compressed (for example a GCS object stored with gzip encoding). Without it, the browser hides the header, and the transport checks the compressed `Content-Length` against the decompressed bytes. The download then fails as `truncated` or `oversized`. It fails safe, but it fails.
 
 The transport sends no cookies and no referrer, and it never follows a redirect. It drops a `Blob`'s own MIME type, so no `Content-Type` is sent unless your backend returns one. When a CORS check fails, browsers print the full request URL, signature included, to the developer console. Another reason to keep URLs short-lived.
 
 ## Never overwriting a backup
 
-Each backup gets its own key. `createBackupObjectKey` uses the backup's id, or 128 random bits. The key contains no database, collection or document names. Keep your `prefix` free of sensitive values too, because object keys appear in provider logs.
+Each backup gets its own key. `createBackupObjectKey` uses the backup's id, or 128 random bits from `crypto.getRandomValues`. On Node 18, and on React Native without a `crypto` polyfill, pass `backupId`. The key contains no database, collection or document names. Keep your `prefix` free of sensitive values too, because object keys appear in provider logs.
 
 A unique name does not by itself make an object immutable. By default the transport sends `If-None-Match: *`, which asks the provider to refuse a `PUT` to a key that already exists. Amazon S3, Cloudflare R2 and MinIO document support for it. Other providers may ignore it or use their own header (Google Cloud Storage uses `x-goog-if-generation-match: 0`, which your backend can return in `headers`). Set `conditionalCreate: false` only for a provider that rejects the header. For hard guarantees, enable object versioning or object lock on the bucket.
 
@@ -116,12 +119,13 @@ A unique name does not by itself make an object immutable. By default the transp
 
 - Each attempt asks your backend for a fresh URL, so an expired URL is replaced. A `401` or `403` gets exactly one fresh URL. If that is refused too, the error is `expired`, `unauthorized` or `forbidden`, with no further retries.
 - Network failures and `408`, `425`, `429`, `500`, `502`, `503` and `504` are retried, 3 attempts in total by default, with jittered exponential backoff. `Retry-After` is respected up to `retry.maxDelayMs`.
-- Pass an `AbortSignal` to stop at any point, including during a backoff wait. The error code is then `aborted`.
+- Pass an `AbortSignal` to stop at any point, including during a backoff wait or while one of your callbacks is still running. The error code is then `aborted`.
+- There are no built-in timeouts: a stalled server waits for as long as the connection stays open. Pass `AbortSignal.timeout(ms)`, or a signal you abort when progress stops, sized for your largest backup.
 - A failed upload never deletes or replaces anything: not your local backup file, not earlier backups, not your database. Local reads and writes are unaffected by the transport at all.
 
-**A lost response.** An upload can reach the provider while its response is lost. The retry then finds the key taken (`412`). The transport does not assume that the existing object is this backup. It asks your `stat` callback for the object's size and SHA-256. If both match the artifact (pass its `sha256` to `upload`), the upload resolves with `outcome: 'reconciled'`. Otherwise it fails with `outcome-unknown`, and `error.upload` is `'unknown'`. To settle it, download that object and verify it with your key: the verified backup id tells you whether it is this backup.
+**A lost response.** An upload can reach the provider while its response is lost. The retry then finds the key taken (`412`). The transport does not assume that the existing object is this backup. It asks your `stat` callback for the object's size and SHA-256. If both match the artifact (pass its `sha256` to `upload`), the upload resolves with `outcome: 'reconciled'`. If the size or hash differs, a different object holds the key, and the upload fails with `already-exists` (`error.upload` is `'not-stored'`). If the transport cannot tell, because there is no `stat`, no hash or another key in the answer, it fails with `outcome-unknown` (`'unknown'`). The same is true when a retry cannot even be made after an attempt that may have landed. To settle an unknown outcome, download that object and verify it with your key: the verified backup id tells you whether it is this backup.
 
-Every error is a `BackupTransportError` with a `code`, the last HTTP `status` and the number of `attempts`. For uploads it also has `upload`: `'not-stored'` or `'unknown'`. Error messages never contain URLs, query strings, header values or response bodies, so they are safe to log.
+Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `status` and the number of `attempts`. For uploads they also have `upload`: `'not-stored'` or `'unknown'`. Error messages never contain URLs, query strings, header values or response bodies, so they are safe to log. Argument mistakes (a path string as the source, a malformed key) are `TypeError`s. An error thrown by your own callback is passed through unchanged, unless an earlier attempt may have stored the object; it then becomes the `cause` of an `outcome-unknown` error.
 
 ## Limits
 

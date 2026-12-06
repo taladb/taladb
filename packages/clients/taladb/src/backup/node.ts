@@ -41,26 +41,42 @@ export function createNodeHttpFetch(options: NodeHttpFetchOptions = {}): typeof 
       else return Promise.reject(new TypeError('body must be a Blob or a ReadableStream'));
     }
     const signal = init.signal ?? undefined;
-    if (signal?.aborted) return Promise.reject(signal.reason);
+    // A source that is never read must still be released (it may hold a
+    // file handle).
+    const release = () => {
+      if (source && !source.locked) source.cancel().catch(() => {});
+    };
+    if (signal?.aborted) {
+      release();
+      return Promise.reject(signal.reason);
+    }
 
     return new Promise<Response>((resolve, reject) => {
-      // Set when the body broke its Content-Length. `pipeline` tears the
-      // request down with abort(), which reports a bare ECONNRESET.
+      // Set when the body broke its Content-Length, or failed. `pipeline`
+      // tears the request down with abort(), which reports a bare ECONNRESET.
       let broken: Error | null = null;
       const agent = mod === https ? options.httpsAgent : options.httpAgent;
-      const req = mod.request(url, { method, headers, signal, ...(agent ? { agent } : {}) }, (res) => {
-        const status = res.statusCode ?? 0;
-        const out = new Headers();
-        for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) out.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
-        const noBody = method === 'HEAD' || status === 204 || status === 205 || status === 304;
-        if (noBody) res.resume();
-        try {
-          resolve(new Response(noBody ? null : responseBody(res), { status, headers: out }));
-        } catch (e) {
-          res.destroy();
-          reject(e);
-        }
-      });
+      let req: http.ClientRequest;
+      try {
+        req = mod.request(url, { method, headers, signal, ...(agent ? { agent } : {}) }, (res) => {
+          const status = res.statusCode ?? 0;
+          const out = new Headers();
+          for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) out.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+          const noBody = method === 'HEAD' || status === 204 || status === 205 || status === 304;
+          if (noBody) res.resume();
+          try {
+            resolve(new Response(noBody ? null : responseBody(res), { status, headers: out }));
+          } catch (e) {
+            res.destroy();
+            reject(e);
+          }
+        });
+      } catch (e) {
+        // Invalid header names or values are refused before anything is sent.
+        release();
+        reject(Object.assign(new TypeError('fetch failed'), { cause: e }));
+        return;
+      }
       // Shaped like the built-in fetch's failure: a TypeError whose `cause`
       // carries the system error code (ECONNRESET, ECONNREFUSED, …).
       req.on('error', (e) =>
@@ -72,18 +88,37 @@ export function createNodeHttpFetch(options: NodeHttpFetchOptions = {}): typeof 
         // server waiting for bytes that never come.
         const declared = contentLength(headers);
         let sent = 0;
+        // The latest chunk is held back until the next one (or the end)
+        // arrives, so a body longer than declared fails before its final
+        // declared byte is sent: the server never sees a complete request.
+        let held: Buffer | null = null;
         const counter = new Transform({
           transform(chunk: Buffer, _enc, done) {
             sent += chunk.length;
-            if (declared !== undefined && sent > declared) broken = lengthMismatch();
-            done(broken, chunk);
+            if (declared !== undefined && sent > declared) {
+              broken = lengthMismatch();
+              done(broken);
+              return;
+            }
+            const out = held;
+            held = chunk;
+            done(null, out ?? undefined);
           },
           flush(done) {
-            if (declared !== undefined && sent !== declared) broken = lengthMismatch();
-            done(broken);
+            if (declared !== undefined && sent !== declared) {
+              broken = lengthMismatch();
+              done(broken);
+              return;
+            }
+            if (held) this.push(held);
+            held = null;
+            done();
           },
         });
         const body = Readable.fromWeb(source as import('node:stream/web').ReadableStream<Uint8Array>);
+        body.on('error', (e) => {
+          broken ??= e;
+        });
         pipeline(body, counter, req, (e) => {
           if (e) req.destroy(e);
         });

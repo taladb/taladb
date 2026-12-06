@@ -270,7 +270,7 @@ if (name === 'taladb') {
   // dependency can reach a browser or React Native bundle through it.
   for (const f of ['dist/backup.mjs', 'dist/backup.js']) {
     const p = path.join(dir, f)
-    if (fs.existsSync(p) && /^\s*import\s|\brequire\(/m.test(fs.readFileSync(p, 'utf8'))) err(`${f} imports something`)
+    if (fs.existsSync(p) && /\bimport\s*[{*("'\s]|\bfrom\s*["']|\brequire\s*\(/.test(fs.readFileSync(p, 'utf8'))) err(`${f} imports something`)
   }
 }
 if (name === '@taladb/node') {

@@ -165,38 +165,66 @@ export function createPresignedHttpTransport(options: PresignedHttpTransportOpti
 
     for (;;) {
       attempt += 1;
-      if (signal?.aborted) throw fail('aborted', 'upload aborted', undefined, signal.reason);
-      const req = await askBackend(
-        () => options.getUploadUrl(key, { attempt, size, signal }),
-        'getUploadUrl',
-        signal,
-        () => fail('aborted', 'upload aborted', undefined, signal?.reason),
-      );
-      const url = checkUrl(req.url, insecureHosts);
-      const headers = requestHeaders(req.headers, size);
-      if (conditional && !hasHeader(headers, 'if-none-match')) headers['If-None-Match'] = '*';
-      // Opened per attempt, so every attempt sends the artifact from byte 0.
-      // The application's stream() errors pass through as they are.
-      const opened = await body.open();
+      // Everything before the request is sent. A failure here sends nothing,
+      // but an earlier attempt may still have stored the object, so the
+      // error must say so (`upload: 'unknown'`), whatever its origin.
+      let url: string;
+      let headers: Record<string, string>;
+      let opened: OpenedBody;
+      try {
+        if (signal?.aborted) throw fail('aborted', 'upload aborted', undefined, signal.reason);
+        const req = await askBackend(
+          () => options.getUploadUrl(key, { attempt, size, signal }),
+          'getUploadUrl',
+          signal,
+          () => fail('aborted', 'upload aborted', undefined, signal?.reason),
+        );
+        url = checkUrl(req.url, insecureHosts);
+        headers = requestHeaders(req.headers, size);
+        if (conditional && !hasHeader(headers, 'if-none-match')) headers['If-None-Match'] = '*';
+        // Opened per attempt, so every attempt sends the artifact from byte 0.
+        opened = await body.open();
+      } catch (e) {
+        throw preSendFailure(e, maybeStored, attempt - 1);
+      }
       let res: Response;
       // From here until a definite answer arrives, the object may be stored.
       const before: boolean = maybeStored;
       maybeStored = true;
       try {
-        res = await send(url, { method: 'PUT', headers, ...opened, ...SAFE_INIT, signal });
+        res = await send(url, { method: 'PUT', headers, body: opened.body, ...(opened.duplex ? { duplex: opened.duplex } : {}), ...SAFE_INIT, signal });
       } catch (e) {
+        opened.release?.();
         if (signal?.aborted) throw fail('aborted', 'upload aborted; the object may or may not be stored', undefined, signal.reason);
         // A connection that never opened carried no request.
         if (neverConnected(e)) maybeStored = before;
-        if (lengthMismatch(e)) {
-          // The request was cut short, so the server cannot have stored it.
+        // fetch refused the request before sending it (an invalid header,
+        // say): nothing went out.
+        if (refusedLocally(e)) {
           maybeStored = before;
-          throw new TypeError(`source.stream() did not produce exactly source.size (${size}) bytes`);
+          throw preSendFailure(
+            new BackupTransportError('invalid-response', 'fetch refused to send the request'),
+            before,
+            attempt - 1,
+          );
+        }
+        if (lengthMismatch(e)) {
+          // The source broke its stated size. The guard holds back the last
+          // chunk, so the request never completed and nothing was stored by it.
+          maybeStored = before;
+          throw preSendFailure(
+            new TypeError(`source.stream() did not produce exactly source.size (${size}) bytes`),
+            before,
+            attempt,
+          );
         }
         if (attempt >= attempts) throw fail('network', `upload failed after ${attempt} attempts: ${networkReason(e)}`);
         await sleep(backoff(attempt), signal, () => fail('aborted', 'upload aborted while waiting to retry', undefined, signal?.reason));
         continue;
       }
+      // The server has answered: whatever of the source it has not read is no
+      // longer needed (an early 4xx can arrive before the body is sent).
+      opened.release?.();
       const status = res.status;
       if (isRedirect(res)) {
         maybeStored = before;
@@ -265,8 +293,9 @@ export function createPresignedHttpTransport(options: PresignedHttpTransportOpti
       );
     if (!options.stat) throw unknown('no stat callback');
     let remote: BackupObject | null;
+    const stat = options.stat;
     try {
-      remote = await options.stat(key, { signal });
+      remote = await raceAbort(() => stat(key, { signal }), signal);
     } catch (e) {
       if (signal?.aborted) {
         throw new BackupTransportError('aborted', 'upload aborted while confirming its outcome', {
@@ -279,6 +308,7 @@ export function createPresignedHttpTransport(options: PresignedHttpTransportOpti
     }
     if (remote === null || remote === undefined) throw unknown('stat found no object');
     checkObject(remote, 'stat');
+    if (remote.key !== key) throw unknown('stat answered for a different key');
     if (remote.size !== undefined && remote.size !== size) {
       // A different object holds the key; the conditional write left it alone.
       throw new BackupTransportError(
@@ -387,7 +417,14 @@ export function createPresignedHttpTransport(options: PresignedHttpTransportOpti
     if (opts.signal?.aborted) {
       throw new BackupTransportError('aborted', 'list aborted', { cause: opts.signal.reason });
     }
-    const result = await options.list({ prefix: opts.prefix, signal: opts.signal });
+    const signal = opts.signal;
+    let result: BackupObject[];
+    try {
+      result = await raceAbort(() => options.list({ prefix: opts.prefix, signal }), signal);
+    } catch (e) {
+      if (signal?.aborted) throw new BackupTransportError('aborted', 'list aborted', { cause: signal.reason });
+      throw e;
+    }
     if (!Array.isArray(result)) throw new BackupTransportError('invalid-response', 'list must return an array');
     return result.map((o) => {
       checkObject(o, 'list');
@@ -414,9 +451,16 @@ const SAFE_INIT: RequestInit = {
   redirect: 'manual',
 };
 
+interface OpenedBody {
+  body: BodyInit;
+  duplex?: 'half';
+  /** Stop reading the source (closing its file handle). Safe to call twice. */
+  release?: () => void;
+}
+
 interface UploadBody {
   size: number;
-  open(): Promise<{ body: BodyInit; duplex?: 'half' }>;
+  open(): Promise<OpenedBody>;
 }
 
 function uploadBody(source: unknown): UploadBody {
@@ -445,7 +489,8 @@ function uploadBody(source: unknown): UploadBody {
           if (!body || typeof (body as { getReader?: unknown }).getReader !== 'function') {
             throw new TypeError('source.stream() must return a ReadableStream');
           }
-          return { body, duplex: 'half' };
+          const guarded = exactLength(body, size);
+          return { body: guarded.stream, duplex: 'half', release: guarded.release };
         },
       };
     }
@@ -464,7 +509,7 @@ function requestHeaders(given: unknown, size: number | undefined): Record<string
   }
   for (const [name, value] of Object.entries(given as Record<string, unknown>)) {
     const lower = name.toLowerCase();
-    if (typeof value !== 'string' || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) {
+    if (typeof value !== 'string' || !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name) || !/^[\t\x20-\x7e\x80-\xff]*$/.test(value)) {
       throw new BackupTransportError('invalid-response', 'headers from the backend must be valid names with string values');
     }
     if (REFUSED_HEADERS.has(lower)) {
@@ -545,7 +590,7 @@ async function askBackend(
   // reported as this adapter's own, whatever the callback threw.
   let req: PresignedRequest;
   try {
-    req = await call();
+    req = await raceAbort(call, signal);
   } catch (e) {
     if (signal?.aborted) throw aborted();
     throw e;
@@ -681,6 +726,132 @@ function networkReason(e: unknown): string {
   return `${name}${code}`;
 }
 
+/**
+ * A failure before a request was sent. If an earlier attempt may have stored
+ * the object, the outcome is unknown whatever went wrong now; otherwise the
+ * error keeps its own form (the application's errors pass through, argument
+ * errors stay TypeErrors), with `upload` and `attempts` filled in.
+ */
+function preSendFailure(e: unknown, maybeStored: boolean, attempts: number): unknown {
+  if (maybeStored) {
+    if (e instanceof BackupTransportError && e.code === 'aborted') {
+      return new BackupTransportError('aborted', `${e.message}; the object may or may not be stored`, {
+        attempts,
+        upload: 'unknown',
+        cause: (e as { cause?: unknown }).cause,
+      });
+    }
+    return new BackupTransportError(
+      'outcome-unknown',
+      'an earlier attempt may have stored this upload, and the retry could not be made',
+      { attempts, upload: 'unknown', cause: e },
+    );
+  }
+  if (e instanceof BackupTransportError) {
+    return new BackupTransportError(e.code, e.message, {
+      status: e.status,
+      attempts,
+      upload: 'not-stored',
+      cause: (e as { cause?: unknown }).cause,
+    });
+  }
+  return e;
+}
+
+/**
+ * A stream source checked against its stated size. The latest chunk is held
+ * back until the next one arrives (or the source ends), so a source longer
+ * than `size` fails before the request's final byte goes out, and a server
+ * waiting for exactly `size` bytes never sees a complete body.
+ */
+function exactLength(src: ReadableStream<Uint8Array>, size: number): { stream: ReadableStream<Uint8Array>; release: () => void } {
+  const reader = src.getReader();
+  let held: Uint8Array | null = null;
+  let total = 0;
+  const mismatch = () =>
+    Object.assign(new Error('source length does not match its stated size'), { code: 'ERR_TALADB_SOURCE_LENGTH' });
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        for (;;) {
+          const r = await reader.read();
+          if (r.done) {
+            if (total !== size) {
+              controller.error(mismatch());
+              return;
+            }
+            if (held) controller.enqueue(held);
+            held = null;
+            controller.close();
+            return;
+          }
+          total += r.value.byteLength;
+          if (total > size) {
+            reader.cancel().catch(() => {});
+            controller.error(mismatch());
+            return;
+          }
+          const out = held;
+          held = r.value;
+          if (out) {
+            controller.enqueue(out);
+            return;
+          }
+        }
+      },
+      cancel(reason) {
+        return reader.cancel(reason);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  // fetch does not always cancel a body it failed to send (a refused
+  // connection leaves it untouched). The source is released through its own
+  // reader, which works even while fetch holds the outer stream.
+  const release = () => {
+    reader.cancel().catch(() => {});
+  };
+  return { stream, release };
+}
+
+/**
+ * Runs an application callback, but settles as soon as `signal` aborts, even
+ * if the callback ignores the signal.
+ */
+function raceAbort<T>(call: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return call();
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    let p: Promise<T>;
+    try {
+      p = Promise.resolve(call());
+    } catch (e) {
+      signal.removeEventListener('abort', onAbort);
+      reject(e);
+      return;
+    }
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(e);
+      },
+    );
+  });
+}
+
+/** fetch rejecting a request it never sent: invalid headers or init. */
+function refusedLocally(e: unknown): boolean {
+  const cause = (e as { cause?: { code?: unknown } } | null)?.cause;
+  const code = cause?.code;
+  return code === 'UND_ERR_INVALID_ARG' || code === 'ERR_INVALID_CHAR' || code === 'ERR_INVALID_HTTP_TOKEN';
+}
+
 /** Failures that happen before a connection exists, so no request was sent. */
 function neverConnected(e: unknown): boolean {
   const code = (e as { cause?: { code?: unknown } } | null)?.cause?.code;
@@ -691,7 +862,11 @@ function neverConnected(e: unknown): boolean {
 function lengthMismatch(e: unknown): boolean {
   const code = (e as { cause?: { code?: unknown } } | null)?.cause?.code;
   // undici (the built-in fetch), and node:http (taladb/backup/node).
-  return code === 'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH' || code === 'ERR_HTTP_CONTENT_LENGTH_MISMATCH';
+  return (
+    code === 'UND_ERR_REQ_CONTENT_LENGTH_MISMATCH' ||
+    code === 'ERR_HTTP_CONTENT_LENGTH_MISMATCH' ||
+    code === 'ERR_TALADB_SOURCE_LENGTH'
+  );
 }
 
 function retryAfterMs(v: string | null): number | null {

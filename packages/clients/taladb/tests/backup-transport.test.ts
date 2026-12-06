@@ -200,6 +200,76 @@ describe.each(FETCHES)('%s', (_name, impl) => {
       expect(srv.objects.size).toBe(0);
     });
 
+    it('never lets an over-long source complete a request (review finding 2)', async () => {
+      // The first chunk is exactly `size`: without holding it back the server
+      // would hold a complete (truncated) body before the overflow is seen.
+      const src: ReplayableBackupSource = {
+        size: 10,
+        stream: () => {
+          let step = 0;
+          return new ReadableStream<Uint8Array>(
+            {
+              // The overflow arrives late: time enough for an unguarded client
+              // to finish the request and for the server to store it.
+              async pull(c) {
+                step++;
+                if (step === 1) c.enqueue(bytes(10));
+                else if (step === 2) {
+                  await new Promise((r) => setTimeout(r, 200));
+                  c.enqueue(bytes(5));
+                } else c.close();
+              },
+            },
+            { highWaterMark: 0 },
+          );
+        },
+      };
+      await expect(setup().t.upload('x', src)).rejects.toThrow(/exactly source.size/);
+      expect(srv.objects.size).toBe(0);
+    });
+
+    it('releases streams that a failed attempt never sent (review finding 4)', async () => {
+      const closed = await startObjectServer();
+      const host = closed.host;
+      await closed.close();
+      let opened = 0;
+      let cancelled = 0;
+      // Like a file: read lazily, chunk by chunk, so it stays open until read
+      // to the end or cancelled.
+      const size = 1024 * 1024;
+      const src: ReplayableBackupSource = {
+        size,
+        stream: () => {
+          opened++;
+          let left = size;
+          return new ReadableStream<Uint8Array>(
+            {
+              pull: (c) => {
+                if (left <= 0) return c.close();
+                c.enqueue(new Uint8Array(64 * 1024));
+                left -= 64 * 1024;
+              },
+              cancel: () => {
+                cancelled++;
+              },
+            },
+            { highWaterMark: 0 },
+          );
+        },
+      };
+      const { t } = setup({ getUploadUrl: async () => ({ url: `http://${host}/x?${SECRET}` }), insecureHttpHosts: [host] });
+      await expect(t.upload('x', src)).rejects.toBeInstanceOf(BackupTransportError);
+      expect(opened).toBe(3);
+      expect(cancelled).toBe(3);
+    });
+
+    it('refuses header values fetch would reject, without sending (review finding 5)', async () => {
+      const { t } = setup({ getUploadUrl: async () => ({ url: srv.url('/bucket/x'), headers: { 'x-amz-meta-a': 'ok\r\nInjected: 1' } }) });
+      const e = await rejection(t.upload('x', blob(bytes(10))));
+      expect([e.code, e.upload, e.attempts]).toEqual(['invalid-response', 'not-stored', 0]);
+      expect(srv.seen).toHaveLength(0);
+    });
+
     it('enforces the upload size limit before sending', async () => {
       const { t } = setup({ maxUploadBytes: 100 });
       const e = await rejection(t.upload('x', blob(bytes(101))));
@@ -462,6 +532,49 @@ describe.each(FETCHES)('%s', (_name, impl) => {
       expect([e.code, e.upload]).toEqual(['outcome-unknown', 'unknown']);
     });
 
+    it('keeps the outcome unknown when a retry fails before sending (review finding 1)', async () => {
+      const fresh = () => ({ url: srv.url('/bucket/x', `?${SECRET}`) });
+      const second: [string, PresignedHttpTransportOptions['getUploadUrl']][] = [
+        ['insecure URL', async (_k, c) => (c.attempt === 1 ? fresh() : { url: `http://elsewhere.invalid/x?${SECRET}` })],
+        ['refused header', async (_k, c) => (c.attempt === 1 ? fresh() : { ...fresh(), headers: { Cookie: 'a=b' } })],
+        ['backend throws', async (_k, c) => (c.attempt === 1 ? fresh() : Promise.reject(new Error('backend down')))],
+      ];
+      for (const [name, getUploadUrl] of second) {
+        srv.objects.clear();
+        srv.faults.push({ kind: 'store-then-status', status: 500 });
+        const e = await rejection(setup({ getUploadUrl }).t.upload('x', blob(bytes(100))));
+        expect([name, e.code, e.upload, e.attempts]).toEqual([name, 'outcome-unknown', 'unknown', 1]);
+        assertRedacted(e);
+      }
+      srv.objects.clear();
+      srv.faults.push({ kind: 'store-then-status', status: 500 });
+      let opens = 0;
+      const flaky: ReplayableBackupSource = {
+        size: 100,
+        stream: () => {
+          if (++opens === 2) throw new Error('disk gone');
+          return streamSource(bytes(100)).stream() as ReadableStream<Uint8Array>;
+        },
+      };
+      const e = await rejection(setup().t.upload('x', flaky));
+      expect([e.code, e.upload]).toEqual(['outcome-unknown', 'unknown']);
+      expect((e as { cause?: Error }).cause?.message).toBe('disk gone');
+    });
+
+    it('fills in upload and attempts on a first-attempt validation error', async () => {
+      const { t } = setup({ getUploadUrl: async () => ({ url: `http://elsewhere.invalid/x?${SECRET}` }) });
+      const e = await rejection(t.upload('x', blob(bytes(10))));
+      expect([e.code, e.upload, e.attempts]).toEqual(['insecure-url', 'not-stored', 0]);
+    });
+
+    it('does not trust a stat answer for another key', async () => {
+      const data = bytes(5000, 31);
+      srv.faults.push({ kind: 'store-then-drop' });
+      const { t } = setup({ stat: async () => ({ key: 'other', size: data.length, sha256: sha256(data) }) });
+      const e = await rejection(t.upload('x', blob(data), { sha256: sha256(data) }));
+      expect([e.code, e.upload]).toEqual(['outcome-unknown', 'unknown']);
+    });
+
     it('does not mistake a different object for its own', async () => {
       const data = bytes(5000, 24);
       srv.faults.push({ kind: 'drop-upload-after', bytes: 1 });
@@ -513,6 +626,19 @@ describe.each(FETCHES)('%s', (_name, impl) => {
       ac.abort();
       const e = await rejection((async () => { for (;;) if ((await r.read()).done) return; })());
       expect(e.code).toBe('aborted');
+    });
+
+    it('settles promptly on abort even when a callback ignores the signal (review finding 3)', async () => {
+      const slow = () => new Promise<never>(() => {});
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 30);
+      const start = Date.now();
+      const e = await rejection(setup({ getUploadUrl: slow }).t.upload('x', blob(bytes(10)), { signal: ac.signal }));
+      expect([e.code, e.upload]).toEqual(['aborted', 'not-stored']);
+      const ac2 = new AbortController();
+      setTimeout(() => ac2.abort(), 30);
+      expect((await rejection(setup({ list: slow }).t.list({ signal: ac2.signal }))).code).toBe('aborted');
+      expect(Date.now() - start).toBeLessThan(1000);
     });
 
     it('refuses to start when already aborted, and during the URL callback', async () => {
