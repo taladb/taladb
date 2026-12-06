@@ -38,8 +38,9 @@ pub struct RestoreOptions {
     /// redb page cache for a native staging file. `None`: 32 MiB.
     pub staging_cache_bytes: Option<usize>,
     /// Encrypt the new database under this passphrase, with a fresh salt.
-    /// `None`: a plaintext destination.
-    pub destination_passphrase: Option<String>,
+    /// `None`: a plaintext destination. Zeroized on drop (best effort: copies
+    /// the caller made before handing it over are the caller's).
+    pub destination_passphrase: Option<zeroize::Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for RestoreOptions {
@@ -262,6 +263,46 @@ impl RestoreJob {
     }
 
     fn push_inner(&mut self, fragment: &[u8]) -> Result<(), TalaDbError> {
+        self.load(fragment, false).map(|_| ())
+    }
+
+    /// One step of a `TDBS` stream that is followed by more data (the
+    /// authenticated container's trailer): loads up to the stream's end and
+    /// returns how many bytes of `fragment` that took. Errors end the job
+    /// like [`push`](Self::push).
+    pub(crate) fn push_partial(&mut self, fragment: &[u8]) -> Result<usize, TalaDbError> {
+        let result = self.check_live().and_then(|()| self.load(fragment, true));
+        match result {
+            Ok(_) if self.cancel.load(Ordering::SeqCst) => {
+                self.abort();
+                Err(cancelled_error())
+            }
+            Ok(used) => Ok(used),
+            Err(e) => {
+                self.abort();
+                Err(e)
+            }
+        }
+    }
+
+    /// Whether the `TDBS` stream has ended.
+    pub(crate) fn stream_done(&self) -> bool {
+        self.reader.is_done()
+    }
+
+    /// Totals of the `TDBS` stream read so far.
+    pub(crate) fn stream_totals(&self) -> (u32, u64, u64) {
+        let tables = u32::try_from(self.state.tables.len()).unwrap_or(u32::MAX);
+        (tables, self.state.entries, self.reader.bytes_read())
+    }
+
+    /// Require the loaded version record to equal `version` (the container
+    /// manifest's storage schema) before migrations run.
+    pub(crate) fn expect_schema(&mut self, version: u32) {
+        self.state.expected_version = Some(version);
+    }
+
+    fn load(&mut self, fragment: &[u8], partial: bool) -> Result<usize, TalaDbError> {
         // Held for the step: a cancel token waits for the current record.
         let slot = Arc::clone(&self.resources);
         let guard = lock(&slot);
@@ -270,8 +311,14 @@ impl RestoreJob {
             .and_then(|r| r.backend.as_ref())
             .ok_or_else(cancelled_error)?;
         let mut sink = StepSink::new(backend.as_ref(), &mut self.state, self.batch, &self.cancel);
-        self.reader.push(fragment, &mut sink)?;
-        sink.commit()
+        let used = if partial {
+            self.reader.push_partial(fragment, &mut sink)?
+        } else {
+            self.reader.push(fragment, &mut sink)?;
+            fragment.len()
+        };
+        sink.commit()?;
+        Ok(used)
     }
 
     /// Complete the restore: the stream must have ended exactly; then

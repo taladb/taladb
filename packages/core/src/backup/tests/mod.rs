@@ -2,6 +2,11 @@
 //! test-only fault hooks.
 
 mod concurrency;
+// M2: the authenticated container.
+#[cfg(feature = "encryption")]
+mod container;
+#[cfg(feature = "encryption")]
+mod secure;
 // The fixture uses field-level encryption.
 #[cfg(feature = "encryption")]
 mod fidelity;

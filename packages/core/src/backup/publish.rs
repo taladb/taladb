@@ -91,6 +91,17 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Refuse a destination whose database or salt name exists. A friendly early
+/// answer only: publication is what guarantees that nothing is replaced.
+pub(crate) fn refuse_existing(dest: &Path) -> Result<(), TalaDbError> {
+    if exists(dest).map_err(|e| io_error("destination check", &e))?
+        || exists(&salt_path_for(dest)).map_err(|e| io_error("destination check", &e))?
+    {
+        return Err(destination_exists());
+    }
+    Ok(())
+}
+
 pub(crate) fn destination_exists() -> TalaDbError {
     TalaDbError::InvalidOperation(
         "restore destination already exists (the database or its salt file); \
@@ -201,14 +212,7 @@ impl Staging {
     /// `salt`, written and synced. Returns the open staging database file for
     /// redb to take over.
     pub(crate) fn create(dest: &Path, salt: Option<&[u8]>) -> Result<(Self, File), TalaDbError> {
-        let dest_salt = salt_path_for(dest);
-        // A friendly early answer only: publication is what guarantees that
-        // nothing is replaced.
-        if exists(dest).map_err(|e| io_error("destination check", &e))?
-            || exists(&dest_salt).map_err(|e| io_error("destination check", &e))?
-        {
-            return Err(destination_exists());
-        }
+        refuse_existing(dest)?;
         let file_name = dest
             .file_name()
             .ok_or_else(|| {
@@ -266,7 +270,7 @@ impl Staging {
         let mut staging = Self {
             dir,
             dest: dest.to_path_buf(),
-            dest_salt,
+            dest_salt: salt_path_for(dest),
             db: Owned {
                 path: db_path,
                 id: db_id,

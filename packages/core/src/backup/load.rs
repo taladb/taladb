@@ -57,6 +57,10 @@ pub(crate) struct LoadState {
     pub(crate) entries: u64,
     pub(crate) bytes: u64,
     since_durable: u64,
+    /// The storage schema the authenticated container's manifest declares
+    /// (M2). When set, the loaded version record must say the same before
+    /// any migration runs.
+    pub(crate) expected_version: Option<u32>,
 }
 
 fn newer_schema(version: u32) -> TalaDbError {
@@ -214,6 +218,9 @@ pub(crate) fn validate_and_migrate(
         let version = read_version(txn.as_ref())?;
         if version > CURRENT_SCHEMA_VERSION {
             return Err(newer_schema(version));
+        }
+        if state.expected_version.is_some_and(|v| v != version) {
+            return Err(TalaDbError::InvalidSnapshot);
         }
     }
     super::restore::fault(super::restore::FaultPoint::Migrate)?;

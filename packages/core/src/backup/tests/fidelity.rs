@@ -79,7 +79,7 @@ fn text(rng: &mut Rng, n: usize) -> String {
         .join(" ")
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     deleted: Vec<Ulid>,
     field_key: crate::EncryptionKey,
 }
@@ -97,7 +97,7 @@ fn field_key() -> crate::EncryptionKey {
 }
 
 /// The M0 probe's `fidelity` fixture, plus an audited collection (D-06).
-fn build(db: &Database, n: usize) -> Fixture {
+pub(super) fn build(db: &Database, n: usize) -> Fixture {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let arts = db.collection("articles").expect("c");
     arts.create_index("category").expect("i");
@@ -261,7 +261,7 @@ fn docs(db: &Database, col: &str) -> Vec<Document> {
 }
 
 /// Compare `restored` against `src` on every invariant of M0 readiness §4.
-fn assert_equivalent(src: &Database, restored: &Database, fx: &Fixture, snap: &[u8]) {
+pub(super) fn assert_equivalent(src: &Database, restored: &Database, fx: &Fixture, snap: &[u8]) {
     // Every table, byte for byte, the 28 fixture tables and the audit log.
     let a = dump(src);
     let b = dump(restored);
@@ -440,7 +440,7 @@ fn assert_equivalent(src: &Database, restored: &Database, fx: &Fixture, snap: &[
         .unwrap();
 }
 
-fn audit(db: &Database) {
+pub(super) fn audit(db: &Database) {
     db.collection("articles")
         .unwrap()
         .with_audit_log("synthetic:test".into())
@@ -483,7 +483,7 @@ fn encrypted_source_restores_to_an_identical_encrypted_database() {
     assert_eq!(bytes, src.export_snapshot().unwrap(), "golden");
     let dest = dir.path().join("dest.db");
     let options = RestoreOptions {
-        destination_passphrase: Some("dest-pass".into()),
+        destination_passphrase: Some(zeroize::Zeroizing::new("dest-pass".into())),
         ..RestoreOptions::default()
     };
     restore_path(&bytes, &dest, &options, 50_000).unwrap();

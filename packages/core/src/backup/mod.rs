@@ -1,12 +1,16 @@
-//! Streaming backup and restore engine (v0.14.0 M1). **Internal.**
+//! Streaming backup and restore engine (v0.14.0 M1, M2). **Internal.**
 //!
-//! Nothing here is a supported API. The payload these jobs produce and read is
-//! the plaintext `TDBS` v1 key/value stream, with no authentication: a
-//! persistent restore from it must not be offered to applications until M2
-//! wraps it in the authenticated `TDBK` container. Until then the module is
-//! compiled only for TalaDB's own tests, and for its fuzzers and benchmarks
-//! through the `backup-internals` feature, which is unstable and may change or
-//! disappear in any release.
+//! Nothing here is a supported API. The module is compiled only for TalaDB's
+//! own tests, and for its fuzzers and benchmarks through the
+//! `backup-internals` feature, which is unstable and may change or disappear
+//! in any release. Public signatures are provisional until M4.
+//!
+//! The M1 jobs ([`writer`], [`restore`]) move the plaintext `TDBS` v1
+//! key/value stream, with no authentication. They are building blocks: a
+//! backup or restore offered to applications goes through [`secure`] (M2),
+//! which wraps that stream in the encrypted and authenticated `TDBK`
+//! container ([`container`]). The specification is
+//! `docs/reports/v0.14.0/V014_M2_CONTAINER_SPECIFICATION.md` (internal).
 //!
 //! - [`writer`]: a steppable job that owns one read transaction and writes the
 //!   `TDBS` stream to any [`std::io::Write`], byte-identical to
@@ -19,11 +23,15 @@
 //!   into a new database file through a staging file and no-clobber
 //!   publication ([`publish`]).
 
+#[cfg(feature = "encryption")]
+pub mod container;
 pub mod load;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod publish;
 pub mod reader;
 pub mod restore;
+#[cfg(feature = "encryption")]
+pub mod secure;
 pub mod writer;
 
 #[cfg(test)]
@@ -129,6 +137,17 @@ impl CancelToken {
                     release_if_idle(&slot);
                 }
             }),
+        }
+    }
+
+    /// A token that sets `flag` and then runs `release`.
+    pub(crate) fn with_release(
+        flag: &Arc<AtomicBool>,
+        release: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            flag: Arc::clone(flag),
+            release,
         }
     }
 

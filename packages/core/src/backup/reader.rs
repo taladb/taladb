@@ -26,6 +26,8 @@
 //! The future-schema rule is not here: this layer does not interpret values.
 //! The loader ([`super::load`]) checks the schema version.
 
+use zeroize::Zeroize;
+
 use crate::error::TalaDbError;
 
 use super::{MAX_ENTRY_BYTES, SNAPSHOT_MAGIC, SNAPSHOT_VERSION};
@@ -196,6 +198,12 @@ impl TdbsReader {
         self.pending.capacity()
     }
 
+    /// Tables completed, entries declared so far, and bytes accepted. At the
+    /// end of a valid stream these are its totals.
+    pub(crate) fn totals(&self) -> (u32, u64, u64) {
+        (self.tables_done, self.entries_total, self.bytes_total)
+    }
+
     pub fn is_done(&self) -> bool {
         self.state == State::Done
     }
@@ -221,11 +229,45 @@ impl TdbsReader {
             .filter(|t| *t <= self.limits.max_input_bytes)
             .ok_or_else(|| self.fail(Malformed::InputTooLarge))?;
         self.bytes_total = total;
-        let result = self.consume(input, sink);
+        let result = self.consume(input, sink, false).map(|_| ());
         if result.is_err() {
             self.state = State::Failed;
         }
         result
+    }
+
+    /// Like [`push`](Self::push), but stops at the end of the stream instead
+    /// of refusing what follows it, and returns how many bytes of `input` it
+    /// consumed. The authenticated container (`TDBK`) uses this: its payload
+    /// carries a trailer after the `TDBS` stream.
+    pub(crate) fn push_partial(
+        &mut self,
+        input: &[u8],
+        sink: &mut dyn TdbsSink,
+    ) -> Result<usize, TalaDbError> {
+        if self.state == State::Failed {
+            return Err(TalaDbError::InvalidSnapshot);
+        }
+        // Accept at most what the input limit leaves; if the stream needs
+        // more than that, it is too large.
+        let room = self.limits.max_input_bytes.saturating_sub(self.bytes_total);
+        let allowed = usize::try_from(room).map_or(input.len(), |r| r.min(input.len()));
+        let (head, _) = input.split_at(allowed);
+        let result = self.consume(head, sink, true);
+        match result {
+            Ok(rest) => {
+                let used = head.len().saturating_sub(rest);
+                self.bytes_total = self.bytes_total.saturating_add(used as u64);
+                if self.state != State::Done && allowed < input.len() {
+                    return Err(self.fail(Malformed::InputTooLarge));
+                }
+                Ok(used)
+            }
+            Err(e) => {
+                self.state = State::Failed;
+                Err(e)
+            }
+        }
     }
 
     /// Check that the stream ended exactly at the end of its last table.
@@ -241,21 +283,29 @@ impl TdbsReader {
         }
     }
 
+    /// Wipe the field just consumed: in a backup it is decrypted database
+    /// content. A large buffer is then released rather than kept.
     fn release_pending(&mut self) {
+        self.pending.zeroize();
         if self.pending.capacity() > RETAIN_BUFFER_BYTES {
             self.pending = Vec::new();
-        } else {
-            self.pending.clear();
         }
     }
 
-    fn consume(&mut self, mut input: &[u8], sink: &mut dyn TdbsSink) -> Result<(), TalaDbError> {
+    /// Returns how many bytes of `input` were left unconsumed: always 0
+    /// unless `stop_at_end`, when it is what follows the end of the stream.
+    fn consume(
+        &mut self,
+        mut input: &[u8],
+        sink: &mut dyn TdbsSink,
+        stop_at_end: bool,
+    ) -> Result<usize, TalaDbError> {
         // `field!(n)` takes the next `n` bytes of the current field, or returns
         // from `consume` when the input runs out first (they stay buffered).
         macro_rules! field {
             ($n:expr) => {
                 match take(&mut self.pending, &mut input, $n) {
-                    None => return Ok(()),
+                    None => return Ok(0),
                     Some(Field::Input(b)) => b,
                     Some(Field::Pending) => self.pending.as_slice(),
                 }
@@ -265,9 +315,10 @@ impl TdbsReader {
             // A zero-length key or value needs no input, so it is delivered
             // even when the fragment ended exactly before it.
             if input.is_empty() && !matches!(self.state, State::Key(0) | State::Value(0)) {
-                return Ok(());
+                return Ok(0);
             }
             match self.state {
+                State::Done if stop_at_end => return Ok(input.len()),
                 State::Done => return Err(self.fail(Malformed::TrailingData)),
                 State::Failed => return Err(TalaDbError::InvalidSnapshot),
                 State::Header => {
@@ -348,7 +399,7 @@ impl TdbsReader {
                     let key = field!(n);
                     let in_order = !self.have_prev_key || self.key.as_slice() < key;
                     if in_order {
-                        self.key.clear();
+                        self.key.zeroize();
                         self.key.extend_from_slice(key);
                     }
                     self.release_pending();
@@ -403,9 +454,23 @@ impl TdbsReader {
         let name = std::mem::take(&mut self.table_name);
         self.prev_table = Some(name);
         if self.key.capacity() > RETAIN_BUFFER_BYTES {
+            self.key.zeroize();
             self.key = Vec::new();
         }
         Ok(self.after_table())
+    }
+}
+
+impl Drop for TdbsReader {
+    /// Best effort: the last key, a partial field and the retained table
+    /// names are database content.
+    fn drop(&mut self) {
+        self.pending.zeroize();
+        self.key.zeroize();
+        self.table_name.zeroize();
+        if let Some(t) = self.prev_table.as_mut() {
+            t.zeroize();
+        }
     }
 }
 

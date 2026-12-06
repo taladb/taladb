@@ -293,6 +293,11 @@ impl StorageBackend for EncryptedBackend {
     fn close(&self) -> Result<(), TalaDbError> {
         self.inner.close()
     }
+
+    #[cfg(any(test, feature = "backup-internals"))]
+    fn encrypts_at_rest(&self) -> Option<bool> {
+        Some(true)
+    }
 }
 
 // ---------------------------------------------------------------------------

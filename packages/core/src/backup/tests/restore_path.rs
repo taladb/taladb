@@ -14,7 +14,7 @@ fn plain() -> RestoreOptions {
 #[cfg(feature = "encryption")]
 fn encrypted_dest(pass: &str) -> RestoreOptions {
     RestoreOptions {
-        destination_passphrase: Some(pass.into()),
+        destination_passphrase: Some(zeroize::Zeroizing::new(pass.into())),
         ..RestoreOptions::default()
     }
 }
@@ -244,7 +244,7 @@ fn every_fault_point_leaves_nothing_behind() {
             }
             let options = if encrypted {
                 RestoreOptions {
-                    destination_passphrase: Some("p".into()),
+                    destination_passphrase: Some(zeroize::Zeroizing::new("p".into())),
                     ..RestoreOptions::default()
                 }
             } else {
@@ -293,7 +293,7 @@ fn a_failed_final_sync_reports_but_keeps_the_published_database() {
         let dir = tempfile::tempdir().expect("dir");
         let dest = dir.path().join("fs.db");
         let options = RestoreOptions {
-            destination_passphrase: encrypted.then(|| "p".to_string()),
+            destination_passphrase: encrypted.then(|| zeroize::Zeroizing::new("p".to_string())),
             ..RestoreOptions::default()
         };
         let err = with_hook(

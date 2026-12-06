@@ -82,6 +82,21 @@ pub trait StorageBackend: Send + Sync {
             "this storage backend does not support owned read transactions".into(),
         ))
     }
+
+    /// Whether this backend encrypts what it stores: `Some(true)` for
+    /// TalaDB's `EncryptedBackend`, `Some(false)` for a plain redb backend,
+    /// `None` when unknown (the default, for any other backend or wrapper).
+    ///
+    /// The backup container uses it to keep an encrypted database from being
+    /// restored unencrypted by accident, and treats `None` as the unsafe
+    /// answer each time: an unknown source is recorded as encrypted, an
+    /// unknown destination counts as plaintext. Internal to the backup engine
+    /// (compiled only with it) until M4 decides the public shape.
+    #[cfg(any(test, feature = "backup-internals"))]
+    #[doc(hidden)]
+    fn encrypts_at_rest(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// The error every operation on a closed backend returns.
@@ -442,6 +457,11 @@ impl RedbBackend {
 }
 
 impl StorageBackend for RedbBackend {
+    #[cfg(any(test, feature = "backup-internals"))]
+    fn encrypts_at_rest(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>, TalaDbError> {
         let mut txn = self.begin_redb_write()?;
         // redb 4 removed `Durability::Eventual`, leaving `None` and `Immediate`.

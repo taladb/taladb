@@ -63,3 +63,9 @@ name = "fuzz_backup_reader"
 path = "fuzz_targets/fuzz_backup_reader.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_backup_container"
+path = "fuzz_targets/fuzz_backup_container.rs"
+test = false
+doc = false

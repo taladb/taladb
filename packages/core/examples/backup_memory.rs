@@ -18,7 +18,20 @@
 //! legacy  <in>                             existing restore_from_snapshot (in memory, baseline)
 //! churn   <db> <commits>                   file growth while a backup holds its snapshot
 //! cancel  <db>                             cancellation latency mid-backup
-//! verify  <db> <restored>                  KV digests equal
+//! verify  <db> <restored> [src-pass] [dest-pass]   KV digests equal
+//!
+//! M2, the encrypted and authenticated container (`TDBK`). `<key>` is `raw`
+//! (a fixed synthetic 32-byte key) or `pass` (a synthetic passphrase,
+//! PBKDF2 600,000 iterations). `<src-pass>`/`<dest-pass>` = `-` for a
+//! plaintext database, anything else is the database passphrase.
+//!
+//! ebuild   <db> <src-pass> <docs> <dims> <flat|hnsw>   encrypted source
+//! bigrec   <db> <count> <mib>                          near-limit records
+//! sbackup  <db> <src-pass> <out> <key> [step_bytes]
+//! sbackup2 <db> <src-pass> <key> [step_bytes]          source cache vs engine
+//! sverify  <in> <key>
+//! srestore <in> <dest> <dest-pass> <key> [cache_mib]
+//! scancel  <db> <src-pass>
 //! ```
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -116,6 +129,10 @@ fn text(rng: &mut Rng, n: usize) -> String {
 fn build(path: &Path, n: usize, dims: usize, kind: &str) -> R<()> {
     let _ = std::fs::remove_file(path);
     let db = Database::open(path)?;
+    build_into(&db, path, n, dims, kind, "build")
+}
+
+fn build_into(db: &Database, path: &Path, n: usize, dims: usize, kind: &str, phase: &str) -> R<()> {
     db.set_durability(true);
     let c = db.collection("docs")?;
     c.create_index("category")?;
@@ -174,7 +191,7 @@ fn build(path: &Path, n: usize, dims: usize, kind: &str) -> R<()> {
     let build_s = t.elapsed().as_secs_f64();
     db.close()?;
     println!(
-        "{{\"phase\":\"build\",\"docs\":{n},\"dims\":{dims},\"kind\":\"{kind}\",\"build_s\":{build_s:.2},\"file_bytes\":{}}}",
+        "{{\"phase\":\"{phase}\",\"docs\":{n},\"dims\":{dims},\"kind\":\"{kind}\",\"build_s\":{build_s:.2},\"file_bytes\":{}}}",
         std::fs::metadata(path)?.len()
     );
     Ok(())
@@ -428,9 +445,9 @@ fn cancel(db_path: &Path) -> R<()> {
     Ok(())
 }
 
-fn verify(a: &Path, b: &Path) -> R<()> {
-    let digest = |p: &Path| -> R<(u64, u64)> {
-        let db = Database::open(p)?;
+fn verify(a: &Path, b: &Path, a_pass: &str, b_pass: &str) -> R<()> {
+    let digest = |p: &Path, pass: &str| -> R<(u64, u64)> {
+        let db = open_src(p, pass)?;
         let txn = db.backend().begin_read()?;
         let (mut h, mut n) = (0xcbf2_9ce4_8422_2325u64, 0u64);
         let mut mix = |bytes: &[u8]| {
@@ -455,7 +472,7 @@ fn verify(a: &Path, b: &Path) -> R<()> {
         }
         Ok((h, n))
     };
-    let (x, y) = (digest(a)?, digest(b)?);
+    let (x, y) = (digest(a, a_pass)?, digest(b, b_pass)?);
     println!(
         "{{\"phase\":\"verify\",\"source_digest\":\"{:016x}\",\"restored_digest\":\"{:016x}\",\"entries\":{},\"equal\":{}}}",
         x.0,
@@ -466,6 +483,247 @@ fn verify(a: &Path, b: &Path) -> R<()> {
     if x != y {
         return Err("restored database differs from the source".into());
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// M2: encrypted container
+// ---------------------------------------------------------------------------
+
+use taladb::backup::container::BackupKey;
+use taladb::backup::secure::{
+    BackupOptions, SecureBackupStep, SecureRestoreJob, SecureRestoreOptions, VerifyOptions,
+    begin_secure_backup, verify_backup,
+};
+
+const RAW_KEY: [u8; 32] = [0x42; 32];
+const PASSPHRASE: &str = "synthetic benchmark passphrase";
+
+fn key(kind: &str) -> R<BackupKey<'static>> {
+    match kind {
+        "raw" => Ok(BackupKey::Raw(&RAW_KEY)),
+        "pass" => Ok(BackupKey::Passphrase(PASSPHRASE)),
+        k => Err(format!("unknown key kind {k}").into()),
+    }
+}
+
+fn open_src(path: &Path, pass: &str) -> R<Database> {
+    Ok(if pass == "-" {
+        Database::open(path)?
+    } else {
+        Database::open_encrypted(path, pass)?
+    })
+}
+
+fn ebuild(path: &Path, pass: &str, n: usize, dims: usize, kind: &str) -> R<()> {
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(path.with_extension("db.taladb-salt"));
+    let db = Database::open_encrypted(path, pass)?;
+    build_into(&db, path, n, dims, kind, "ebuild")
+}
+
+/// `count` records of `mib` MiB each, written straight to a table (backup is
+/// key/value level, so no document layer is needed to exercise the cap).
+fn bigrec(path: &Path, count: usize, mib: usize) -> R<()> {
+    let _ = std::fs::remove_file(path);
+    let db = Database::open(path)?;
+    db.collection("small")?
+        .insert(vec![("k".into(), Value::Str("v".into()))])?;
+    let value = vec![0xA5u8; mib * 1024 * 1024];
+    for i in 0..count {
+        let mut w = db.backend().begin_write()?;
+        w.put("blob::near_limit", format!("k{i:04}").as_bytes(), &value)?;
+        w.commit()?;
+    }
+    println!(
+        "{{\"phase\":\"bigrec\",\"records\":{count},\"record_bytes\":{},\"file_bytes\":{}}}",
+        value.len(),
+        std::fs::metadata(path)?.len()
+    );
+    Ok(())
+}
+
+fn sbackup(db_path: &Path, pass: &str, out: &Path, kind: &str, step_bytes: usize) -> R<()> {
+    let db = open_src(db_path, pass)?;
+    reset_peak();
+    let base = live();
+    let t = Instant::now();
+    let mut job = begin_secure_backup(&db, key(kind)?, &BackupOptions::default())?;
+    let kdf_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut w = BufWriter::with_capacity(64 * 1024, std::fs::File::create(out)?);
+    let budget = StepBudget {
+        max_bytes: step_bytes,
+        max_records: usize::MAX,
+    };
+    let (mut steps, mut slowest) = (0u64, Duration::ZERO);
+    let info = loop {
+        let s = Instant::now();
+        let step = job.step(&mut w, budget)?;
+        slowest = slowest.max(s.elapsed());
+        steps += 1;
+        if let SecureBackupStep::Finished(info) = step {
+            break info;
+        }
+    };
+    w.flush()?;
+    w.get_ref().sync_all()?;
+    let secs = t.elapsed().as_secs_f64();
+    let heap = peak();
+    let largest_record = largest_record(&db)?;
+    println!(
+        "{{\"phase\":\"sbackup\",\"key\":\"{kind}\",\"source_encrypted\":{},\"step_bytes\":{step_bytes},\
+         \"kdf_ms\":{kdf_ms:.1},\"tdbs_bytes\":{},\"artifact_bytes\":{},\"tables\":{},\"entries\":{},\
+         \"steps\":{steps},\"slowest_step_ms\":{:.2},\"largest_record_bytes\":{largest_record},\"secs\":{secs:.2},\
+         \"peak_heap_bytes\":{heap},\"heap_at_start\":{base},\"source_file_bytes\":{}}}",
+        pass != "-",
+        info.tdbs_bytes,
+        info.artifact_bytes,
+        info.tables,
+        info.entries,
+        slowest.as_secs_f64() * 1e3,
+        std::fs::metadata(db_path)?.len()
+    );
+    Ok(())
+}
+
+/// Two encrypted backups in one process: the second pass's peak above its
+/// starting heap is the engine plus container working memory, without the
+/// source cache's first fill.
+fn sbackup_twice(db_path: &Path, pass: &str, kind: &str, step_bytes: usize) -> R<()> {
+    let db = open_src(db_path, pass)?;
+    let budget = StepBudget {
+        max_bytes: step_bytes,
+        max_records: usize::MAX,
+    };
+    let run = |db: &Database| -> R<u64> {
+        let mut job = begin_secure_backup(db, key(kind)?, &BackupOptions::default())?;
+        let mut w = BufWriter::with_capacity(64 * 1024, std::io::sink());
+        loop {
+            if let SecureBackupStep::Finished(i) = job.step(&mut w, budget)? {
+                return Ok(i.artifact_bytes);
+            }
+        }
+    };
+    let base = live();
+    reset_peak();
+    let bytes = run(&db)?;
+    let first_peak = peak();
+    let warm = live();
+    reset_peak();
+    run(&db)?;
+    let second_peak = peak();
+    println!(
+        "{{\"phase\":\"sbackup_twice\",\"key\":\"{kind}\",\"source_encrypted\":{},\"step_bytes\":{step_bytes},\
+         \"artifact_bytes\":{bytes},\"heap_before\":{base},\"first_pass_peak_heap\":{first_peak},\
+         \"heap_after_first_pass\":{warm},\"second_pass_peak_heap\":{second_peak},\"engine_working_heap\":{}}}",
+        pass != "-",
+        second_peak - warm
+    );
+    Ok(())
+}
+
+fn sverify(input: &Path, kind: &str) -> R<()> {
+    reset_peak();
+    let t = Instant::now();
+    let mut f = std::io::BufReader::with_capacity(1024 * 1024, std::fs::File::open(input)?);
+    let v = verify_backup(&mut f, key(kind)?, &VerifyOptions::default())?;
+    println!(
+        "{{\"phase\":\"sverify\",\"key\":\"{kind}\",\"artifact_bytes\":{},\"tables\":{},\"entries\":{},\
+         \"secs\":{:.2},\"peak_heap_bytes\":{}}}",
+        v.artifact_bytes,
+        v.trailer.tables,
+        v.trailer.entries,
+        t.elapsed().as_secs_f64(),
+        peak()
+    );
+    Ok(())
+}
+
+fn srestore(input: &Path, dest: &Path, dest_pass: &str, kind: &str, cache_mib: usize) -> R<()> {
+    let _ = std::fs::remove_file(dest);
+    let _ = std::fs::remove_file(dest.with_extension("db.taladb-salt"));
+    reset_peak();
+    let t = Instant::now();
+    let options = SecureRestoreOptions {
+        restore: RestoreOptions {
+            staging_cache_bytes: Some(cache_mib * 1024 * 1024),
+            destination_passphrase: (dest_pass != "-")
+                .then(|| zeroize::Zeroizing::new(dest_pass.to_owned())),
+            ..RestoreOptions::default()
+        },
+        allow_plaintext_destination: true,
+        ..SecureRestoreOptions::default()
+    };
+    let mut job = SecureRestoreJob::to_path(dest, key(kind)?, &options)?;
+    let mut f = std::fs::File::open(input)?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let (mut steps, mut slowest, mut first_push_ms) = (0u64, Duration::ZERO, None);
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let s = Instant::now();
+        job.push(&buf[..n])?;
+        first_push_ms.get_or_insert(s.elapsed().as_secs_f64() * 1e3);
+        slowest = slowest.max(s.elapsed());
+        steps += 1;
+    }
+    let fs = Instant::now();
+    job.finish()?;
+    let finish_s = fs.elapsed().as_secs_f64();
+    let secs = t.elapsed().as_secs_f64();
+    let heap = peak();
+    println!(
+        "{{\"phase\":\"srestore\",\"key\":\"{kind}\",\"destination_encrypted\":{},\"staging_cache_bytes\":{},\
+         \"fragment_bytes\":1048576,\"steps\":{steps},\"first_push_ms_incl_kdf\":{:.1},\"slowest_step_ms\":{:.2},\
+         \"finish_s\":{finish_s:.2},\"secs\":{secs:.2},\"peak_heap_bytes\":{heap},\"restored_file_bytes\":{}}}",
+        dest_pass != "-",
+        cache_mib * 1024 * 1024,
+        first_push_ms.unwrap_or(0.0),
+        slowest.as_secs_f64() * 1e3,
+        std::fs::metadata(dest)?.len()
+    );
+    Ok(())
+}
+
+fn scancel(db_path: &Path, pass: &str) -> R<()> {
+    let db = open_src(db_path, pass)?;
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let mut job = begin_secure_backup(&db, key("raw")?, &BackupOptions::default())?;
+        let token = job.cancel_token();
+        let mut sink = std::io::sink();
+        for _ in 0..20 {
+            job.step(&mut sink, StepBudget::default())?;
+        }
+        let cancelled_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let at = std::sync::Arc::clone(&cancelled_at);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            *at.lock().expect("lock") = Some(Instant::now());
+            token.cancel();
+        });
+        let r = job.step(
+            &mut sink,
+            StepBudget {
+                max_bytes: usize::MAX,
+                max_records: usize::MAX,
+            },
+        );
+        let returned = Instant::now();
+        canceller.join().expect("canceller");
+        assert!(r.is_err(), "cancelled step must fail");
+        assert!(!job.holds_transaction());
+        let at = cancelled_at.lock().expect("lock").expect("set");
+        samples.push(returned.saturating_duration_since(at).as_secs_f64() * 1e3);
+    }
+    let lat: Vec<String> = samples.iter().map(|s| format!("{s:.3}")).collect();
+    println!(
+        "{{\"phase\":\"scancel\",\"source_encrypted\":{},\"cancel_to_return_ms\":[{}],\"transaction_released\":true}}",
+        pass != "-",
+        lat.join(",")
+    );
     Ok(())
 }
 
@@ -497,7 +755,42 @@ fn main() -> R<()> {
         "legacy" => legacy(Path::new(arg(2)?)),
         "churn" => churn(Path::new(arg(2)?), arg(3)?.parse()?),
         "cancel" => cancel(Path::new(arg(2)?)),
-        "verify" => verify(Path::new(arg(2)?), Path::new(arg(3)?)),
+        "verify" => verify(
+            Path::new(arg(2)?),
+            Path::new(arg(3)?),
+            a.get(4).map_or("-", String::as_str),
+            a.get(5).map_or("-", String::as_str),
+        ),
+        "ebuild" => ebuild(
+            Path::new(arg(2)?),
+            arg(3)?,
+            arg(4)?.parse()?,
+            arg(5)?.parse()?,
+            arg(6)?,
+        ),
+        "bigrec" => bigrec(Path::new(arg(2)?), arg(3)?.parse()?, arg(4)?.parse()?),
+        "sbackup" => sbackup(
+            Path::new(arg(2)?),
+            arg(3)?,
+            Path::new(arg(4)?),
+            arg(5)?,
+            a.get(6).map_or(Ok(1024 * 1024), |s| s.parse())?,
+        ),
+        "sbackup2" => sbackup_twice(
+            Path::new(arg(2)?),
+            arg(3)?,
+            arg(4)?,
+            a.get(5).map_or(Ok(1024 * 1024), |s| s.parse())?,
+        ),
+        "sverify" => sverify(Path::new(arg(2)?), arg(3)?),
+        "srestore" => srestore(
+            Path::new(arg(2)?),
+            Path::new(arg(3)?),
+            arg(4)?,
+            arg(5)?,
+            a.get(6).map_or(Ok(32), |s| s.parse())?,
+        ),
+        "scancel" => scancel(Path::new(arg(2)?), arg(3)?),
         other => Err(format!("unknown phase {other}").into()),
     }
 }

@@ -160,6 +160,19 @@ impl BackupJob {
         self.progress
     }
 
+    /// Whether the job was cancelled or its database closed.
+    pub(crate) fn interrupted(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst) || self.db_closed.load(Ordering::SeqCst)
+    }
+
+    /// The storage schema version recorded in the job's snapshot (0 when
+    /// the database has no version record).
+    pub(crate) fn schema_version(&self) -> Result<u32, TalaDbError> {
+        let guard = lock(&self.txn);
+        let txn = guard.as_deref().ok_or_else(cancelled_error)?;
+        crate::migration::read_version(txn)
+    }
+
     /// Whether the job still holds its read transaction.
     pub fn holds_transaction(&self) -> bool {
         lock(&self.txn).is_some()
