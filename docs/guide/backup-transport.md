@@ -89,7 +89,7 @@ import { createNodeHttpFetch } from 'taladb/backup/node'
 const transport = createPresignedHttpTransport({ /* callbacks */, fetch: createNodeHttpFetch() })
 ```
 
-Write downloads to disk with `stream.pipeline(Readable.fromWeb(download.body), fs.createWriteStream(path))`. Avoid `Writable.toWeb(...)`: its queue counts chunks, not bytes, and it buffered most of a 1 GiB download when the disk was slower than the network. Browsers need none of this. A `Blob` upload and an OPFS `createWritable()` download stay flat at 1 GiB in Chromium, Firefox and WebKit.
+Write downloads to disk with `stream.pipeline(Readable.fromWeb(download.body), fs.createWriteStream(path))`. Avoid `Writable.toWeb(...)`: its queue counts chunks, not bytes, and it buffered most of a 1 GiB download when the disk was slower than the network. Browsers need none of this, with one caveat. In Chromium, a `Blob` upload and an OPFS `createWritable()` download both stayed flat at 1 GiB. In Firefox, uploads stayed flat, but a 1 GiB download into OPFS raised the browser's memory by roughly 0.7 to 1.3 GiB while it ran. A plain `fetch()` piped into the same file did the same without TalaDB involved, so it comes from Firefox's own fetch-to-file path. WebKit's memory was not measured. If large Firefox downloads matter to you, test them on your target devices.
 
 ## Browser CORS
 
