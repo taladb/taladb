@@ -104,6 +104,10 @@ backup-internals = ["backup"]
 name = "backup_memory"
 required-features = ["backup-internals"]
 
+[[example]]
+name = "backup_portability"
+required-features = ["backup"]
+
 [[bench]]
 name = "engine"
 harness = false

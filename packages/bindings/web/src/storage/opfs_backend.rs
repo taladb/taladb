@@ -212,6 +212,23 @@ impl OpfsBackend {
     }
 }
 
+impl OpfsBackend {
+    /// Write `data` at `offset`, checking the count the handle reports, for
+    /// sequential output files such as a backup artifact (v0.14.0 M4-A).
+    #[cfg(feature = "backup")]
+    pub(crate) fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), io::Error> {
+        self.js_write(offset, data)
+    }
+
+    /// Flush the handle: make what was written durable.
+    #[cfg(feature = "backup")]
+    pub(crate) fn flush_handle(&self) -> Result<(), io::Error> {
+        self.handle
+            .flush()
+            .map_err(|e| io_err(&format!("opfs flush: {e:?}")))
+    }
+}
+
 // Runs under node: the handle is a plain JS object with `read`/`write`, which is
 // all `from_handle` resolves. No OPFS is involved.
 #[cfg(all(test, target_arch = "wasm32"))]

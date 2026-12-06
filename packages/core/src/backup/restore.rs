@@ -414,6 +414,9 @@ fn encrypted(
 // ---------------------------------------------------------------------------
 
 /// Points where a test can make a restore fail, or simulate a crash.
+// The staging, link and salt points belong to native file publication, which
+// wasm32 does not compile; they are never constructed there.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultPoint {
     CreateStaging,

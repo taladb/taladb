@@ -1183,6 +1183,46 @@ impl SecureRestoreJob {
         Self::new(Destination::Backend(backend), key, options)
     }
 
+    /// Restore into `raw`, a fresh and empty backend that the caller created
+    /// for this restore alone (the browser's private OPFS staging file).
+    ///
+    /// With [`RestoreOptions::destination_passphrase`] set, the database is
+    /// encrypted under it with `salt`. The caller generates that salt freshly
+    /// and stores it beside the staging file, and never takes it from the
+    /// source or an existing database. Without a passphrase, `salt` must be
+    /// `None`. Anything else is refused before work starts. The source's
+    /// encryption policy then applies as for [`into_backend`](Self::into_backend).
+    pub fn into_fresh_backend(
+        raw: Box<dyn StorageBackend>,
+        salt: Option<[u8; 16]>,
+        key: BackupKey<'_>,
+        options: &SecureRestoreOptions,
+    ) -> Result<Self, TalaDbError> {
+        super::load::require_empty(raw.as_ref())?;
+        let backend: Box<dyn StorageBackend> = match (&options.restore.destination_passphrase, salt)
+        {
+            (Some(p), _) if p.is_empty() => {
+                return Err(TalaDbError::Config(
+                    "encryption passphrase must not be empty".into(),
+                ));
+            }
+            (Some(p), Some(salt)) => {
+                let key =
+                    crate::crypto::derive_key(p, &salt, crate::crypto::MIN_PBKDF2_ITERATIONS)?;
+                Box::new(crate::crypto::EncryptedBackend::new(Arc::from(raw), key))
+            }
+            (None, None) => raw,
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(TalaDbError::Config(
+                    "an encrypted restore destination needs a fresh salt, and a \
+                         plaintext one must have none"
+                        .into(),
+                ));
+            }
+        };
+        Self::into_backend(backend, key, options)
+    }
+
     /// Cancels from any thread. Before staging exists the next step fails;
     /// after, staging is released at once (see [`CancelToken`]).
     pub fn cancel_token(&self) -> CancelToken {

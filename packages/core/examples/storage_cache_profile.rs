@@ -142,11 +142,10 @@ fn reads(path: &Path, cache: Option<usize>, iters: usize) -> R<()> {
         mode: VectorSearchMode::Ann,
         ..Default::default()
     };
+    // A flat index refuses ANN mode outright: that also means "not HNSW".
     let hnsw = docs
-        .search_vectors("emb", &queries[0], 10, None, &probe)?
-        .execution
-        .path
-        == "hnsw";
+        .search_vectors("emb", &queries[0], 10, None, &probe)
+        .is_ok_and(|r| r.execution.path == "hnsw");
     let mut cases = vec![
         json_case(
             "find_indexed_eq",

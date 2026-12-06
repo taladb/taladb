@@ -674,5 +674,12 @@ export interface TalaDB {
    * webhook is disabled.
    */
   flushWebhook?(timeoutMs?: number): Promise<boolean>;
+  /**
+   * Create an encrypted, authenticated backup (`.tdbk`) of this database.
+   * Browser (OPFS) only in this release; elsewhere it rejects with a clear
+   * error and does nothing. The database stays usable during the backup, and
+   * the backup reflects the moment it started. PROVISIONAL (v0.14.0).
+   */
+  backup?(options: import('./browser-backup').BackupOptions): Promise<import('./browser-backup').BackupArtifact>;
   close(): Promise<void>;
 }

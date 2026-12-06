@@ -1,6 +1,12 @@
+// Encrypted backup, verification and restore (v0.14.0 M4-A). OPFS only:
+// every job reads or writes through a sync access handle.
+#[cfg(all(target_arch = "wasm32", feature = "backup"))]
+mod backup;
 mod storage;
 mod worker_db;
 
+#[cfg(all(target_arch = "wasm32", feature = "backup"))]
+pub use backup::{BackupJob, RestoreJob, VerifyJob, inspect_backup_header};
 pub use worker_db::WorkerDB;
 
 use std::sync::Arc;

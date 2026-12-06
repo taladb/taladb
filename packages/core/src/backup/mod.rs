@@ -67,7 +67,7 @@ use crate::error::TalaDbError;
 // The option and progress types that the authenticated jobs' signatures use.
 pub use load::BatchLimits;
 pub use reader::TdbsLimits;
-pub use restore::{RestoreOptions, RestoreProgress, Restored};
+pub use restore::{DEFAULT_STAGING_CACHE_BYTES, RestoreOptions, RestoreProgress, Restored};
 pub use writer::BackupProgress;
 // The plaintext jobs and the raw TDBS parser: internal builds only.
 #[cfg(any(test, feature = "backup-internals"))]

@@ -264,6 +264,23 @@ impl WorkerDB {
         Ok(Self { db })
     }
 
+    /// Begin an encrypted backup of this database into `out`, the sync
+    /// handle of a new, empty file (v0.14.0 M4-A). Pass exactly one of
+    /// `passphrase` and `raw_key` (32 bytes); `iterations` is the PBKDF2 cost
+    /// for a passphrase (600,000 to 2,000,000). The snapshot is taken after
+    /// key derivation; step the returned job until it reports `finished`.
+    #[cfg(all(target_arch = "wasm32", feature = "backup"))]
+    #[wasm_bindgen(js_name = beginBackup)]
+    pub fn begin_backup(
+        &self,
+        out: FileSystemSyncAccessHandle,
+        passphrase: Option<String>,
+        raw_key: Option<Vec<u8>>,
+        iterations: Option<u32>,
+    ) -> Result<crate::backup::BackupJob, JsValue> {
+        crate::backup::begin_backup(&self.db, out, passphrase, raw_key, iterations)
+    }
+
     // ------------------------------------------------------------------
     // Internal helpers
     // ------------------------------------------------------------------

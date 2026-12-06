@@ -5,7 +5,8 @@
 // that yields /taladb/@taladb/web/pkg/... relative to the served client module,
 // so any path containing `@taladb/web/{pkg,worker}/` is routed to the workspace.
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 
 const HERE = new URL('.', import.meta.url).pathname;
@@ -29,6 +30,8 @@ let seq = 0;
 /** Webhook receiver behaviour, driven by /ctl/mode. */
 let mode = { status: 200, failFirst: 0, delayMs: 0 };
 let failCount = 0;
+/** Phase 10 object store: key -> bytes. */
+const objects = new Map();
 
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
@@ -86,6 +89,75 @@ const server = createServer(async (req, res) => {
     mode = { status: 200, failFirst: 0, delayMs: 0, ...body };
     failCount = 0;
     return json(res, 200, mode);
+  }
+
+  // --- backup e2e (phase 10) -------------------------------------------------
+  // A minimal object store with S3's conditional create, for the transport
+  // round trip: PUT honours `If-None-Match: *` (412 if the key exists), GET
+  // returns the bytes with Content-Length. Same origin, so no CORS.
+  if (path.startsWith('/objects/')) {
+    const key = decodeURIComponent(path.slice('/objects/'.length));
+    if (req.method === 'PUT') {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      if (req.headers['if-none-match'] === '*' && objects.has(key)) return json(res, 412, { error: 'exists' });
+      const bytes = Buffer.concat(chunks);
+      objects.set(key, bytes);
+      res.writeHead(200);
+      return res.end();
+    }
+    if (req.method === 'GET') {
+      const bytes = objects.get(key);
+      if (!bytes) return json(res, 404, { error: 'missing' });
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': bytes.length });
+      return res.end(bytes);
+    }
+  }
+  if (path === '/ctl/objects') {
+    return json(res, 200, [...objects].map(([key, b]) => ({ key, size: b.length, sha256: createHash('sha256').update(b).digest('hex') })));
+  }
+  // Native fixtures in, browser artifacts out (cross-platform portability).
+  if (path.startsWith('/fixtures/') && process.env.E2E_FIXTURES) {
+    const name = path.slice('/fixtures/'.length);
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) return json(res, 400, { error: 'name' });
+    if (req.method === 'POST') {
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      await mkdir(process.env.E2E_FIXTURES, { recursive: true });
+      await writeFile(join(process.env.E2E_FIXTURES, name), Buffer.concat(chunks));
+      return json(res, 200, { ok: true });
+    }
+    try {
+      const buf = await readFile(join(process.env.E2E_FIXTURES, name));
+      res.writeHead(200, { 'content-type': 'application/octet-stream', 'cross-origin-resource-policy': 'same-origin' });
+      return res.end(buf);
+    } catch {
+      return json(res, 404, { error: 'missing' });
+    }
+  }
+  // Fault injection for phase 10: the production worker, unchanged, with a
+  // test prelude in front (`?fault=…`) and/or the restore's generated name
+  // pinned (`?forceName=…`) to force a collision. Served only to tests.
+  if (path.endsWith('@taladb/web/worker/taladb.worker.js') && (url.searchParams.has('fault') || url.searchParams.has('forceName'))) {
+    let src = await readFile(join(REPO, 'packages/bindings/web/worker/taladb.worker.js'), 'utf8');
+    const forced = url.searchParams.get('forceName');
+    if (forced) {
+      if (!/^[a-z0-9-]+$/.test(forced)) return json(res, 400, { error: 'forceName' });
+      const line = 'const name = `restored-${randomToken()}`;';
+      if (!src.includes(line)) return json(res, 500, { error: 'worker changed: forced-name hook not found' });
+      src = src.replace(line, `const name = ${JSON.stringify(forced)};`);
+    }
+    const prelude = (await readFile(join(HERE, 'fault-prelude.js'), 'utf8')).replace('__FAULT__', JSON.stringify(url.searchParams.get('fault') ?? ''));
+    const importEnd = src.indexOf('\n', src.indexOf("import { adaptiveConfigJson }"));
+    src = src.slice(0, importEnd + 1) + prelude + src.slice(importEnd + 1);
+    res.writeHead(200, {
+      'content-type': MIME['.js'],
+      'cross-origin-opener-policy': 'same-origin',
+      'cross-origin-embedder-policy': 'require-corp',
+      'cross-origin-resource-policy': 'same-origin',
+      'cache-control': 'no-store',
+    });
+    return res.end(src);
   }
 
   // --- static ---------------------------------------------------------------

@@ -1,4 +1,31 @@
 import { createVectorClient, vectorIndexRequest } from './vector-client';
+import {
+  runBackup,
+  runInspect,
+  runRestore,
+  runVerify,
+  unsupportedBackup,
+  type BackupHeaderInfo,
+  type BackupSource,
+  type RestoreBackupOptions,
+  type RestoredBackup,
+  type ToolWorker,
+  type VerifiedBackup,
+  type VerifyBackupOptions,
+} from './browser-backup';
+export type {
+  BackupArtifact,
+  BackupHeaderInfo,
+  BackupKeyOptions,
+  BackupManifestInfo,
+  BackupOptions,
+  BackupProgress,
+  BackupSource,
+  RestoreBackupOptions,
+  RestoredBackup,
+  VerifiedBackup,
+  VerifyBackupOptions,
+} from './browser-backup';
 export { createVectorClient } from './vector-client';
 export type { MemoryPressure, VectorCacheStats, VectorClient, VectorQuantization, VectorGraphOptions, VectorQueryOptions, VectorRebuildOptions, VectorBuildProgress, VectorIndexStatus, VectorQueryResult, VectorRecall } from './vector-client';
 import type {
@@ -582,12 +609,17 @@ class WorkerProxy {
     this.port.start?.();
   }
 
-  send<T = unknown>(op: string, args: Record<string, unknown> = {}): Promise<T> {
+  send<T = unknown>(op: string, args: Record<string, unknown> = {}, transfer: Transferable[] = []): Promise<T> {
     if (this.dead) return Promise.reject(this.dead);
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this.port.postMessage({ id, op, ...args });
+      try {
+        this.port.postMessage({ id, op, ...args }, transfer);
+      } catch (e) {
+        this.pending.delete(id);
+        reject(e);
+      }
     });
   }
 
@@ -721,6 +753,7 @@ async function createInMemoryBrowserDB(
     collection: <T extends Document>(name: string, opts?: CollectionOptions<T>) => wrapCollection<T>(name, opts),
     compact: async () => {},
     close: async () => {},
+    backup: async () => { throw unsupportedBackup(); },
     // Each tab holds its own isolated in-memory database and forwards nothing,
     // so every tab is authoritative for the only data it can see. Two tabs both
     // reporting `true` is correct here — they share no state to duplicate.
@@ -1028,6 +1061,9 @@ async function createBrowserDB(
     flush: async () => { await proxy.send<void>('flush'); },
     isPrimary: () => proxy.send<boolean>('isPrimary'),
     storageInfo: () => proxy.send<Awaited<ReturnType<NonNullable<TalaDB['storageInfo']>>>>('capabilities'),
+    // Runs in the storage owner's worker (any tab may start it), one bounded
+    // step per queue turn, so reads and writes interleave with it.
+    backup: (options: Parameters<NonNullable<TalaDB['backup']>>[0]) => runBackup(proxy, options),
     close: async () => {
       channel?.close();
       try {
@@ -1171,6 +1207,7 @@ async function createNodeDB(
     flush: db.flush ? async () => { db.flush(); } : undefined,
     // One process owns the file — there is no other tab to defer to.
     isPrimary: async () => true,
+    backup: async () => { throw unsupportedBackup(); },
     listCollectionNames: async () => db.listCollectionNames(),
   };
   if (migrations?.length) {
@@ -1348,6 +1385,7 @@ async function createNativeDB(
         : undefined,
     // One process owns the file — there is no other tab to defer to.
     isPrimary: async () => true,
+    backup: async () => { throw unsupportedBackup(); },
   };
   if (migrations?.length) {
     // Feature-detected: the JSI HostObject exposes these once the native glue
@@ -1485,6 +1523,63 @@ export interface OpenDBOptions {
    * JSON to `TalaDBModule.initialize`.
    */
   durability?: DurabilityConfig;
+}
+
+// ============================================================
+// Backup tools: verify, inspect, restore (browser, v0.14.0 M4-A)
+// ============================================================
+
+/** A fresh worker for one backup tool job; terminated when the job ends. */
+function spawnToolWorker(): ToolWorker {
+  const workerUrl = new URL('@taladb/web/worker/taladb.worker.js', import.meta.url);
+  const worker = new Worker(workerUrl, { type: 'module', name: 'taladb-backup' });
+  const proxy = new WorkerProxy(worker);
+  worker.onerror = (e: ErrorEvent) => {
+    proxy.abort(new Error(`taladb backup worker error: ${e.message ?? 'unknown'}`));
+  };
+  return {
+    port: proxy,
+    terminate: () => {
+      worker.terminate();
+      proxy.abort(new Error('taladb backup worker closed'));
+    },
+  };
+}
+
+function requireBrowserBackup(): void {
+  if (detectPlatform() !== 'browser' || typeof Worker === 'undefined') throw unsupportedBackup();
+}
+
+/**
+ * Restore an encrypted backup (`.tdbk`) into a **new** database whose name is
+ * generated for it, and return that name. Never writes to, replaces or merges
+ * into an existing database, including the one the backup came from. Open the
+ * result with `openDB(restored.name, { passphrase })` when the application
+ * decides to. PROVISIONAL (v0.14.0).
+ *
+ * @example
+ * const restored = await restoreBackup(file, { passphrase, destination: { passphrase: dbPass } });
+ * const db = await openDB(restored.name, { passphrase: dbPass });
+ */
+export async function restoreBackup(source: BackupSource, options: RestoreBackupOptions): Promise<RestoredBackup> {
+  requireBrowserBackup();
+  return runRestore(spawnToolWorker, source, options);
+}
+
+/**
+ * Authenticate an artifact completely and check its structure, writing
+ * nothing. Does not prove every document is semantically valid; restore
+ * keeps the engine's own checks. PROVISIONAL (v0.14.0).
+ */
+export async function verifyBackup(source: BackupSource, options: VerifyBackupOptions): Promise<VerifiedBackup> {
+  requireBrowserBackup();
+  return runVerify(spawnToolWorker, source, options);
+}
+
+/** Read an artifact's header only. Unauthenticated; use `verifyBackup` to rely on anything. */
+export async function inspectBackup(source: BackupSource): Promise<BackupHeaderInfo> {
+  requireBrowserBackup();
+  return runInspect(spawnToolWorker, source);
 }
 
 /**

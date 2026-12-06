@@ -260,7 +260,10 @@ async function executeOwnedOpen(op, args) {
     maxSnapshotBytes: backend === 'indexeddb' ? MAX_SNAPSHOT_BYTES : null, storageError,
     hnsw: true, owner: true };
   if (op === 'flush') { db.flush(); await flushSnapshot(); return null; }
+  if (op === 'backupCancel') return cancelBackup(args.jobId);
+  if (op === 'backupStep') return stepBackup(args);
   if (storageError && immediate) throw new Error(`TalaDB persistence failed; reopen the database: ${storageError}`);
+  if (op === 'backupBegin') return beginBackup(args);
   if (JSON.stringify(args).length > MAX_REQUEST_BYTES) throw new Error('TalaDB request exceeds 32 MiB; split the batch');
   const result = executeOp(op, args);
   if (mutations.has(op) || (op === 'vectorCommand' && ['create', 'beginBuild', 'stepBuild', 'cancelBuild'].includes(JSON.parse(args.requestJson).op))) {
@@ -313,6 +316,10 @@ async function openOwner(passphrase, { reopen = false } = {}) {
   if (reopen) setTimeout(announce, 0); else announce();
 }
 function closeStorage() {
+  // A backup job holds a read transaction on this database: end every job
+  // first. Nothing is replayed after a reopen; a caller stepping an ended job
+  // is told to start again.
+  abandonBackups();
   // Rust must drop its database while the OPFS handle is still usable.
   db?.free(); db = null;
   syncHandle?.close(); syncHandle = null;
@@ -388,7 +395,11 @@ async function init(args) {
   return null;
 }
 async function dispatch(op, args) {
-  if (op === 'init') return init(args);
+  if (TOOL_OPS.has(op)) return runTool(op, args);
+  if (op === 'init') {
+    if (toolMode) throw new Error('This TalaDB worker runs backup tools; open the database in a new worker');
+    return init(args);
+  }
   if (closed || activeDbName === null) throw new Error('TalaDB database is closed or not initialized');
   if (op === 'isPrimary') return owner;
   if (op === 'close') {
@@ -413,6 +424,305 @@ self.onmessage = ({ data }) => {
     error => self.postMessage({ id, error: String(error.message ?? error) }),
   );
 };
+// ---------------------------------------------------------------------------
+// Backup, verification and restore (v0.14.0 M4-A)
+//
+// Every artifact byte is produced and checked by the WASM core; this code only
+// moves bytes, holds locks, and creates, publishes and removes files that the
+// job itself created. Nothing here deletes by name pattern or age.
+// ---------------------------------------------------------------------------
+
+const BACKUP_DIR = '.taladb-backups';
+const RESTORE_DIR = '.taladb-restore';
+const BACKUP_IDLE_MS = 60_000;
+const MAX_JOBS = 4;
+const TOOL_OPS = new Set(['inspectBackup', 'verifyBegin', 'verifyPush', 'verifyFinish', 'verifyCancel',
+  'restoreBegin', 'restorePush', 'restoreFinish', 'restoreCancel']);
+const backupJobs = new Map();
+let backupSweep = null;
+let toolMode = false;
+
+const CROCKFORD = '0123456789abcdefghjkmnpqrstvwxyz';
+// 128 bits from the CSPRNG as 26 Crockford base32 characters.
+function randomToken() {
+  const bytes = new Uint8Array(17);
+  self.crypto.getRandomValues(bytes.subarray(0, 16));
+  let out = '', acc = 0, bits = 0;
+  for (const b of bytes) {
+    acc = (acc << 8) | b; bits += 8;
+    while (bits >= 5 && out.length < 26) { bits -= 5; out += CROCKFORD[(acc >> bits) & 31]; }
+    acc &= (1 << bits) - 1;
+  }
+  return out;
+}
+// True only when no file or directory of this name exists.
+async function absent(dir, name) {
+  try { await dir.getFileHandle(name); return false; }
+  catch (e) {
+    if (e?.name === 'TypeMismatchError') return false; // a directory holds the name
+    if (e?.name !== 'NotFoundError') throw e;
+    return true;
+  }
+}
+function unsupported(what) {
+  return new Error(`TalaDB ${what} is not supported here: it needs OPFS (FileSystemSyncAccessHandle) in a browser build with backup support. Nothing was written, and no less secure fallback is used.`);
+}
+
+// --- Backup (owner) --------------------------------------------------------
+
+async function beginBackup(args) {
+  if (backend !== 'opfs' || !syncHandle) throw unsupported('backup of this database (the IndexedDB fallback has no backup in this release)');
+  if (typeof db.beginBackup !== 'function') throw unsupported('backup');
+  if (backupJobs.size >= MAX_JOBS) throw new Error(`TalaDB runs at most ${MAX_JOBS} backups at once per database`);
+  const root = await navigator.storage.getDirectory();
+  const dir = await root.getDirectoryHandle(BACKUP_DIR, { create: true });
+  const token = randomToken();
+  const partial = `${token}.tdbk.partial`, name = `${token}.tdbk`;
+  if (!(await absent(dir, partial)) || !(await absent(dir, name))) throw new Error('TalaDB backup name collision; nothing was written');
+  const file = await dir.getFileHandle(partial, { create: true });
+  const handle = await file.createSyncAccessHandle();
+  let job;
+  try {
+    // Synchronous: derives the key (PBKDF2 for a passphrase), then takes the
+    // snapshot. The key is not kept here.
+    job = db.beginBackup(handle, args.passphrase ?? null, args.rawKey ?? null, args.iterations ?? null);
+  } catch (e) {
+    handle.close();
+    await dir.removeEntry(partial).catch(() => {});
+    throw e;
+  }
+  const jobId = randomToken();
+  backupJobs.set(jobId, { job, handle, file, dir, partial, name, epoch, touched: Date.now() });
+  backupSweep ??= setInterval(sweepBackups, 5_000);
+  return { jobId, backupId: job.backupId() };
+}
+
+function liveBackup(jobId) {
+  const j = backupJobs.get(jobId);
+  // A job belongs to the owner that began it, at that epoch. After a takeover
+  // or a reopen its id means nothing: refuse it, never resume it.
+  if (!j || j.epoch !== epoch) throw new Error('TalaDB backup job is unknown or has ended (the storage owner may have changed); start a new backup');
+  return j;
+}
+
+async function stepBackup(args) {
+  const j = liveBackup(args.jobId);
+  j.touched = Date.now();
+  let r;
+  try {
+    r = JSON.parse(j.job.step(args.maxBytes ?? 0));
+  } catch (e) {
+    await discardBackup(args.jobId);
+    throw e;
+  }
+  if (r.state !== 'finished') return r;
+  // Finished: the core wrote the final chunk and flushed the handle (RB-M2-04).
+  // Only now does the artifact get its final name.
+  backupJobs.delete(args.jobId);
+  j.job.free();
+  try {
+    j.handle.close();
+    if (!(await absent(j.dir, j.name))) throw new Error('TalaDB backup name collision');
+    await j.file.move(j.dir, j.name);
+  } catch (e) {
+    await j.dir.removeEntry(j.partial).catch(() => {});
+    throw new Error(`TalaDB backup could not be completed; no artifact was produced: ${e.message ?? e}`);
+  }
+  stopSweepIfIdle();
+  return { ...r, name: j.name, directory: BACKUP_DIR };
+}
+
+// Cancel a job and remove its own partial file. Idempotent.
+async function discardBackup(jobId) {
+  const j = backupJobs.get(jobId);
+  if (!j) return false;
+  backupJobs.delete(jobId);
+  try { j.job.cancel(); j.job.free(); } catch {}
+  try { j.handle.close(); } catch {}
+  await j.dir.removeEntry(j.partial).catch(() => {});
+  stopSweepIfIdle();
+  return true;
+}
+async function cancelBackup(jobId) { return { cancelled: await discardBackup(jobId) }; }
+
+// The database is closing or reopening: end every job before it is freed.
+// Partial files are removed afterwards (they belong to these jobs).
+function abandonBackups() {
+  for (const jobId of [...backupJobs.keys()]) void discardBackup(jobId);
+}
+function sweepBackups() {
+  const now = Date.now();
+  for (const [jobId, j] of backupJobs) {
+    // An abandoned job (its tab closed, its caller stopped stepping) must not
+    // hold a read transaction indefinitely.
+    if (now - j.touched > BACKUP_IDLE_MS) enqueue(() => discardBackup(jobId)).catch(() => {});
+  }
+}
+function stopSweepIfIdle() {
+  if (backupJobs.size === 0 && backupSweep !== null) { clearInterval(backupSweep); backupSweep = null; }
+}
+
+// --- Tools: verify, inspect, restore (a worker of their own) ----------------
+
+const tools = new Map();
+async function runTool(op, args) {
+  if (activeDbName !== null) throw new Error('Backup tools run in their own TalaDB worker, not a database worker');
+  toolMode = true;
+  if (op === 'inspectBackup') {
+    const wasm = await loadWasm();
+    if (!wasm.inspectBackupHeader) throw unsupported('backup inspection');
+    return JSON.parse(wasm.inspectBackupHeader(new Uint8Array(args.header)));
+  }
+  if (op === 'verifyBegin') return verifyBegin(args);
+  if (op === 'restoreBegin') return restoreBegin(args);
+  const t = tools.get(args.jobId);
+  if (!t) throw new Error('TalaDB backup tool job is unknown or has ended');
+  t.touched = Date.now();
+  if (op === 'verifyPush' || op === 'restorePush') {
+    try { return { accepted: t.job.push(new Uint8Array(args.chunk)) ?? null }; }
+    catch (e) { await t.dispose(); throw e; }
+  }
+  if (op === 'verifyFinish') {
+    try { return JSON.parse(t.job.finish()); } finally { await t.dispose(); }
+  }
+  if (op === 'restoreFinish') return restoreFinish(t);
+  if (op === 'verifyCancel' || op === 'restoreCancel') { await t.dispose(); return { cancelled: true }; }
+  throw new Error(`Unknown TalaDB backup tool operation: ${op}`);
+}
+
+async function verifyBegin(args) {
+  const wasm = await loadWasm();
+  if (!wasm.VerifyJob) throw unsupported('backup verification');
+  if (tools.size >= MAX_JOBS) throw new Error('Too many TalaDB backup tool jobs in this worker');
+  const job = new wasm.VerifyJob(args.passphrase ?? null, args.rawKey ?? null, args.maxIterations ?? null, args.maxBytes ?? null);
+  const jobId = randomToken();
+  tools.set(jobId, { job, touched: Date.now(), async dispose() { tools.delete(jobId); try { job.cancel(); job.free(); } catch {} } });
+  return { jobId };
+}
+
+// Hold the cooperative Web Lock that every TalaDB worker since v0.11.0 takes
+// before it opens or creates `taladb_<name>.redb`. Resolves to its release
+// function, or null when another context holds it.
+function holdLock(name) {
+  return new Promise((resolve, reject) => {
+    navigator.locks.request(name, { ifAvailable: true }, lock => {
+      if (!lock) { resolve(null); return undefined; }
+      return new Promise(release => resolve(release));
+    }).catch(reject);
+  });
+}
+
+async function writeNewFile(dir, name, bytes) {
+  const fh = await dir.getFileHandle(name, { create: true });
+  const h = await fh.createSyncAccessHandle();
+  try {
+    if (h.getSize() !== 0) throw new Error('TalaDB restore staging is not empty');
+    if (h.write(bytes, { at: 0 }) !== bytes.byteLength) throw new Error('Incomplete TalaDB restore write');
+    h.flush();
+  } finally { h.close(); }
+  return fh;
+}
+
+// Restore lifecycle: V014_M4A_RESTORE_SAFETY_REPORT.md §1.2. A new, generated
+// database name only; never an existing or caller-chosen one.
+async function restoreBegin(args) {
+  if (!navigator.storage?.getDirectory || !navigator.locks?.request) throw unsupported('restore');
+  const wasm = await loadWasm();
+  if (!wasm.RestoreJob) throw unsupported('restore');
+  if (tools.size >= MAX_JOBS) throw new Error('Too many TalaDB backup tool jobs in this worker');
+  const destinationPassphrase = args.destinationPassphrase ?? null;
+  if (destinationPassphrase !== null && (typeof destinationPassphrase !== 'string' || destinationPassphrase.length === 0)) {
+    throw new Error('TalaDB destination passphrase must be a nonempty string');
+  }
+  // 1. Identity.
+  const name = `restored-${randomToken()}`;
+  const dbFile = `taladb_${name}.redb`, saltFile = `${dbFile}.salt`;
+  const root = await navigator.storage.getDirectory();
+  // 2. Lock, then both root names must be free. Refuse, never retry onto them.
+  const release = await holdLock(`taladb:${dbFile}`);
+  if (!release) throw new Error('TalaDB restore refused: the generated database name is in use; nothing was written');
+  let stagingRoot = null, jobDir = null, handle = null, job = null;
+  const token = randomToken();
+  const removeStaging = async () => {
+    try { job?.cancel(); job?.free(); } catch {}
+    job = null;
+    try { handle?.close(); } catch {}
+    handle = null;
+    if (jobDir) await stagingRoot.removeEntry(token, { recursive: true }).catch(() => {});
+    jobDir = null;
+  };
+  try {
+    if (!(await absent(root, dbFile)) || !(await absent(root, saltFile))) {
+      throw new Error('TalaDB restore refused: the generated database name already exists; nothing was touched');
+    }
+    // 3. Private staging: no openDB name of any version reaches a subdirectory.
+    stagingRoot = await root.getDirectoryHandle(RESTORE_DIR, { create: true });
+    if (!(await absent(stagingRoot, token))) throw new Error('TalaDB restore staging collision');
+    jobDir = await stagingRoot.getDirectoryHandle(token, { create: true });
+    // A fresh salt, written and flushed before the first database write.
+    let salt = null, saltHandle = null;
+    if (destinationPassphrase !== null) {
+      salt = new Uint8Array(16);
+      self.crypto.getRandomValues(salt);
+      saltHandle = await writeNewFile(jobDir, 'db.redb.salt', salt);
+    }
+    const dbHandle = await jobDir.getFileHandle('db.redb', { create: true });
+    handle = await dbHandle.createSyncAccessHandle();
+    // 4. The core authenticates and loads; this throws on a bad key or
+    // header before anything but the empty staging exists.
+    job = new wasm.RestoreJob(handle, salt, destinationPassphrase, args.passphrase ?? null, args.rawKey ?? null,
+      args.allowPlaintextDestination === true, args.maxIterations ?? null, args.maxBytes ?? null);
+    const jobId = randomToken();
+    const t = {
+      job, touched: Date.now(),
+      async dispose() { tools.delete(jobId); await removeStaging(); release(); },
+      async publish() {
+        // 5. Validate (authenticate the final chunk, trailer, versions,
+        // structure), migrate, flush; 6. close staging.
+        const result = JSON.parse(job.finish());
+        job.free(); job = null;
+        handle.close(); handle = null;
+        // 7. Publish under the same lock: check again, database first, then salt.
+        if (!(await absent(root, dbFile)) || !(await absent(root, saltFile))) {
+          throw new Error('TalaDB restore refused: the generated database name appeared during restore; nothing was replaced');
+        }
+        try {
+          await dbHandle.move(root, dbFile);
+        } catch (e) {
+          if (await absent(root, dbFile)) throw e;
+          // Ambiguous: keep everything for manual recovery.
+          jobDir = null;
+          throw new Error(`TalaDB restore publication failed; staging was kept in ${RESTORE_DIR}/${token}: ${e.message ?? e}`);
+        }
+        if (saltHandle) {
+          try {
+            await saltHandle.move(root, saltFile);
+          } catch (e) {
+            // This job created that root entry a moment ago, under the lock.
+            await root.removeEntry(dbFile).catch(() => {});
+            throw e;
+          }
+        }
+        await stagingRoot.removeEntry(token, { recursive: true }).catch(() => {});
+        jobDir = null;
+        // 8. Only now is the identity returned.
+        return { name, destinationEncrypted: saltHandle !== null, ...result };
+      },
+    };
+    tools.set(jobId, t);
+    return { jobId };
+  } catch (e) {
+    await removeStaging();
+    release();
+    throw e;
+  }
+}
+
+async function restoreFinish(t) {
+  try { return await t.publish(); }
+  finally { await t.dispose(); }
+}
+
 function executeOp(op, args) {
   switch (op) {
     case 'insert': {
