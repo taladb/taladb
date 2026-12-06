@@ -4,6 +4,7 @@
 // automation library drives, such as Safari. Results must be JSON.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { request } from 'node:http';
 import { ORIGIN } from './lib.mjs';
 
 let tabs = 0;
@@ -14,12 +15,23 @@ export function bridgeBrowser({ app = 'Safari' } = {}) {
       // any local page could post to 127.0.0.1.
       const tab = `t${randomUUID()}-${++tabs}`;
       let seq = 0;
-      const post = async (path, body) => (await fetch(`${ORIGIN}/bridge/${path}?tab=${tab}`, { method: 'POST', body: JSON.stringify(body) })).json();
+      // node:http, not fetch: fetch gives up after 300 s without response
+      // headers, and one evaluation (many key derivations) can take longer.
+      const post = (path, body) => new Promise((resolve, reject) => {
+        const req = request(`${ORIGIN}/bridge/${path}?tab=${tab}`, { method: 'POST' }, (res) => {
+          let data = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => { data += c; });
+          res.on('end', () => { try { resolve(JSON.parse(data)); } catch (e) { reject(e); } });
+        });
+        req.on('error', reject);
+        req.end(JSON.stringify(body));
+      });
       const page = {
         on() {},
         async goto() {
           execFile('open', ['-a', app, `${ORIGIN}/bridge/page.html?tab=${tab}`]);
-          await fetch(`${ORIGIN}/bridge/wait-hello?tab=${tab}`);
+          await post('wait-hello', {});
         },
         async waitForFunction() {},
         async evaluate(fn, arg) {

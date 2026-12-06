@@ -255,6 +255,9 @@ const server = createServer(async (req, res) => {
   }
 });
 
+// A bridged evaluation can run longer than Node's default 300 s request timeout.
+if (process.env.E2E_BRIDGE) server.requestTimeout = 0;
+
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`e2e server on http://127.0.0.1:${server.address().port}`);
 });
