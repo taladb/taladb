@@ -8,7 +8,8 @@
 // - no signing, no cloud credentials, no account management, nothing stored;
 // - HTTPS only, unless a host is explicitly allowed for local testing;
 // - only the headers the backend returned (plus `If-None-Match: *` for a
-//   conditional create), no cookies, no referrer, no redirects followed;
+//   conditional create, which a backend header may not weaken), no cookies,
+//   no referrer, no redirects followed;
 // - URLs, query strings, header values and response bodies never reach an
 //   error message;
 // - bounded retries with backoff, a fresh URL per attempt, and an explicit
@@ -73,11 +74,15 @@ export interface PresignedHttpTransportOptions {
   stat?(key: string, context: { signal?: AbortSignal }): Promise<BackupObject | null>;
   /**
    * Send `If-None-Match: *` on uploads so the provider refuses to replace an
-   * existing object. Default `true`. Amazon S3, Cloudflare R2 and MinIO
-   * document support; others may ignore it or need their own header, which
-   * the backend can return in `headers` instead. In a browser, the bucket's
-   * CORS rules must allow the header. Turning this off means a retry may
-   * replace an object of the same key.
+   * existing object. Default `true`. MinIO is tested; Amazon S3 and
+   * Cloudflare R2 document support. A backend may send the header itself only
+   * with the value `*`: another `If-None-Match` value or an `If-Match` is
+   * refused before sending, since either could allow an overwrite. In a
+   * browser, the bucket's CORS rules must allow the header.
+   *
+   * `false` sends the backend's headers unchanged and no precondition of its
+   * own. That is weaker: a retry, or a reused key, may replace an existing
+   * object. Prefer object versioning or object lock on such a bucket.
    */
   conditionalCreate?: boolean;
   retry?: PresignedHttpRetryOptions;
@@ -101,10 +106,15 @@ const REFUSED_HEADERS = new Set(['cookie', 'cookie2', 'set-cookie', 'proxy-autho
 /** Statuses worth another attempt. */
 const RETRYABLE = new Set([408, 425, 429, 500, 502, 503, 504]);
 /**
- * Of those, the ones after which an upload may still have been stored
- * (a gateway can time out or fail after forwarding the whole request).
+ * Whether an upload answered with `status` may still have been stored. Any
+ * 5xx is ambiguous: a gateway or proxy can fail, time out or shed load
+ * (`503`) after forwarding the whole request to a store that kept it. A 4xx
+ * means the request was refused before it was processed, by HTTP's own
+ * definition; that is the one class taken as "not stored".
  */
-const MAYBE_STORED = new Set([500, 502, 504]);
+function maybeStoredAfter(status: number): boolean {
+  return status >= 500;
+}
 /** Bytes of an error body read to recognise an expired signature, then discarded. */
 const ERROR_PEEK_BYTES = 4096;
 
@@ -171,6 +181,7 @@ export function createPresignedHttpTransport(options: PresignedHttpTransportOpti
       let url: string;
       let headers: Record<string, string>;
       let opened: OpenedBody;
+      let stage: PreSendStage = 'getUploadUrl';
       try {
         if (signal?.aborted) throw fail('aborted', 'upload aborted', undefined, signal.reason);
         const req = await askBackend(
@@ -181,11 +192,12 @@ export function createPresignedHttpTransport(options: PresignedHttpTransportOpti
         );
         url = checkUrl(req.url, insecureHosts);
         headers = requestHeaders(req.headers, size);
-        if (conditional && !hasHeader(headers, 'if-none-match')) headers['If-None-Match'] = '*';
+        if (conditional) requireCreateOnly(headers);
         // Opened per attempt, so every attempt sends the artifact from byte 0.
+        stage = 'source';
         opened = await body.open();
       } catch (e) {
-        throw preSendFailure(e, maybeStored, attempt - 1);
+        throw preSendFailure(e, maybeStored, attempt - 1, stage);
       }
       let res: Response;
       // From here until a definite answer arrives, the object may be stored.
@@ -206,6 +218,7 @@ export function createPresignedHttpTransport(options: PresignedHttpTransportOpti
             new BackupTransportError('invalid-response', 'fetch refused to send the request'),
             before,
             attempt - 1,
+            'request',
           );
         }
         if (lengthMismatch(e)) {
@@ -216,6 +229,7 @@ export function createPresignedHttpTransport(options: PresignedHttpTransportOpti
             new TypeError(`source.stream() did not produce exactly source.size (${size}) bytes`),
             before,
             attempt,
+            'source',
           );
         }
         if (attempt >= attempts) throw fail('network', `upload failed after ${attempt} attempts: ${networkReason(e)}`);
@@ -271,7 +285,7 @@ export function createPresignedHttpTransport(options: PresignedHttpTransportOpti
         throw fail('too-large', 'the server refused the artifact as too large (413)', status);
       }
       await drain(res);
-      maybeStored = before || MAYBE_STORED.has(status);
+      maybeStored = before || maybeStoredAfter(status);
       if (!RETRYABLE.has(status)) throw fail('http', `upload refused (${status})`, status);
       if (attempt >= attempts) throw fail('http', `upload failed after ${attempt} attempts (last status ${status})`, status);
       await sleep(backoff(attempt, res), signal, () => fail('aborted', 'upload aborted while waiting to retry', undefined, signal?.reason));
@@ -538,6 +552,26 @@ function hasHeader(headers: Record<string, string>, lower: string): boolean {
   return Object.keys(headers).some((k) => k.toLowerCase() === lower);
 }
 
+/**
+ * Under a conditional create, the request must carry `If-None-Match: *` and
+ * nothing that weakens it. A backend may send the header itself, but only
+ * with the value `*`: any other `If-None-Match` (an entity tag) or an
+ * `If-Match` would let the provider replace an existing object, so such a
+ * request is refused before it is sent.
+ */
+function requireCreateOnly(headers: Record<string, string>): void {
+  for (const [k, v] of Object.entries(headers)) {
+    const name = k.toLowerCase();
+    if ((name === 'if-none-match' && v.trim() !== '*') || name === 'if-match') {
+      throw new BackupTransportError(
+        'invalid-response',
+        'the backend returned a precondition that allows overwriting; conditional create needs If-None-Match: * (or set conditionalCreate: false)',
+      );
+    }
+  }
+  if (!hasHeader(headers, 'if-none-match')) headers['If-None-Match'] = '*';
+}
+
 function checkUrl(raw: unknown, insecureHosts: Set<string>): string {
   if (typeof raw !== 'string') throw new BackupTransportError('invalid-url', 'the backend returned no URL');
   let u: URL;
@@ -719,6 +753,11 @@ function guardBody(
  * system error code such as ECONNRESET. Never the message, which may quote
  * the URL.
  */
+function errorName(e: unknown): string {
+  const name = e instanceof Error ? e.name : typeof e;
+  return /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : 'error';
+}
+
 function networkReason(e: unknown): string {
   const name = e instanceof Error ? e.name : 'error';
   const cause = (e as { cause?: { code?: unknown } } | null)?.cause;
@@ -726,13 +765,22 @@ function networkReason(e: unknown): string {
   return `${name}${code}`;
 }
 
+/** What an upload attempt was doing when it failed before sending. */
+type PreSendStage = 'getUploadUrl' | 'source' | 'request';
+
 /**
  * A failure before a request was sent. If an earlier attempt may have stored
  * the object, the outcome is unknown whatever went wrong now; otherwise the
  * error keeps its own form (the application's errors pass through, argument
  * errors stay TypeErrors), with `upload` and `attempts` filled in.
+ *
+ * An error this adapter creates nests only its own errors as `cause` (and an
+ * abort's `signal.reason`, which the application chose). An error from the
+ * application's callback or source is never nested in one: it may quote a
+ * presigned URL, and the adapter's errors are documented as safe to log. The
+ * message names the stage that failed and the error's name instead.
  */
-function preSendFailure(e: unknown, maybeStored: boolean, attempts: number): unknown {
+function preSendFailure(e: unknown, maybeStored: boolean, attempts: number, stage: PreSendStage): unknown {
   if (maybeStored) {
     if (e instanceof BackupTransportError && e.code === 'aborted') {
       return new BackupTransportError('aborted', `${e.message}; the object may or may not be stored`, {
@@ -741,10 +789,18 @@ function preSendFailure(e: unknown, maybeStored: boolean, attempts: number): unk
         cause: (e as { cause?: unknown }).cause,
       });
     }
+    const own = e instanceof BackupTransportError;
+    const what = own
+      ? `${e.code}`
+      : stage === 'getUploadUrl'
+        ? `the getUploadUrl callback failed (${errorName(e)})`
+        : stage === 'source'
+          ? `the artifact source failed (${errorName(e)})`
+          : `the request could not be made (${errorName(e)})`;
     return new BackupTransportError(
       'outcome-unknown',
-      'an earlier attempt may have stored this upload, and the retry could not be made',
-      { attempts, upload: 'unknown', cause: e },
+      `an earlier attempt may have stored this upload, and the retry could not be made: ${what}`,
+      { attempts, upload: 'unknown', ...(own ? { cause: e } : {}) },
     );
   }
   if (e instanceof BackupTransportError) {

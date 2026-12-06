@@ -155,6 +155,30 @@ describe.each(FETCHES)('%s', (_name, impl) => {
       expect(srv.objects.get('/bucket/typed.tdbk')!.size).toBe(10);
     });
 
+    it('accepts a backend that sends If-None-Match: * itself', async () => {
+      const { t } = setup({ getUploadUrl: async (key) => ({ url: srv.url(`/bucket/${key}`, `?${SECRET}`), headers: { 'if-none-match': '*' } }) });
+      await t.upload('c.tdbk', blob(bytes(10)));
+      expect(srv.seen[0].headers['if-none-match']).toBe('*');
+    });
+
+    it('refuses a backend precondition that would allow overwriting, before sending (M4-A §4)', async () => {
+      for (const headers of [{ 'If-None-Match': '"etag"' }, { 'If-Match': '"etag"' }, { 'if-match': '*' }]) {
+        srv.seen.length = 0;
+        const { t } = setup({ getUploadUrl: async (key) => ({ url: srv.url(`/bucket/${key}`, `?${SECRET}`), headers }) });
+        const e = await rejection(t.upload('p.tdbk', blob(bytes(10))));
+        expect([e.code, e.upload]).toEqual(['invalid-response', 'not-stored']);
+        expect(srv.seen).toHaveLength(0);
+        assertRedacted(e);
+      }
+    });
+
+    it('passes backend preconditions through only when conditional create is off', async () => {
+      const { t } = setup({ conditionalCreate: false, getUploadUrl: async (key) => ({ url: srv.url(`/bucket/${key}`, `?${SECRET}`), headers: { 'If-Match': '"etag"' } }) });
+      await t.upload('q.tdbk', blob(bytes(10)));
+      expect(srv.seen[0].headers['if-match']).toBe('"etag"');
+      expect(srv.seen[0].headers['if-none-match']).toBeUndefined();
+    });
+
     it('can leave out If-None-Match for providers that reject it', async () => {
       const { t } = setup({ conditionalCreate: false });
       await t.upload('n.tdbk', blob(bytes(10)));
@@ -340,8 +364,16 @@ describe.each(FETCHES)('%s', (_name, impl) => {
       srv.faults.push(...[1, 2, 3, 4].map(() => ({ kind: 'status' as const, status: 503 })));
       const { t } = setup();
       const e = await rejection(t.upload('x', blob(bytes(10))));
-      expect([e.code, e.status, e.attempts, e.upload]).toEqual(['http', 503, 3, 'not-stored']);
+      // A 503 can come from a proxy after the store kept the object (M4-A §4).
+      expect([e.code, e.status, e.attempts, e.upload]).toEqual(['http', 503, 3, 'unknown']);
       expect(srv.seen).toHaveLength(3);
+    });
+
+    it('stops after the configured attempts of a definite refusal, reporting nothing stored', async () => {
+      srv.faults.push(...[1, 2, 3, 4].map(() => ({ kind: 'status' as const, status: 429 })));
+      const { t } = setup();
+      const e = await rejection(t.upload('x', blob(bytes(10))));
+      expect([e.code, e.status, e.attempts, e.upload]).toEqual(['http', 429, 3, 'not-stored']);
     });
 
     it('marks the outcome unknown after a 500, which may follow a stored write', async () => {
@@ -510,6 +542,21 @@ describe.each(FETCHES)('%s', (_name, impl) => {
       expect([r.outcome, r.attempts, calls.stat]).toEqual(['reconciled', 2, 1]);
     });
 
+    it('never takes a 503 after a stored write as proof that nothing was stored (M4-A §4)', async () => {
+      const data = bytes(5000, 24);
+      // The store keeps the object, then a proxy answers 503; the retry finds
+      // the key taken (412). That object is this upload, not someone else's.
+      srv.faults.push({ kind: 'store-then-status', status: 503 });
+      const confirmed = await setup().t.upload('x', blob(data), { sha256: sha256(data) });
+      expect([confirmed.outcome, confirmed.attempts]).toEqual(['reconciled', 2]);
+
+      srv.objects.clear();
+      srv.faults.push({ kind: 'store-then-status', status: 503 });
+      const e = await rejection(setup({ stat: undefined }).t.upload('x', blob(data)));
+      expect([e.code, e.upload]).toEqual(['outcome-unknown', 'unknown']);
+      expect(srv.objects.get('/bucket/x')!.sha256).toBe(sha256(data));
+    });
+
     it('confirms after a 500 that followed a stored write', async () => {
       const data = bytes(5000, 22);
       srv.faults.push({ kind: 'store-then-status', status: 500 });
@@ -558,7 +605,23 @@ describe.each(FETCHES)('%s', (_name, impl) => {
       };
       const e = await rejection(setup().t.upload('x', flaky));
       expect([e.code, e.upload]).toEqual(['outcome-unknown', 'unknown']);
-      expect((e as { cause?: Error }).cause?.message).toBe('disk gone');
+      expect(e.message).toMatch(/artifact source failed \(Error\)/);
+      expect((e as { cause?: unknown }).cause).toBeUndefined();
+    });
+
+    it('never nests an application callback error, which may quote a presigned URL (M4-A §4)', async () => {
+      const leaky = new Error(`backend failed for https://bucket.example/x?${SECRET}`);
+      const getUploadUrl: PresignedHttpTransportOptions['getUploadUrl'] = async (_k, c) =>
+        c.attempt === 1 ? { url: srv.url('/bucket/x', `?${SECRET}`) } : Promise.reject(leaky);
+      srv.faults.push({ kind: 'store-then-status', status: 500 });
+      const e = await rejection(setup({ getUploadUrl }).t.upload('x', blob(bytes(100))));
+      expect([e.code, e.upload]).toEqual(['outcome-unknown', 'unknown']);
+      expect(e.message).toMatch(/getUploadUrl callback failed \(Error\)/);
+      assertRedacted(e);
+      // Nothing to wrap on a first attempt: the application's own error is
+      // passed through unchanged (it is the application's to log).
+      const first = setup({ getUploadUrl: async () => Promise.reject(leaky) });
+      await expect(first.t.upload('y', blob(bytes(10)))).rejects.toBe(leaky);
     });
 
     it('fills in upload and attempts on a first-attempt validation error', async () => {
@@ -604,15 +667,21 @@ describe.each(FETCHES)('%s', (_name, impl) => {
     });
 
     it('aborts during a retry delay promptly', async () => {
-      srv.faults.push({ kind: 'status', status: 503, headers: { 'Retry-After': '30' } });
-      const ac = new AbortController();
-      const { t } = setup({ retry: { baseDelayMs: 1, maxDelayMs: 30_000 } });
-      const start = Date.now();
-      setTimeout(() => ac.abort(), 50);
-      const e = await rejection(t.upload('x', blob(bytes(10)), { signal: ac.signal }));
-      expect([e.code, e.upload]).toEqual(['aborted', 'not-stored']);
-      expect(Date.now() - start).toBeLessThan(2000);
-      expect(srv.seen).toHaveLength(1);
+      // 429: refused before processing, so nothing can have been stored. After
+      // a 503 the same abort reports 'unknown' (a proxy may answer 503 after
+      // the store kept the object).
+      for (const [status, upload] of [[429, 'not-stored'], [503, 'unknown']] as const) {
+        srv.seen.length = 0;
+        srv.faults.push({ kind: 'status', status, headers: { 'Retry-After': '30' } });
+        const ac = new AbortController();
+        const { t } = setup({ retry: { baseDelayMs: 1, maxDelayMs: 30_000 } });
+        const start = Date.now();
+        setTimeout(() => ac.abort(), 50);
+        const e = await rejection(t.upload('x', blob(bytes(10)), { signal: ac.signal }));
+        expect([status, e.code, e.upload]).toEqual([status, 'aborted', upload]);
+        expect(Date.now() - start).toBeLessThan(2000);
+        expect(srv.seen).toHaveLength(1);
+      }
     });
 
     it('aborts a download mid-body', async () => {
