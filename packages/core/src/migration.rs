@@ -100,7 +100,7 @@ pub fn read_version(txn: &dyn ReadTxn) -> Result<u32, TalaDbError> {
 /// so it is never shorter. A plaintext version record is at most 5 bytes.
 const MIN_STORED_CIPHERTEXT: usize = 28;
 
-fn decode_version(bytes: &[u8]) -> Result<u32, TalaDbError> {
+pub(crate) fn decode_version(bytes: &[u8]) -> Result<u32, TalaDbError> {
     match postcard::take_from_bytes::<u32>(bytes) {
         Ok((version, [])) => Ok(version),
         _ if bytes.len() >= MIN_STORED_CIPHERTEXT => {

@@ -64,6 +64,12 @@
 
 pub mod aggregate;
 pub mod audit;
+// Streaming backup and restore (v0.14.0 M1): internal until the authenticated
+// container (M2) exists. Compiled only for TalaDB's own tests, fuzzers and
+// benchmarks; see the module docs.
+#[cfg(any(test, feature = "backup-internals"))]
+#[doc(hidden)]
+pub mod backup;
 pub mod bm25;
 pub mod collection;
 pub mod config;
@@ -323,6 +329,10 @@ pub struct Database {
     /// Set by [`close`](Self::close), shared by every clone, so a watch
     /// registry first created after close starts closed.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Read transactions held by backup jobs, so `close` can release them at
+    /// once even if a job is never stepped or dropped again (v0.14.0 M1).
+    #[cfg(any(test, feature = "backup-internals"))]
+    backup_slots: Arc<std::sync::Mutex<Vec<std::sync::Weak<backup::writer::TxnSlotInner>>>>,
 }
 
 impl Database {
@@ -523,7 +533,28 @@ impl Database {
             watch_registries: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             search_cache: search_cache::new_shared_search_cache(),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(any(test, feature = "backup-internals"))]
+            backup_slots: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    /// Track a backup job's transaction for [`close`](Self::close).
+    #[cfg(any(test, feature = "backup-internals"))]
+    pub(crate) fn register_backup(&self, slot: &backup::writer::TxnSlot) {
+        let mut slots = self
+            .backup_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `close` sets `closed` before it drains this registry, so checking
+        // under the registry lock leaves no window: a job that began while
+        // `close` ran is released here instead of registered too late.
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(slots);
+            backup::release_if_idle(slot);
+            return;
+        }
+        slots.retain(|w| w.strong_count() > 0);
+        slots.push(Arc::downgrade(slot));
     }
 
     /// Open a file-backed database at the given path.
@@ -723,6 +754,23 @@ impl Database {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .evict_all();
+        // Release every backup job's read transaction now. Collected first so
+        // no two locks are held at once.
+        #[cfg(any(test, feature = "backup-internals"))]
+        {
+            let slots: Vec<_> = self
+                .backup_slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
+            for slot in slots.iter().filter_map(std::sync::Weak::upgrade) {
+                // A step in progress (even one whose sink called `close` on
+                // this thread) is not waited for: it sees `closed` and
+                // releases on its way out.
+                backup::release_if_idle(&slot);
+            }
+        }
         closed
     }
 
@@ -950,6 +998,12 @@ impl Database {
 
             // Write all entries for this table in a single transaction.
             let mut wtxn = backend.begin_write()?;
+            // Create the table before its entries, so one with none survives
+            // (G-01): an emptied collection, or an index with nothing indexed
+            // yet. Up to 0.13.4 a table existed only once a key was put into
+            // it, so these vanished while their definitions in `meta::*`
+            // remained. The bytes were always in the snapshot; no format change.
+            wtxn.create_table(name)?;
             for _ in 0..entry_count {
                 let key_len = read_u32(data, &mut cursor)? as usize;
                 if key_len > MAX_SNAPSHOT_ENTRY_BYTES {
