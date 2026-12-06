@@ -38,10 +38,10 @@ export interface TalaDbConfig {
   vector_cache_memory_bytes?: number;
   /**
    * Storage-engine (redb) page cache for this database, in bytes, fixed when
-   * it opens. Omit it to keep the engine default (a 1 GiB ceiling that fills
-   * only as pages are read). From 1 MiB to 1 GiB in the browser (64 GiB on
-   * Node.js). Applies to OPFS, the IndexedDB fallback and native files.
-   * Separate from `vector_cache_bytes`. See docs/guide/web.md#storage-cache.
+   * it opens. Omitted: 128 MiB in the browser; the engine default (a 1 GiB
+   * ceiling that fills only as pages are read) on Node.js and React Native.
+   * From 1 MiB to 1 GiB in the browser (64 GiB on Node.js). Separate from
+   * `vector_cache_bytes`. See docs/guide/web.md#storage-cache.
    */
   storage_cache_bytes?: number;
   /** Outbound change-webhook configuration. Disabled by default. */

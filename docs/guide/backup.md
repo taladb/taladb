@@ -153,7 +153,7 @@ Tested providers: a local HTTP server and MinIO only. Amazon S3, Cloudflare R2 a
 await openDB('notes', { config: { storage_cache_bytes: 64 * 1024 * 1024 } })
 ```
 
-MEASURED-LATER: the browser default and its trade-off, from the M4-A cache measurements.
+In the browser it defaults to **128 MiB** (see [Storage cache](./web.md#storage-cache)). That bounds the memory a backup adds to about 128 MiB, where the engine's own 1 GiB ceiling could add up to 1 GiB on a large database.
 
 ## Recovery
 

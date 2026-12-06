@@ -205,7 +205,11 @@ const server = createServer(async (req, res) => {
       src = src.replace(line, `const name = ${JSON.stringify(forced)};`);
     }
     const prelude = (await readFile(join(HERE, 'fault-prelude.js'), 'utf8')).replace('__FAULT__', JSON.stringify(url.searchParams.get('fault') ?? ''));
-    const importEnd = src.indexOf('\n', src.indexOf("import { adaptiveConfigJson }"));
+    // After the worker's last import. Refuse to serve rather than inject a
+    // prelude that never runs (a fault test would then pass vacuously).
+    const lastImport = [...src.matchAll(/^import [^\n]*;$/gm)].pop();
+    if (!lastImport) return json(res, 500, { error: 'worker changed: no import line for the fault prelude' });
+    const importEnd = lastImport.index + lastImport[0].length;
     src = src.slice(0, importEnd + 1) + prelude + src.slice(importEnd + 1);
     res.writeHead(200, {
       'content-type': MIME['.js'],

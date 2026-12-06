@@ -82,7 +82,8 @@ pub struct TalaDbConfig {
     pub vector_cache_memory_bytes: Option<u64>,
     /// redb page cache for this database, in bytes. `None` (the default)
     /// keeps redb's own default of 1 GiB, a ceiling that fills only as pages
-    /// are read. Applies to every redb-backed storage TalaDB opens: a native
+    /// are read. (The browser worker, not the engine, supplies 128 MiB when
+    /// its caller sets nothing.) Applies to every redb-backed storage TalaDB opens: a native
     /// file, OPFS in the browser, and the in-memory database behind the
     /// browser's IndexedDB fallback. Fixed when the database opens; it is not
     /// resized while open. Between [`MIN_STORAGE_CACHE_BYTES`] and

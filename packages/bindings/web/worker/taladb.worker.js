@@ -4,7 +4,7 @@
  * writable snapshot. Requests are not automatically retried: a timeout can
  * mean the owner committed but its response was lost.
  */
-import { adaptiveConfigJson } from './cache-config.js';
+import { adaptiveConfigJson, storageCacheConfigJson } from './cache-config.js';
 
 let wasmReady;
 // The instance's exports, for the linear-memory size that backup tools report.
@@ -285,7 +285,7 @@ async function executeOwnedOpen(op, args) {
 async function openOwner(passphrase, { reopen = false } = {}) {
   WorkerDB = (await loadWasm()).WorkerDB;
   const durability = JSON.parse(activeConfigJson ?? '{}').durability ?? {};
-  const effectiveConfigJson = adaptiveConfigJson(activeConfigJson, navigator.deviceMemory);
+  const effectiveConfigJson = storageCacheConfigJson(adaptiveConfigJson(activeConfigJson, navigator.deviceMemory));
   immediate = durability.flush_every_write !== false;
   flushMs = durability.flush_ms ?? 500;
   if (!Number.isFinite(flushMs) || flushMs < 0) throw new Error('durability.flush_ms must be a nonnegative finite number');
