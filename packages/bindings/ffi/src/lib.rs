@@ -398,9 +398,13 @@ pub unsafe extern "C" fn taladb_open_with_config(
             }
         }
 
+        // The redb page cache is fixed when the file opens.
+        let cache = vector_config.storage_cache_bytes;
         let opened = match passphrase {
-            Some(passphrase) => Database::open_encrypted(Path::new(path_str), &passphrase),
-            None => Database::open(Path::new(path_str)),
+            Some(passphrase) => {
+                Database::open_encrypted_with_storage_cache(Path::new(path_str), &passphrase, cache)
+            }
+            None => Database::open_with_storage_cache(Path::new(path_str), cache),
         };
         match opened {
             Ok(db) => {
@@ -3152,6 +3156,24 @@ mod tests {
         let stats = unsafe { &*handle }.db.vector_cache_stats();
         assert_eq!(stats.budget_bytes, 16 * 1024 * 1024);
         assert_eq!(stats.memory_hint_bytes, Some(8589934592));
+        // SAFETY: no outstanding references or jobs access this handle.
+        unsafe { taladb_close(handle) };
+    }
+
+    #[test]
+    fn open_with_config_takes_a_storage_cache_and_refuses_one_out_of_range_before_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("cache.db");
+        let path = CString::new(file.to_str().unwrap()).unwrap();
+        let invalid = CString::new(r#"{"storage_cache_bytes":4096}"#).unwrap();
+        // SAFETY: both C strings stay alive for the call.
+        let handle = unsafe { taladb_open_with_config(path.as_ptr(), invalid.as_ptr()) };
+        assert!(handle.is_null());
+        assert!(!file.exists());
+        let config = CString::new(r#"{"storage_cache_bytes":16777216}"#).unwrap();
+        // SAFETY: both C strings stay alive for the call.
+        let handle = unsafe { taladb_open_with_config(path.as_ptr(), config.as_ptr()) };
+        assert!(!handle.is_null());
         // SAFETY: no outstanding references or jobs access this handle.
         unsafe { taladb_close(handle) };
     }

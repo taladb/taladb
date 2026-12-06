@@ -50,8 +50,12 @@ pub struct WorkerDB {
 #[cfg(target_arch = "wasm32")]
 fn open_opfs_upgrading_if_needed(
     sync_handle: &FileSystemSyncAccessHandle,
+    cache_bytes: Option<usize>,
 ) -> Result<RedbBackend, JsValue> {
-    let first = RedbBackend::open_with_redb_backend(OpfsBackend::from_handle(sync_handle.clone()));
+    let first = RedbBackend::open_with_redb_backend_and_cache(
+        OpfsBackend::from_handle(sync_handle.clone()),
+        cache_bytes,
+    );
     let err = match first {
         Ok(backend) => return Ok(backend),
         Err(e) => e,
@@ -79,9 +83,25 @@ fn open_opfs_upgrading_if_needed(
         )))
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
-        RedbBackend::open_with_redb_backend(OpfsBackend::from_handle(sync_handle.clone()))
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        RedbBackend::open_with_redb_backend_and_cache(
+            OpfsBackend::from_handle(sync_handle.clone()),
+            cache_bytes,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))
     }
+}
+
+/// Parse the JSON `TalaDbConfig` a worker passes, before the database opens:
+/// `storage_cache_bytes` is fixed at open, the rest is applied after.
+/// wasm32-only, like its callers.
+#[cfg(target_arch = "wasm32")]
+fn parse_config(config_json: Option<String>) -> Result<Option<taladb_core::TalaDbConfig>, JsValue> {
+    config_json
+        .map(|json| {
+            serde_json::from_str::<taladb_core::TalaDbConfig>(&json)
+                .map_err(|e| JsValue::from_str(&format!("invalid config JSON: {e}")))
+        })
+        .transpose()
 }
 
 #[wasm_bindgen]
@@ -129,14 +149,17 @@ impl WorkerDB {
         data: Option<Vec<u8>>,
         config_json: Option<String>,
     ) -> Result<Self, JsValue> {
+        let config = parse_config(config_json)?;
+        let cache = config.as_ref().and_then(|c| c.storage_cache_bytes);
         let db = match data {
-            Some(ref bytes) if !bytes.is_empty() => Database::restore_from_snapshot(bytes)
+            Some(ref bytes) if !bytes.is_empty() => {
+                Database::restore_from_snapshot_with_storage_cache(bytes, cache)
+                    .map_err(|e| JsValue::from_str(&e.to_string()))?
+            }
+            _ => Database::open_in_memory_with_storage_cache(cache)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?,
-            _ => Database::open_in_memory().map_err(|e| JsValue::from_str(&e.to_string()))?,
         };
-        if let Some(json) = config_json {
-            let config: taladb_core::TalaDbConfig = serde_json::from_str(&json)
-                .map_err(|e| JsValue::from_str(&format!("invalid config JSON: {e}")))?;
+        if let Some(config) = config {
             config
                 .apply_vector_cache(&db)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
@@ -186,7 +209,7 @@ impl WorkerDB {
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name = openWithOpfs)]
     pub fn open_with_opfs(sync_handle: FileSystemSyncAccessHandle) -> Result<Self, JsValue> {
-        let redb_backend = open_opfs_upgrading_if_needed(&sync_handle)?;
+        let redb_backend = open_opfs_upgrading_if_needed(&sync_handle, None)?;
         let db = Database::open_with_backend(Box::new(redb_backend))
             .map_err(|e: taladb_core::TalaDbError| JsValue::from_str(&e.to_string()))?;
         Ok(Self { db })
@@ -211,7 +234,11 @@ impl WorkerDB {
         // Ahead of the encryption wrapper, because encryption sits *above* redb —
         // redb sees the raw OPFS bytes either way, so one upgrade path covers both
         // the plain and the encrypted case.
-        let redb_backend = open_opfs_upgrading_if_needed(&sync_handle)?;
+        let config = parse_config(config_json)?;
+        let redb_backend = open_opfs_upgrading_if_needed(
+            &sync_handle,
+            config.as_ref().and_then(|c| c.storage_cache_bytes),
+        )?;
 
         // When a passphrase is supplied, open through the core's encrypted open:
         // the raw bytes are classified first, exactly as the native
@@ -229,9 +256,7 @@ impl WorkerDB {
             None => Database::open_with_backend(Box::new(redb_backend)),
         }
         .map_err(|e: taladb_core::TalaDbError| JsValue::from_str(&e.to_string()))?;
-        if let Some(json) = config_json {
-            let config: taladb_core::TalaDbConfig = serde_json::from_str(&json)
-                .map_err(|e| JsValue::from_str(&format!("invalid config JSON: {e}")))?;
+        if let Some(config) = config {
             config
                 .apply_vector_cache(&db)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;

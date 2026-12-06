@@ -92,7 +92,10 @@ pub mod watch;
 pub use aggregate::{Accumulator, GroupKey, Pipeline, Stage};
 pub use audit::{AuditEntry, AuditOp, read_audit_log, read_audit_log_since};
 pub use collection::{Collection, CollectionIndexInfo, Update};
-pub use config::{DurabilityConfig, TalaDbConfig, load_auto, load_from_path};
+pub use config::{
+    DurabilityConfig, MAX_STORAGE_CACHE_BYTES, MIN_STORAGE_CACHE_BYTES, TalaDbConfig, load_auto,
+    load_from_path, validate_storage_cache_bytes,
+};
 #[cfg(feature = "encryption")]
 pub use crypto::{
     EncryptedBackend, EncryptionKey, MIN_PBKDF2_ITERATIONS, derive_key, migrate_encrypted_v0_to_v1,
@@ -339,6 +342,18 @@ impl Database {
     /// Open a file-backed database with transparent authenticated encryption.
     #[cfg(feature = "encryption")]
     pub fn open_encrypted(path: &Path, passphrase: &str) -> Result<Self, TalaDbError> {
+        Self::open_encrypted_with_storage_cache(path, passphrase, None)
+    }
+
+    /// [`open_encrypted`](Self::open_encrypted) with a redb page cache of
+    /// `cache_bytes` ([`TalaDbConfig::storage_cache_bytes`]). `None` is
+    /// exactly `open_encrypted`.
+    #[cfg(feature = "encryption")]
+    pub fn open_encrypted_with_storage_cache(
+        path: &Path,
+        passphrase: &str,
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
         if passphrase.is_empty() {
             return Err(TalaDbError::Config(
                 "encryption passphrase must not be empty".into(),
@@ -358,7 +373,7 @@ impl Database {
         // Take the database file's lock before touching the salt. Every opener
         // of this file reads, and a new one creates, the salt only while
         // holding it, so two opens can never act on different salts.
-        let raw = RedbBackend::open(path)?;
+        let raw = RedbBackend::open_with_cache(path, cache_bytes)?;
         // Classify the raw bytes before the salt is read, created, or used, and
         // before anything is written (S1). `true` = a new database.
         let fresh = Self::classify_for_encryption(&raw)?;
@@ -562,6 +577,15 @@ impl Database {
         Self::from_backend(Arc::new(RedbBackend::open(path)?))
     }
 
+    /// [`open`](Self::open) with a redb page cache of `cache_bytes`
+    /// ([`TalaDbConfig::storage_cache_bytes`]). `None` is exactly `open`.
+    pub fn open_with_storage_cache(
+        path: &Path,
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
+        Self::from_backend(Arc::new(RedbBackend::open_with_cache(path, cache_bytes)?))
+    }
+
     /// Open a database with a custom storage backend (e.g. OPFS in WASM).
     pub fn open_with_backend(backend: Box<dyn StorageBackend>) -> Result<Self, TalaDbError> {
         Self::from_backend(Arc::from(backend))
@@ -570,6 +594,16 @@ impl Database {
     /// Open an in-memory database (useful for tests).
     pub fn open_in_memory() -> Result<Self, TalaDbError> {
         Self::from_backend(Arc::new(RedbBackend::open_in_memory()?))
+    }
+
+    /// [`open_in_memory`](Self::open_in_memory) with a redb page cache of
+    /// `cache_bytes`. `None` is exactly `open_in_memory`.
+    pub fn open_in_memory_with_storage_cache(
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
+        Self::from_backend(Arc::new(RedbBackend::open_in_memory_with_cache(
+            cache_bytes,
+        )?))
     }
 
     /// Open a database and run any pending migrations before returning.
@@ -934,6 +968,16 @@ impl Database {
     /// incompatible snapshot version, and the migration's error if the restored
     /// data cannot be migrated; no partially migrated database is returned.
     pub fn restore_from_snapshot(data: &[u8]) -> Result<Self, TalaDbError> {
+        Self::restore_from_snapshot_with_storage_cache(data, None)
+    }
+
+    /// [`restore_from_snapshot`](Self::restore_from_snapshot) into an
+    /// in-memory database whose redb page cache is `cache_bytes`. `None` is
+    /// exactly `restore_from_snapshot`.
+    pub fn restore_from_snapshot_with_storage_cache(
+        data: &[u8],
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
         /// Hard cap — prevents OOM from corrupted or crafted snapshots.
         /// 2 GiB on 32-bit targets (WASM), 10 GiB on 64-bit targets.
         #[cfg(target_pointer_width = "32")]
@@ -959,7 +1003,8 @@ impl Database {
         // database first (as `open_in_memory` does) and then copying the
         // snapshot over it overwrote the version key with the snapshot's own,
         // so no built-in migration ever ran against restored data.
-        let backend: Arc<dyn StorageBackend> = Arc::new(RedbBackend::open_in_memory()?);
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(RedbBackend::open_in_memory_with_cache(cache_bytes)?);
         let mut cursor: usize = 8;
 
         let table_count = read_u32(data, &mut cursor)? as usize;

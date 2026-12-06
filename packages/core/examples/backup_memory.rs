@@ -33,6 +33,9 @@
 //! srestore <in> <dest> <dest-pass> <key> [cache_mib]
 //! scancel  <db> <src-pass>
 //! ```
+//!
+//! `TALADB_STORAGE_CACHE_MIB` sets the source database's redb page cache for
+//! the `s*` phases (v0.14.0 M4-A); unset keeps redb's default.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{BufWriter, Read, Write};
@@ -507,11 +510,21 @@ fn key(kind: &str) -> R<BackupKey<'static>> {
     }
 }
 
+/// The source's redb page cache: `TALADB_STORAGE_CACHE_MIB` (v0.14.0 M4-A,
+/// RB-04), or redb's default when unset.
+fn storage_cache() -> R<Option<usize>> {
+    match std::env::var("TALADB_STORAGE_CACHE_MIB") {
+        Ok(mib) => Ok(Some(mib.parse::<usize>()? * 1024 * 1024)),
+        Err(_) => Ok(None),
+    }
+}
+
 fn open_src(path: &Path, pass: &str) -> R<Database> {
+    let cache = storage_cache()?;
     Ok(if pass == "-" {
-        Database::open(path)?
+        Database::open_with_storage_cache(path, cache)?
     } else {
-        Database::open_encrypted(path, pass)?
+        Database::open_encrypted_with_storage_cache(path, pass, cache)?
     })
 }
 

@@ -275,9 +275,15 @@ impl TalaDBNode {
             .map(serde_json::from_str::<TalaDbConfig>)
             .transpose()
             .map_err(|e| napi::Error::from_reason(format!("invalid config JSON: {e}")))?;
+        // The redb page cache is fixed when the file opens; the rest of the
+        // config is applied to the open database below.
+        let cache = config.as_ref().and_then(|c| c.storage_cache_bytes);
+        let path = std::path::Path::new(&path);
         let db = match passphrase {
-            Some(passphrase) => Database::open_encrypted(std::path::Path::new(&path), &passphrase),
-            None => Database::open(std::path::Path::new(&path)),
+            Some(passphrase) => {
+                Database::open_encrypted_with_storage_cache(path, &passphrase, cache)
+            }
+            None => Database::open_with_storage_cache(path, cache),
         }
         .map_err(err_to_napi)?;
         // Apply durability from config (default: flush every write / immediate).
