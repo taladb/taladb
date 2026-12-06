@@ -963,7 +963,10 @@ jobs:
 
       - name: Verify dist/ output
         working-directory: packages/clients/taladb
-        run: ls dist/index.mjs dist/index.js dist/index.d.ts dist/index.react-native.mjs
+        run: |
+          ls dist/index.mjs dist/index.js dist/index.d.ts dist/index.react-native.mjs \
+             dist/backup.mjs dist/backup.js dist/backup.d.ts dist/backup.d.mts \
+             dist/backup-node.mjs dist/backup-node.js dist/backup-node.d.ts dist/backup-node.d.mts
 
   # ---------------------------------------------------------------------------
   # Test + Build — @taladb/react hooks package

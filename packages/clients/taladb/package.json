@@ -13,11 +13,34 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs",
       "require": "./dist/index.js"
+    },
+    "./backup": {
+      "import": {
+        "types": "./dist/backup.d.mts",
+        "default": "./dist/backup.mjs"
+      },
+      "require": {
+        "types": "./dist/backup.d.ts",
+        "default": "./dist/backup.js"
+      },
+      "default": "./dist/backup.js"
+    },
+    "./backup/node": {
+      "import": {
+        "types": "./dist/backup-node.d.mts",
+        "default": "./dist/backup-node.mjs"
+      },
+      "require": {
+        "types": "./dist/backup-node.d.ts",
+        "default": "./dist/backup-node.js"
+      },
+      "default": "./dist/backup-node.js"
     }
   },
   "files": [
     "LICENSE-APACHE",
     "LICENSE-MIT",
+    "backup",
     "dist"
   ],
   "scripts": {

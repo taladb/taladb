@@ -259,11 +259,19 @@ const required = {
     'ios/TalaDBFfi.xcframework/ios-arm64_x86_64-simulator/Headers/taladb.h',
     ...['arm64-v8a', 'armeabi-v7a', 'x86_64'].map((a) => `android/src/main/jniLibs/${a}/libtaladb_ffi.so`)],
   '@taladb/react': [],
-  'taladb': [],
+  'taladb': ['backup/package.json', 'backup/node/package.json'],
 }[name] ?? []
 for (const f of required) {
   const p = path.join(dir, f)
   if (!fs.existsSync(p) || fs.statSync(p).size === 0) err(`tarball lacks ${f}`)
+}
+if (name === 'taladb') {
+  // taladb/backup must stay import-free: no engine, no Node built-in, no
+  // dependency can reach a browser or React Native bundle through it.
+  for (const f of ['dist/backup.mjs', 'dist/backup.js']) {
+    const p = path.join(dir, f)
+    if (fs.existsSync(p) && /^\s*import\s|\brequire\(/m.test(fs.readFileSync(p, 'utf8'))) err(`${f} imports something`)
+  }
 }
 if (name === '@taladb/node') {
   const n = fs.readdirSync(dir).filter((f) => f.endsWith('.node'))
@@ -335,6 +343,20 @@ if [[ "$install" == 1 ]]; then
     ok "taladb client opened, wrote and queried through the packed @taladb/node; @taladb/react loads"
   else
     fail "the packed taladb / @taladb/react did not load"
+  fi
+  if (cd "$consumer" && node --input-type=module -e '
+      import { createPresignedHttpTransport, createBackupObjectKey, BackupTransportError } from "taladb/backup"
+      import { createNodeHttpFetch } from "taladb/backup/node"
+      if (typeof createPresignedHttpTransport !== "function" || typeof createNodeHttpFetch !== "function") throw new Error("missing export")
+      if (!/^[0-9a-f]{32}\.tdbk$/.test(createBackupObjectKey())) throw new Error("bad object key")
+      if (!(new BackupTransportError("http", "x") instanceof Error)) throw new Error("bad error class")
+    ') && (cd "$consumer" && node -e '
+      const b = require("taladb/backup"), n = require("taladb/backup/node")
+      if (typeof b.createPresignedHttpTransport !== "function" || typeof n.createNodeHttpFetch !== "function") throw new Error("missing export")
+    '); then
+    ok "taladb/backup and taladb/backup/node load from the packed taladb (ESM and CommonJS)"
+  else
+    fail "taladb/backup did not load from the packed taladb"
   fi
 fi
 
