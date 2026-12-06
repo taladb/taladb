@@ -285,8 +285,15 @@ impl TdbsReader {
 
     /// Wipe the field just consumed: in a backup it is decrypted database
     /// content. A large buffer is then released rather than kept.
+    ///
+    /// Only the bytes in use are wiped, not the spare capacity: every byte
+    /// ever written was wiped before its `clear`, so the spare capacity holds
+    /// no plaintext. (Wiping the whole capacity, up to 1 MiB, on every field
+    /// made verify 12 times slower.) An allocation left behind when the
+    /// buffer grows is not wiped: best effort, as documented.
     fn release_pending(&mut self) {
-        self.pending.zeroize();
+        self.pending.as_mut_slice().zeroize();
+        self.pending.clear();
         if self.pending.capacity() > RETAIN_BUFFER_BYTES {
             self.pending = Vec::new();
         }
@@ -399,7 +406,9 @@ impl TdbsReader {
                     let key = field!(n);
                     let in_order = !self.have_prev_key || self.key.as_slice() < key;
                     if in_order {
-                        self.key.zeroize();
+                        // The previous key's bytes only (see `release_pending`).
+                        self.key.as_mut_slice().zeroize();
+                        self.key.clear();
                         self.key.extend_from_slice(key);
                     }
                     self.release_pending();
