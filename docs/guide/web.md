@@ -46,6 +46,25 @@ sessions without persistent storage, such as an automated browser's temporary
 profile ("The operation failed for an unknown transient reason"); private
 browsing windows may behave the same way.
 
+
+## Storage cache
+
+The storage engine keeps recently read pages in a cache. In the browser it is **128 MiB** per database unless you set it:
+
+```ts
+const db = await openDB('notes', { config: { storage_cache_bytes: 256 * 1024 * 1024 } })
+```
+
+It is fixed when the database opens, from 1 MiB to 1 GiB. It is separate from `vector_cache_bytes`, which holds decoded vectors and graph nodes.
+
+What the size trades, measured on a desktop (v0.14.0 M4-A):
+
+- **Up to about 300 MB of data**, 128 MiB read as fast as the engine's own 1 GiB ceiling. That covers documents, indexes, exact and HNSW vector search, BM25 and hybrid search. Smaller caches were slower: 64 MiB by up to 1.2×, 32 MiB by 1.6×, 16 MiB by up to 8×.
+- **Much larger databases** read big scans from storage more often. On a 2 GB database, an exact vector search over 100,000 768-dimension vectors took about 0.4 s with 128 MiB and 0.1 s with 1 GiB. If you search such databases exactly and the device has the memory, raise `storage_cache_bytes`. HNSW search reads far fewer vectors per query; it was not measured at that size.
+- **Memory.** The cache is a ceiling that fills as pages are read. A backup reads the whole database, so with a 1 GiB ceiling it can add up to 1 GiB of memory inside the browser's 4 GiB WebAssembly address space. With 128 MiB it adds about 128 MiB.
+
+On Node.js and React Native, the default stays the engine's 1 GiB ceiling.
+
 ## Installation
 
 ```bash

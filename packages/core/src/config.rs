@@ -80,6 +80,66 @@ pub struct TalaDbConfig {
     /// setting takes precedence. Large hints are valid on 32-bit WASM hosts.
     #[serde(default, deserialize_with = "positive_memory_hint")]
     pub vector_cache_memory_bytes: Option<u64>,
+    /// redb page cache for this database, in bytes. `None` (the default)
+    /// keeps redb's own default of 1 GiB, a ceiling that fills only as pages
+    /// are read. (The browser worker, not the engine, supplies 128 MiB when
+    /// its caller sets nothing.) Applies to every redb-backed storage TalaDB opens: a native
+    /// file, OPFS in the browser, and the in-memory database behind the
+    /// browser's IndexedDB fallback. Fixed when the database opens; it is not
+    /// resized while open. Between [`MIN_STORAGE_CACHE_BYTES`] and
+    /// [`MAX_STORAGE_CACHE_BYTES`].
+    ///
+    /// Adding this field (v0.14.0) breaks Rust code that builds a
+    /// `TalaDbConfig` with a struct literal naming every field; build it with
+    /// `..Default::default()` instead.
+    #[serde(default, deserialize_with = "storage_cache_size")]
+    pub storage_cache_bytes: Option<usize>,
+}
+
+/// Smallest accepted [`TalaDbConfig::storage_cache_bytes`]: 1 MiB. redb
+/// works with less, but every B-tree read then misses the cache.
+pub const MIN_STORAGE_CACHE_BYTES: usize = 1024 * 1024;
+
+/// Largest accepted [`TalaDbConfig::storage_cache_bytes`]. On wasm32 it is
+/// redb's own default (1 GiB): more cannot help inside a 4 GiB address space
+/// that also holds the engine. Elsewhere, 64 GiB.
+#[cfg(target_pointer_width = "32")]
+pub const MAX_STORAGE_CACHE_BYTES: usize = 1024 * 1024 * 1024;
+/// Largest accepted [`TalaDbConfig::storage_cache_bytes`]. On wasm32 it is
+/// redb's own default (1 GiB): more cannot help inside a 4 GiB address space
+/// that also holds the engine. Elsewhere, 64 GiB.
+#[cfg(not(target_pointer_width = "32"))]
+pub const MAX_STORAGE_CACHE_BYTES: usize = 64 * 1024 * 1024 * 1024;
+
+/// Check a storage cache size against the supported range.
+pub fn validate_storage_cache_bytes(bytes: usize) -> Result<usize, TalaDbError> {
+    if (MIN_STORAGE_CACHE_BYTES..=MAX_STORAGE_CACHE_BYTES).contains(&bytes) {
+        Ok(bytes)
+    } else {
+        Err(TalaDbError::Config(format!(
+            "storage_cache_bytes must be between {MIN_STORAGE_CACHE_BYTES} and \
+             {MAX_STORAGE_CACHE_BYTES} bytes, got {bytes}"
+        )))
+    }
+}
+
+/// Deserialize `storage_cache_bytes` from any JSON or YAML integer: a value
+/// beyond `usize` (wasm32) or outside the range is an error, not truncated.
+fn storage_cache_size<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    let Some(value) = Option::<u64>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let bytes = usize::try_from(value).map_err(|_| {
+        serde::de::Error::custom(format!(
+            "storage_cache_bytes must be between {MIN_STORAGE_CACHE_BYTES} and \
+             {MAX_STORAGE_CACHE_BYTES} bytes, got {value}"
+        ))
+    })?;
+    validate_storage_cache_bytes(bytes)
+        .map(Some)
+        .map_err(|e| serde::de::Error::custom(e.to_string()))
 }
 
 fn positive_memory_hint<'de, D: serde::Deserializer<'de>>(
@@ -290,6 +350,41 @@ durability:
         .unwrap();
         let cfg = load_auto(dir.path()).unwrap();
         assert_eq!(cfg.durability.flush_ms, Some(111));
+    }
+
+    #[test]
+    fn storage_cache_bytes_is_optional_and_range_checked() {
+        let cfg: TalaDbConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.storage_cache_bytes, None);
+        let cfg: TalaDbConfig =
+            serde_json::from_str(r#"{"storage_cache_bytes": 33554432}"#).unwrap();
+        assert_eq!(cfg.storage_cache_bytes, Some(32 * 1024 * 1024));
+        let cfg: TalaDbConfig = serde_json::from_str(r#"{"storage_cache_bytes": null}"#).unwrap();
+        assert_eq!(cfg.storage_cache_bytes, None);
+        for bad in [
+            "0",
+            "1048575",
+            "-1",
+            "1.5",
+            "\"64MiB\"",
+            "18446744073709551615",
+            "68719476737",
+        ] {
+            let json = format!(r#"{{"storage_cache_bytes": {bad}}}"#);
+            assert!(
+                serde_json::from_str::<TalaDbConfig>(&json).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        assert!(validate_storage_cache_bytes(MIN_STORAGE_CACHE_BYTES).is_ok());
+        assert!(validate_storage_cache_bytes(MAX_STORAGE_CACHE_BYTES).is_ok());
+        assert!(validate_storage_cache_bytes(MIN_STORAGE_CACHE_BYTES - 1).is_err());
+        #[cfg(feature = "config-yaml")]
+        {
+            let yaml: TalaDbConfig =
+                serde_norway::from_str("storage_cache_bytes: 16777216\n").unwrap();
+            assert_eq!(yaml.storage_cache_bytes, Some(16 * 1024 * 1024));
+        }
     }
 
     #[test]

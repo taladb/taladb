@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { validateConfig, loadConfig } from '../src/config';
+import { validateConfig as validateBrowserConfig } from '../src/config.browser';
 
 // ---------------------------------------------------------------------------
 // validateConfig
@@ -21,6 +22,19 @@ describe('validateConfig', () => {
     }
     for (const bytes of [-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
       expect(() => validateConfig({ vector_cache_bytes: bytes })).toThrow('vector_cache_bytes');
+    }
+  });
+  it('validates the storage cache size on Node.js and in the browser (RB-04)', () => {
+    const MiB = 1024 * 1024;
+    for (const bytes of [MiB, 32 * MiB, 1024 * MiB]) {
+      expect(() => validateConfig({ storage_cache_bytes: bytes })).not.toThrow();
+      expect(() => validateBrowserConfig({ storage_cache_bytes: bytes })).not.toThrow();
+    }
+    expect(() => validateConfig({ storage_cache_bytes: 64 * 1024 * MiB })).not.toThrow();
+    expect(() => validateBrowserConfig({ storage_cache_bytes: 1024 * MiB + 1 })).toThrow('storage_cache_bytes');
+    for (const bytes of [0, MiB - 1, -1, 1.5, NaN, Infinity, 64 * 1024 * MiB + 1]) {
+      expect(() => validateConfig({ storage_cache_bytes: bytes })).toThrow('storage_cache_bytes');
+      expect(() => validateBrowserConfig({ storage_cache_bytes: bytes })).toThrow('storage_cache_bytes');
     }
   });
   it('accepts an empty config', () => {

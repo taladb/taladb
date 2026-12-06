@@ -90,6 +90,12 @@ pub struct BackupJob {
     cancel: Arc<AtomicBool>,
     /// Terminal: `Some` once the job has failed, finished or been cancelled.
     ended: Option<Ended>,
+    /// What restore accepts by default (RB-M2-06): the job refuses to write a
+    /// stream past these, so every artifact it finishes restores without
+    /// raising a limit. Lowered only by tests.
+    limits: super::reader::TdbsLimits,
+    /// Entries declared by the table headers written so far.
+    entries_declared: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +151,16 @@ impl BackupJob {
             db_closed,
             cancel: Arc::new(AtomicBool::new(false)),
             ended: None,
+            limits: super::reader::TdbsLimits::default(),
+            entries_declared: 0,
         })
+    }
+
+    /// Test hook: produce under lower limits, to reach the boundaries.
+    #[cfg(test)]
+    pub(crate) fn with_limits(mut self, limits: super::reader::TdbsLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     pub fn cancel_token(&self) -> CancelToken {
@@ -274,7 +289,8 @@ impl BackupJob {
                     header[..4].copy_from_slice(SNAPSHOT_MAGIC);
                     header[4..8].copy_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
                     header[8..].copy_from_slice(&count.to_le_bytes());
-                    emit(out, &header, &mut used, &mut self.progress)?;
+                    let cap = self.limits.max_input_bytes;
+                    emit(out, &header, &mut used, &mut self.progress, cap)?;
                     used.records += 1;
                     self.cursor = next_table(0, self.tables.len());
                 }
@@ -282,9 +298,18 @@ impl BackupJob {
                     let index = *index;
                     let name = self.tables.get(index).ok_or(TalaDbError::InvalidSnapshot)?;
                     let declared = txn.count_entries(name)?;
-                    emit(out, &len_prefix(name.len())?, &mut used, &mut self.progress)?;
-                    emit(out, name.as_bytes(), &mut used, &mut self.progress)?;
-                    emit(out, &declared.to_le_bytes(), &mut used, &mut self.progress)?;
+                    self.entries_declared = self.entries_declared.saturating_add(declared);
+                    if self.entries_declared > self.limits.max_total_entries {
+                        return Err(TalaDbError::Storage(format!(
+                            "backup refused: the database has more than {} entries, beyond \
+                             what restore accepts by default",
+                            self.limits.max_total_entries
+                        )));
+                    }
+                    let cap = self.limits.max_input_bytes;
+                    emit(out, &len_prefix(name.len())?, &mut used, &mut self.progress, cap)?;
+                    emit(out, name.as_bytes(), &mut used, &mut self.progress, cap)?;
+                    emit(out, &declared.to_le_bytes(), &mut used, &mut self.progress, cap)?;
                     used.records += 1;
                     self.cursor = Cursor::Entries {
                         index,
@@ -314,6 +339,7 @@ impl BackupJob {
                         let db_closed = &self.db_closed;
                         let written_ref = &mut *written;
                         let declared = *declared;
+                        let cap = self.limits.max_input_bytes;
                         txn.scan(name, start, Bound::Unbounded, &mut |k, v| {
                             if cancel.load(Ordering::SeqCst) {
                                 return Err(cancelled_error());
@@ -336,10 +362,10 @@ impl BackupJob {
                                     MAX_ENTRY_BYTES / (1024 * 1024)
                                 )));
                             }
-                            emit(out, &len_prefix(k.len())?, &mut used, progress)?;
-                            emit(out, k, &mut used, progress)?;
-                            emit(out, &len_prefix(v.len())?, &mut used, progress)?;
-                            emit(out, v, &mut used, progress)?;
+                            emit(out, &len_prefix(k.len())?, &mut used, progress, cap)?;
+                            emit(out, k, &mut used, progress, cap)?;
+                            emit(out, &len_prefix(v.len())?, &mut used, progress, cap)?;
+                            emit(out, v, &mut used, progress, cap)?;
                             used.records += 1;
                             *written_ref += 1;
                             progress.entries_done += 1;
@@ -420,12 +446,22 @@ impl Used {
     }
 }
 
+/// Write `bytes`, unless that would take the stream past `cap` bytes (the
+/// reader's default `max_input_bytes`, header included): then nothing is
+/// written and the backup is refused.
 fn emit(
     out: &mut dyn Write,
     bytes: &[u8],
     used: &mut Used,
     progress: &mut BackupProgress,
+    cap: u64,
 ) -> Result<(), TalaDbError> {
+    if progress.bytes_written.saturating_add(bytes.len() as u64) > cap {
+        return Err(TalaDbError::Storage(format!(
+            "backup refused: the backup stream would exceed {cap} bytes, beyond what \
+             restore accepts by default"
+        )));
+    }
     out.write_all(bytes)
         .map_err(|e| TalaDbError::Storage(format!("backup output: {e}")))?;
     used.bytes = used.bytes.saturating_add(bytes.len());

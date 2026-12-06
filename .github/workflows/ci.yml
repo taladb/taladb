@@ -154,6 +154,13 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --all-features
 
+      # RB-M2-03 (v0.14.0 M4-A): with the production `backup` feature alone,
+      # the plaintext backup and restore jobs must not be nameable from outside
+      # the crate. `--all-features` turns on `backup-internals`, which exposes
+      # them, so these compile_fail doctests only run here.
+      - name: cargo test (production backup surface)
+        run: cargo test -p taladb --features backup --doc backup::secure
+
       # v0.14.0 M1 Gate B: no-clobber restore publication on this runner's
       # filesystem. The type is printed, not assumed: the probe's verdict is
       # only evidence for the filesystem it actually ran on.
@@ -181,9 +188,10 @@ jobs:
       - name: clippy — wasm32 without the legacy reader
         run: cargo clippy -p taladb-web --target wasm32-unknown-unknown --no-default-features -- -D warnings
 
-      # The internal backup engine (v0.14.0 M1) has a browser path (restore
-      # into an empty backend) that no shipping build enables yet. Lint it for
-      # wasm32 through the web crate, which supplies the wasm getrandom backend.
+      # The default browser build carries the authenticated backup bindings
+      # (v0.14.0 M4-A, linted above). This lints the internal plaintext
+      # building blocks for wasm32 too, through the web crate, which supplies
+      # the wasm getrandom backend.
       - name: clippy — wasm32 with the internal backup engine
         run: cargo clippy -p taladb-web --target wasm32-unknown-unknown --features taladb-core/backup-internals -- -D warnings
 

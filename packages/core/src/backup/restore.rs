@@ -181,6 +181,7 @@ impl RestoreJob {
         CancelToken::new(&self.cancel, &self.resources)
     }
 
+    #[cfg(any(test, feature = "backup-internals"))]
     pub fn progress(&self) -> RestoreProgress {
         RestoreProgress {
             bytes_read: self.reader.bytes_read(),
@@ -244,6 +245,7 @@ impl RestoreJob {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "backup-internals"))]
     /// One step: parse `fragment` and write every complete record in it.
     pub fn push(&mut self, fragment: &[u8]) -> Result<RestoreProgress, TalaDbError> {
         let result = self.check_live().and_then(|()| self.push_inner(fragment));
@@ -262,6 +264,7 @@ impl RestoreJob {
         }
     }
 
+    #[cfg(any(test, feature = "backup-internals"))]
     fn push_inner(&mut self, fragment: &[u8]) -> Result<(), TalaDbError> {
         self.load(fragment, false).map(|_| ())
     }
@@ -411,6 +414,9 @@ fn encrypted(
 // ---------------------------------------------------------------------------
 
 /// Points where a test can make a restore fail, or simulate a crash.
+// The staging, link and salt points belong to native file publication, which
+// wasm32 does not compile; they are never constructed there.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultPoint {
     CreateStaging,

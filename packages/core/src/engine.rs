@@ -92,7 +92,7 @@ pub trait StorageBackend: Send + Sync {
     /// answer each time: an unknown source is recorded as encrypted, an
     /// unknown destination counts as plaintext. Internal to the backup engine
     /// (compiled only with it) until M4 decides the public shape.
-    #[cfg(any(test, feature = "backup-internals"))]
+    #[cfg(any(test, feature = "backup"))]
     #[doc(hidden)]
     fn encrypts_at_rest(&self) -> Option<bool> {
         None
@@ -354,8 +354,26 @@ pub struct RedbBackend {
     eventual: AtomicBool,
 }
 
+/// A redb builder with the page cache set when `cache_bytes` is given, after
+/// checking it against the supported range. `None` leaves redb's default.
+fn builder_with_cache(cache_bytes: Option<usize>) -> Result<redb::Builder, TalaDbError> {
+    let mut builder = Database::builder();
+    if let Some(bytes) = cache_bytes {
+        builder.set_cache_size(crate::config::validate_storage_cache_bytes(bytes)?);
+    }
+    Ok(builder)
+}
+
 impl RedbBackend {
     pub fn open(path: &Path) -> Result<Self, TalaDbError> {
+        Self::open_with_cache(path, None)
+    }
+
+    /// [`open`](Self::open) with a redb page cache of `cache_bytes`
+    /// ([`TalaDbConfig::storage_cache_bytes`](crate::TalaDbConfig::storage_cache_bytes)).
+    /// `None` is exactly `open`.
+    pub fn open_with_cache(path: &Path, cache_bytes: Option<usize>) -> Result<Self, TalaDbError> {
+        let builder = builder_with_cache(cache_bytes)?;
         // A database written before the redb 4 bump is in a format redb 4 refuses
         // outright. Bring it forward first — this is a no-op for a file that is
         // already current, and for one that does not exist yet.
@@ -366,7 +384,7 @@ impl RedbBackend {
         #[cfg(all(feature = "legacy-migration", not(target_arch = "wasm32")))]
         crate::migrate::migrate_file_if_needed(path)?;
 
-        let db = Database::create(path).map_err(|e| {
+        let db = builder.create(path).map_err(|e| {
             let msg = e.to_string();
             if crate::migrate::is_legacy_format_error(&msg) {
                 TalaDbError::Storage(crate::migrate::LEGACY_BACKEND_HELP.to_string())
@@ -382,7 +400,14 @@ impl RedbBackend {
     }
 
     pub fn open_in_memory() -> Result<Self, TalaDbError> {
-        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        Self::open_in_memory_with_cache(None)
+    }
+
+    /// [`open_in_memory`](Self::open_in_memory) with a redb page cache of
+    /// `cache_bytes`. `None` is exactly `open_in_memory`.
+    pub fn open_in_memory_with_cache(cache_bytes: Option<usize>) -> Result<Self, TalaDbError> {
+        let db = builder_with_cache(cache_bytes)?
+            .create_with_backend(redb::backends::InMemoryBackend::new())?;
         Ok(Self {
             db: Arc::new(RwLock::new(Some(db))),
             write_gate: Mutex::new(()),
@@ -394,20 +419,28 @@ impl RedbBackend {
     pub fn open_with_redb_backend<B: redb::StorageBackend + 'static>(
         backend: B,
     ) -> Result<Self, TalaDbError> {
+        Self::open_with_redb_backend_and_cache(backend, None)
+    }
+
+    /// [`open_with_redb_backend`](Self::open_with_redb_backend) with a redb
+    /// page cache of `cache_bytes`. `None` is exactly `open_with_redb_backend`.
+    pub fn open_with_redb_backend_and_cache<B: redb::StorageBackend + 'static>(
+        backend: B,
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
+        let builder = builder_with_cache(cache_bytes)?;
         // A custom backend (OPFS in the browser, anything host-supplied) has no
         // filesystem to copy and rename, so the migration that `open` performs is
         // not available here. Translate redb's "manual upgrade required", which
         // does not say *how*, into something the caller can act on.
-        let db = Database::builder()
-            .create_with_backend(backend)
-            .map_err(|e| {
-                let msg = e.to_string();
-                if crate::migrate::is_legacy_format_error(&msg) {
-                    TalaDbError::Storage(crate::migrate::LEGACY_BACKEND_HELP.to_string())
-                } else {
-                    TalaDbError::from(e)
-                }
-            })?;
+        let db = builder.create_with_backend(backend).map_err(|e| {
+            let msg = e.to_string();
+            if crate::migrate::is_legacy_format_error(&msg) {
+                TalaDbError::Storage(crate::migrate::LEGACY_BACKEND_HELP.to_string())
+            } else {
+                TalaDbError::from(e)
+            }
+        })?;
         Ok(Self {
             db: Arc::new(RwLock::new(Some(db))),
             write_gate: Mutex::new(()),
@@ -422,7 +455,7 @@ impl RedbBackend {
     /// validation, so redb's 1 GiB default cache would only raise peak memory
     /// (M0 R-03). The legacy-format migration is skipped: an empty file the
     /// caller created has no legacy format to migrate.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "backup")))]
     pub(crate) fn create_staging(
         file: std::fs::File,
         cache_bytes: usize,
@@ -457,7 +490,7 @@ impl RedbBackend {
 }
 
 impl StorageBackend for RedbBackend {
-    #[cfg(any(test, feature = "backup-internals"))]
+    #[cfg(any(test, feature = "backup"))]
     fn encrypts_at_rest(&self) -> Option<bool> {
         Some(false)
     }

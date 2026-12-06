@@ -25,6 +25,20 @@
 //! final chunk authenticates and the trailer matches → only then validation,
 //! migration and no-clobber publication run. A cancelled or failed job
 //! publishes nothing and removes what it created.
+//!
+//! **Authenticated surface only (RB-M2-03).** With the production `backup`
+//! feature, the jobs here are the only way into the engine from outside the
+//! crate. The plaintext M1 jobs they wrap cannot be named; the checks below
+//! run as doctests in a `backup` build without `backup-internals`.
+#![cfg_attr(
+    all(feature = "backup", not(feature = "backup-internals")),
+    doc = "```compile_fail\nlet _ = taladb::backup::begin_backup;\n```",
+    doc = "```compile_fail\nfn f(_: taladb::backup::BackupJob) {}\n```",
+    doc = "```compile_fail\nfn f(_: taladb::backup::writer::BackupJob) {}\n```",
+    doc = "```compile_fail\nfn f(_: taladb::backup::restore::RestoreJob) {}\n```",
+    doc = "```compile_fail\nlet _ = taladb::backup::reader::TdbsReader::new;\n```",
+    doc = "```\nlet _ = taladb::backup::secure::begin_secure_backup;\nlet _ = taladb::backup::secure::verify_backup;\nfn f(_: taladb::backup::secure::SecureRestoreJob) {}\n```"
+)]
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,7 +57,7 @@ use super::container::{
 use super::reader::{TdbsLimits, TdbsReader, TdbsSink};
 use super::restore::{RestoreJob, RestoreOptions, Restored};
 use super::writer::{BackupJob, BackupProgress, BackupStep, cancelled_error};
-use super::{CancelToken, StepBudget, begin_backup, lock};
+use super::{CancelToken, StepBudget, begin_plaintext_backup, lock};
 
 // ---------------------------------------------------------------------------
 // Payload: manifest and trailer
@@ -801,7 +815,7 @@ pub fn begin_secure_backup(
     let sealer = ChunkSealer::new(&stream_key, &header)?;
     drop(stream_key);
 
-    let inner = begin_backup(db)?;
+    let inner = begin_plaintext_backup(db)?;
     let manifest = BackupManifest {
         producer: env!("CARGO_PKG_VERSION").to_owned(),
         storage_schema: inner.schema_version()?,
@@ -1167,6 +1181,46 @@ impl SecureRestoreJob {
     ) -> Result<Self, TalaDbError> {
         super::load::require_empty(backend.as_ref())?;
         Self::new(Destination::Backend(backend), key, options)
+    }
+
+    /// Restore into `raw`, a fresh and empty backend that the caller created
+    /// for this restore alone (the browser's private OPFS staging file).
+    ///
+    /// With [`RestoreOptions::destination_passphrase`] set, the database is
+    /// encrypted under it with `salt`. The caller generates that salt freshly
+    /// and stores it beside the staging file, and never takes it from the
+    /// source or an existing database. Without a passphrase, `salt` must be
+    /// `None`. Anything else is refused before work starts. The source's
+    /// encryption policy then applies as for [`into_backend`](Self::into_backend).
+    pub fn into_fresh_backend(
+        raw: Box<dyn StorageBackend>,
+        salt: Option<[u8; 16]>,
+        key: BackupKey<'_>,
+        options: &SecureRestoreOptions,
+    ) -> Result<Self, TalaDbError> {
+        super::load::require_empty(raw.as_ref())?;
+        let backend: Box<dyn StorageBackend> = match (&options.restore.destination_passphrase, salt)
+        {
+            (Some(p), _) if p.is_empty() => {
+                return Err(TalaDbError::Config(
+                    "encryption passphrase must not be empty".into(),
+                ));
+            }
+            (Some(p), Some(salt)) => {
+                let key =
+                    crate::crypto::derive_key(p, &salt, crate::crypto::MIN_PBKDF2_ITERATIONS)?;
+                Box::new(crate::crypto::EncryptedBackend::new(Arc::from(raw), key))
+            }
+            (None, None) => raw,
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(TalaDbError::Config(
+                    "an encrypted restore destination needs a fresh salt, and a \
+                         plaintext one must have none"
+                        .into(),
+                ));
+            }
+        };
+        Self::into_backend(backend, key, options)
     }
 
     /// Cancels from any thread. Before staging exists the next step fails;

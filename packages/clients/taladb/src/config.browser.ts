@@ -25,6 +25,14 @@ export interface TalaDbConfig {
   vector_cache_bytes?: number;
   /** Device/host memory hint in bytes for adaptive sizing; fixed budgets take precedence. */
   vector_cache_memory_bytes?: number;
+  /**
+   * Storage-engine (redb) page cache for this database, in bytes, fixed when
+   * it opens. Omitted: 128 MiB in the browser; the engine default (a 1 GiB
+   * ceiling that fills only as pages are read) on Node.js and React Native.
+   * From 1 MiB to 1 GiB in the browser (64 GiB on Node.js). Separate from
+   * `vector_cache_bytes`. See docs/guide/web.md#storage-cache.
+   */
+  storage_cache_bytes?: number;
   sync?: SyncConfig;
 }
 
@@ -40,6 +48,9 @@ const ENDPOINT_FIELDS = [
 ] as const;
 
 export function validateConfig(config: TalaDbConfig): void {
+  if (config.storage_cache_bytes !== undefined && (!Number.isSafeInteger(config.storage_cache_bytes) || config.storage_cache_bytes < 1024 * 1024 || config.storage_cache_bytes > 1024 * 1024 * 1024)) {
+    throw new Error("TalaDB config: storage_cache_bytes must be an integer from 1 MiB (1048576) to 1 GiB (1073741824)");
+  }
   if (config.vector_cache_memory_bytes !== undefined && (!Number.isSafeInteger(config.vector_cache_memory_bytes) || config.vector_cache_memory_bytes <= 0)) {
     throw new Error("TalaDB config: vector_cache_memory_bytes must be a positive safe integer");
   }

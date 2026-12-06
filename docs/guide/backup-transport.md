@@ -6,7 +6,7 @@ description: Upload and download encrypted TalaDB backups through presigned URLs
 # Backup transport (provisional)
 
 ::: warning Provisional, not yet released
-`taladb/backup` is part of the v0.14.0 backup work and is not in a published release. Its API may change until the platform bindings (`db.backup()`, `verifyBackup()`, `restoreBackup()`) land. Every example below that calls those bindings is marked **(provisional)**.
+`taladb/backup` is part of the v0.14.0 backup work and is not in a published release. Its API may change before v0.14.0. The browser bindings it moves files for (`db.backup()`, `verifyBackup()`, `restoreBackup()`) are described in [Encrypted backup and restore](./backup.md); React Native and Node.js bindings are not available yet. Every example below that calls those bindings is marked **(provisional)**.
 :::
 
 `taladb/backup` moves a finished, encrypted backup file between a device and storage that **your** application controls. It is optional and has no dependencies. Importing it never loads the database engine.
@@ -113,7 +113,15 @@ The transport sends no cookies and no referrer, and it never follows a redirect.
 
 Each backup gets its own key. `createBackupObjectKey` uses the backup's id, or 128 random bits from `crypto.getRandomValues`. On Node 18, and on React Native without a `crypto` polyfill, pass `backupId`. The key contains no database, collection or document names. Keep your `prefix` free of sensitive values too, because object keys appear in provider logs.
 
-A unique name does not by itself make an object immutable. By default the transport sends `If-None-Match: *`, which asks the provider to refuse a `PUT` to a key that already exists. Amazon S3, Cloudflare R2 and MinIO document support for it. Other providers may ignore it or use their own header (Google Cloud Storage uses `x-goog-if-generation-match: 0`, which your backend can return in `headers`). Set `conditionalCreate: false` only for a provider that rejects the header. For hard guarantees, enable object versioning or object lock on the bucket.
+A unique name does not by itself make an object immutable. By default the transport sends `If-None-Match: *`, which asks the provider to refuse a `PUT` to a key that already exists. Your backend may return that header itself, but only with the value `*`. If it returns another `If-None-Match` value or an `If-Match`, either of which could let the provider replace an existing object, the upload is refused before anything is sent.
+
+| Provider | `If-None-Match: *` |
+|---|---|
+| MinIO | Tested by TalaDB |
+| Amazon S3, Cloudflare R2 | Documented by the provider; not tested by TalaDB |
+| Others | Unknown. Google Cloud Storage documents its own `x-goog-if-generation-match: 0`, which your backend can return in `headers` beside `If-None-Match: *`. TalaDB has not tested it |
+
+`conditionalCreate: false` drops the header and passes your backend's headers through unchanged. **This weakens the guarantee:** a retry, or a key reused by mistake, can then replace an existing backup. Use it only for a provider that rejects the header, and prefer object versioning or object lock on that bucket. Object versioning or object lock is the hard guarantee in either mode.
 
 ## Retries, failures and cancellation
 
@@ -123,9 +131,11 @@ A unique name does not by itself make an object immutable. By default the transp
 - There are no built-in timeouts: a stalled server waits for as long as the connection stays open. Pass `AbortSignal.timeout(ms)`, or a signal you abort when progress stops, sized for your largest backup.
 - A failed upload never deletes or replaces anything: not your local backup file, not earlier backups, not your database. Local reads and writes are unaffected by the transport at all.
 
-**A lost response.** An upload can reach the provider while its response is lost. The retry then finds the key taken (`412`). The transport does not assume that the existing object is this backup. It asks your `stat` callback for the object's size and SHA-256. If both match the artifact (pass its `sha256` to `upload`), the upload resolves with `outcome: 'reconciled'`. If the size or hash differs, a different object holds the key, and the upload fails with `already-exists` (`error.upload` is `'not-stored'`). If the transport cannot tell, because there is no `stat`, no hash or another key in the answer, it fails with `outcome-unknown` (`'unknown'`). The same is true when a retry cannot even be made after an attempt that may have landed. To settle an unknown outcome, download that object and verify it with your key: the verified backup id tells you whether it is this backup.
+**A lost response.** An upload can reach the provider while its response is lost. The retry then finds the key taken (`412`). The transport does not assume that the existing object is this backup. It asks your `stat` callback for the object's size and SHA-256. If both match the artifact (pass its `sha256` to `upload`), the upload resolves with `outcome: 'reconciled'`. If the size or hash differs, a different object holds the key, and the upload fails with `already-exists` (`error.upload` is `'not-stored'`). If the transport cannot tell, because there is no `stat`, no hash or another key in the answer, it fails with `outcome-unknown` (`'unknown'`). The same is true when a retry cannot even be made after an attempt that may have landed.
 
-Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `status` and the number of `attempts`. For uploads they also have `upload`: `'not-stored'` or `'unknown'`. Error messages never contain URLs, query strings, header values or response bodies, so they are safe to log. Argument mistakes (a path string as the source, a malformed key) are `TypeError`s. An error thrown by your own callback is passed through unchanged, unless an earlier attempt may have stored the object; it then becomes the `cause` of an `outcome-unknown` error.
+Any `5xx` answer counts as "may have landed", `503` included: a proxy or gateway can fail or shed load after the store has kept the whole object. Only a `4xx` (the request was refused before processing) or a connection that never opened counts as "not stored". To settle an unknown outcome, download that object and verify it with your key: the verified backup id tells you whether it is this backup.
+
+Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `status` and the number of `attempts`. For uploads they also have `upload`: `'not-stored'` or `'unknown'`. Error messages never contain URLs, query strings, header values or response bodies, so they are safe to log. Argument mistakes (a path string as the source, a malformed key) are `TypeError`s. An error thrown by your own callback (or by your artifact source) is passed through unchanged, unless an earlier attempt may have stored the object. In that case the transport raises its own `outcome-unknown` error, which names the stage that failed and the error's name, and does **not** nest your error, because your error may quote a presigned URL. The transport's errors nest only its own errors, plus your `AbortSignal`'s `reason`, which is a value you chose. TalaDB does not sanitize errors that your own code throws or logs: keep presigned URLs out of them.
 
 ## Limits
 

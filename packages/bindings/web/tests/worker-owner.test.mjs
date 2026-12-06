@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 // The production worker runs unchanged except for its WASM import. This fake
 // engine/storage isolates ownership, async ordering, and acknowledgement logic.
 const source = readFileSync(new URL('../worker/taladb.worker.js', import.meta.url), 'utf8')
-  .replace("import { adaptiveConfigJson } from './cache-config.js';", readFileSync(new URL('../worker/cache-config.js', import.meta.url), 'utf8').replace('export function', 'function'))
+  .replace("import { adaptiveConfigJson, storageCacheConfigJson } from './cache-config.js';", readFileSync(new URL('../worker/cache-config.js', import.meta.url), 'utf8').replaceAll('export function', 'function').replaceAll('export const', 'const'))
   // Only the module import is replaced, so the worker's own load caching runs.
   .replace("await import(/* @vite-ignore */ '../pkg/taladb_web.js')", 'await importWasm()');
 class MockDB {
