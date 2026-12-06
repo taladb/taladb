@@ -181,6 +181,7 @@ impl RestoreJob {
         CancelToken::new(&self.cancel, &self.resources)
     }
 
+    #[cfg(any(test, feature = "backup-internals"))]
     pub fn progress(&self) -> RestoreProgress {
         RestoreProgress {
             bytes_read: self.reader.bytes_read(),
@@ -244,6 +245,7 @@ impl RestoreJob {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "backup-internals"))]
     /// One step: parse `fragment` and write every complete record in it.
     pub fn push(&mut self, fragment: &[u8]) -> Result<RestoreProgress, TalaDbError> {
         let result = self.check_live().and_then(|()| self.push_inner(fragment));
@@ -262,6 +264,7 @@ impl RestoreJob {
         }
     }
 
+    #[cfg(any(test, feature = "backup-internals"))]
     fn push_inner(&mut self, fragment: &[u8]) -> Result<(), TalaDbError> {
         self.load(fragment, false).map(|_| ())
     }

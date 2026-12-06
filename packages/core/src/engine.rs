@@ -92,7 +92,7 @@ pub trait StorageBackend: Send + Sync {
     /// answer each time: an unknown source is recorded as encrypted, an
     /// unknown destination counts as plaintext. Internal to the backup engine
     /// (compiled only with it) until M4 decides the public shape.
-    #[cfg(any(test, feature = "backup-internals"))]
+    #[cfg(any(test, feature = "backup"))]
     #[doc(hidden)]
     fn encrypts_at_rest(&self) -> Option<bool> {
         None
@@ -455,7 +455,7 @@ impl RedbBackend {
     /// validation, so redb's 1 GiB default cache would only raise peak memory
     /// (M0 R-03). The legacy-format migration is skipped: an empty file the
     /// caller created has no legacy format to migrate.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "backup")))]
     pub(crate) fn create_staging(
         file: std::fs::File,
         cache_bytes: usize,
@@ -490,7 +490,7 @@ impl RedbBackend {
 }
 
 impl StorageBackend for RedbBackend {
-    #[cfg(any(test, feature = "backup-internals"))]
+    #[cfg(any(test, feature = "backup"))]
     fn encrypts_at_rest(&self) -> Option<bool> {
         Some(false)
     }

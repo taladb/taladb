@@ -183,6 +183,7 @@ impl TdbsReader {
         }
     }
 
+    #[cfg(any(test, feature = "backup-internals"))]
     /// Why the stream was refused, if it was refused for its structure.
     pub fn malformed(&self) -> Option<Malformed> {
         self.malformed

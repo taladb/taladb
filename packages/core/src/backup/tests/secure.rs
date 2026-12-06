@@ -1138,6 +1138,286 @@ fn staged_hnsw_metadata_garbage_fails_safely() {
 }
 
 // ---------------------------------------------------------------------------
+// RB-M2-07 (v0.14.0 M4-A): semantically invalid, well-formed metadata
+// ---------------------------------------------------------------------------
+
+/// Every kind of index, so every kind of metadata record exists.
+fn every_index_db() -> Database {
+    let db = rich_db();
+    let c = db.collection("items").unwrap();
+    c.create_compound_index(&["n", "body"]).unwrap();
+    let h = db.collection("graph").unwrap();
+    h.create_vector_index(
+        "v",
+        4,
+        None,
+        Some(crate::HnswOptions {
+            m: 4,
+            ef_construction: 8,
+        }),
+    )
+    .unwrap();
+    for n in 0..30 {
+        h.insert(vec![(
+            "v".into(),
+            Value::Array((0..4).map(|i| Value::Float(f64::from(n * 4 + i))).collect()),
+        )])
+        .unwrap();
+    }
+    let _ = h.upgrade_vector_index("v");
+    db
+}
+
+/// Every read and write an application can make, on every collection. Errors
+/// are acceptable; a panic is not.
+fn exercise_widely(db: &Database) {
+    use crate::aggregate::{Accumulator, GroupKey, Stage};
+    use crate::{Filter, Update, VectorQueryOptions, VectorSearchMode};
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let _ = db.list_collection_names();
+        for name in ["items", "graph"] {
+            let Ok(c) = db.collection(name) else { continue };
+            let _ = c.list_indexes();
+            let _ = c.find(Filter::All);
+            let _ = c.count(Filter::All);
+            let _ = c.find(Filter::Eq("n".into(), Value::Int(3)));
+            let _ = c.find(Filter::Gte("n".into(), Value::Int(5)));
+            let _ = c.find(Filter::And(vec![
+                Filter::Eq("n".into(), Value::Int(3)),
+                Filter::Eq("body".into(), Value::Str("word3 common".into())),
+            ]));
+            let _ = c.aggregate(vec![
+                Stage::Match(Filter::All),
+                Stage::Group {
+                    key: GroupKey::Null,
+                    accumulators: vec![("c".into(), Accumulator::Count)],
+                },
+            ]);
+            for mode in [
+                VectorSearchMode::Exact,
+                VectorSearchMode::Ann,
+                VectorSearchMode::Auto,
+            ] {
+                let o = VectorQueryOptions {
+                    mode,
+                    ..Default::default()
+                };
+                let _ = c.search_vectors("v", &[1.0, 2.0, 3.0, 4.0], 5, None, &o);
+            }
+            let _ = c.search_text("body", "common word3", 5);
+            let _ = c.hybrid_search(crate::fts::HybridQuery::new(
+                "body",
+                "common",
+                "v",
+                &[1.0, 2.0, 3.0, 4.0],
+                5,
+            ));
+            let _ = c.insert(vec![
+                ("n".into(), Value::Int(99)),
+                ("body".into(), Value::Str("new common".into())),
+                (
+                    "v".into(),
+                    Value::Array((0..4).map(|i| Value::Float(f64::from(i))).collect()),
+                ),
+            ]);
+            let _ = c.update_many(
+                Filter::Gte("n".into(), Value::Int(0)),
+                Update::Set(vec![("body".into(), Value::Str("rewritten common".into()))]),
+            );
+            let _ = c.delete_one(Filter::Eq("n".into(), Value::Int(1)));
+            let _ = c.upgrade_vector_index("v");
+            let _ = c.find_nearest("v", &[1.0, 2.0, 3.0, 4.0], 3, None);
+        }
+        let _ = db.compact();
+    }));
+    assert!(r.is_ok(), "malformed authenticated metadata caused a panic");
+}
+
+/// Replace one metadata record of `table` (matched by prefix) with `value`.
+fn with_record(kv: &Kv, table_prefix: &str, value: Vec<u8>) -> Vec<Kv> {
+    let mut out = Vec::new();
+    for (t, rows) in kv {
+        if !t.starts_with(table_prefix) {
+            continue;
+        }
+        for k in rows.keys() {
+            let mut m = kv.clone();
+            m.get_mut(t).unwrap().insert(k.clone(), value.clone());
+            out.push(m);
+        }
+    }
+    assert!(!out.is_empty(), "no record under {table_prefix}");
+    out
+}
+
+/// RB-M2-07: a writer holding the key can produce metadata that decodes
+/// cleanly but is wrong. Restore validates structure, not semantics (see the
+/// module docs), so each such database is restored and then used: it may
+/// refuse queries, it must not panic, and it is always a new database, so no
+/// existing one can be corrupted by it.
+#[test]
+fn well_formed_but_invalid_metadata_never_panics() {
+    use crate::bm25::FtsStats;
+    use crate::index::{CompoundIndexDef, IndexDef};
+    use crate::vector::{HnswOptions, VectorDef, VectorMetric};
+    let kv = dump(&every_index_db());
+    {
+        // The battery is not vacuous: on the unmodified restore, every path
+        // it drives returns data.
+        use crate::{Filter, VectorQueryOptions, VectorSearchMode};
+        let art = seal_payload(&payload(&manifest(CURRENT_SCHEMA_VERSION, false), &kv));
+        let db = restore_mem(&art, 7777).expect("baseline restore");
+        let items = db.collection("items").unwrap();
+        assert_eq!(
+            items
+                .find(Filter::Eq("n".into(), Value::Int(3)))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!items.search_text("body", "common", 5).unwrap().is_empty());
+        assert!(
+            !items
+                .find_nearest("v", &[1.0, 2.0, 3.0, 4.0], 3, None)
+                .unwrap()
+                .is_empty()
+        );
+        let ann = VectorQueryOptions {
+            mode: VectorSearchMode::Ann,
+            ..Default::default()
+        };
+        let r = db
+            .collection("graph")
+            .unwrap()
+            .search_vectors("v", &[1.0, 2.0, 3.0, 4.0], 3, None, &ann)
+            .unwrap();
+        assert_eq!(
+            r.execution.path, "hnsw",
+            "the HNSW graph is restored and used"
+        );
+        assert_eq!(r.hits.len(), 3);
+    }
+    restore_and_exercise_widely(&kv).expect("baseline");
+    let pc = |v: &dyn erased::Encode| v.encode();
+    let mut cases: Vec<(String, Vec<Kv>)> = Vec::new();
+    for dims in [0usize, 1, 3, 1 << 32, 1 << 40] {
+        for coll in ["items", "graph"] {
+            let def = VectorDef {
+                collection: coll.into(),
+                field: "v".into(),
+                dimensions: dims,
+                metric: VectorMetric::Cosine,
+            };
+            cases.push((
+                format!("vector dims {dims} ({coll})"),
+                with_record(&kv, crate::vector::META_VECTOR_TABLE, pc(&def)),
+            ));
+        }
+    }
+    for (doc_count, total_len) in [
+        (0, 0),
+        (0, 100),
+        (1, 0),
+        (u64::MAX, u64::MAX),
+        (u64::MAX, 0),
+    ] {
+        cases.push((
+            format!("fts stats {doc_count}/{total_len}"),
+            with_record(
+                &kv,
+                "fts_stats::",
+                pc(&FtsStats {
+                    doc_count,
+                    total_len,
+                }),
+            ),
+        ));
+    }
+    for (m, ef) in [(0u32, 0u32), (1, 1), (u32::MAX, u32::MAX), (4, 0)] {
+        cases.push((
+            format!("hnsw options m={m} ef={ef}"),
+            with_record(
+                &kv,
+                crate::vector::META_HNSW_TABLE,
+                pc(&HnswOptions {
+                    m,
+                    ef_construction: ef,
+                }),
+            ),
+        ));
+    }
+    for field in ["", "missing", "body"] {
+        cases.push((
+            format!("btree def field {field:?}"),
+            with_record(
+                &kv,
+                crate::index::META_INDEXES_TABLE,
+                pc(&IndexDef {
+                    collection: "items".into(),
+                    field: field.into(),
+                }),
+            ),
+        ));
+    }
+    for fields in [
+        vec![],
+        vec!["n".to_string(), "n".to_string()],
+        (0..64).map(|i| format!("f{i}")).collect(),
+    ] {
+        cases.push((
+            format!("compound def {} fields", fields.len()),
+            with_record(
+                &kv,
+                crate::index::META_COMPOUND_TABLE,
+                pc(&CompoundIndexDef {
+                    collection: "items".into(),
+                    fields,
+                }),
+            ),
+        ));
+    }
+    cases.push((
+        "array counts saturated".into(),
+        with_record(
+            &kv,
+            crate::index::META_INDEX_ARRAYS_TABLE,
+            u64::MAX.to_le_bytes().to_vec(),
+        )
+        .into_iter()
+        .collect(),
+    ));
+    let mut restored = 0;
+    for (name, variants) in &cases {
+        for m in variants {
+            match restore_and_exercise_widely(m) {
+                Ok(()) => restored += 1,
+                Err(e) => eprintln!("{name}: refused at restore: {e}"),
+            }
+        }
+    }
+    // Not vacuous: most cases get past restore and are queried.
+    assert!(restored > cases.len() / 2, "only {restored} cases restored");
+}
+
+fn restore_and_exercise_widely(kv: &Kv) -> Result<(), TalaDbError> {
+    let art = seal_payload(&payload(&manifest(CURRENT_SCHEMA_VERSION, false), kv));
+    let db = restore_mem(&art, 7777)?;
+    exercise_widely(&db);
+    Ok(())
+}
+
+mod erased {
+    pub trait Encode {
+        fn encode(&self) -> Vec<u8>;
+    }
+    impl<T: serde::Serialize> Encode for T {
+        fn encode(&self) -> Vec<u8> {
+            postcard::to_allocvec(self).unwrap()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Review fixes (M2 independent review)
 // ---------------------------------------------------------------------------
 
@@ -1155,6 +1435,59 @@ impl StorageBackend for Opaque {
     fn begin_owned_read(&self) -> Result<Box<dyn crate::engine::ReadTxn + Send>, TalaDbError> {
         self.0.begin_owned_read()
     }
+}
+
+/// RB-M2-05: the browser's own open paths classify their sources. OPFS is a
+/// custom redb backend under `RedbBackend::open_with_redb_backend*` (plaintext);
+/// an encrypted OPFS database goes through `open_encrypted_backend`; the
+/// IndexedDB fallback is `restore_from_snapshot*` in memory (plaintext). The
+/// manifest records each correctly; only an unknown wrapper falls back to the
+/// fail-closed answer (next test).
+#[test]
+fn the_browser_open_paths_classify_their_source_encryption() {
+    use redb::backends::InMemoryBackend;
+    let opfs_like = Database::open_with_backend(Box::new(
+        RedbBackend::open_with_redb_backend_and_cache(InMemoryBackend::new(), Some(1 << 20))
+            .unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(opfs_like.backend().encrypts_at_rest(), Some(false));
+    small_fill(&opfs_like);
+    assert!(
+        !verify_raw(&backup_raw(&opfs_like))
+            .unwrap()
+            .manifest
+            .source_encrypted
+    );
+
+    let salt = [7u8; 16];
+    let enc_opfs_like = Database::open_encrypted_backend(
+        Box::new(RedbBackend::open_with_redb_backend(InMemoryBackend::new()).unwrap()),
+        "browser-pass",
+        Some(&salt),
+    )
+    .unwrap();
+    assert_eq!(enc_opfs_like.backend().encrypts_at_rest(), Some(true));
+    small_fill(&enc_opfs_like);
+    assert!(
+        verify_raw(&backup_raw(&enc_opfs_like))
+            .unwrap()
+            .manifest
+            .source_encrypted
+    );
+
+    let idb_fallback = Database::restore_from_snapshot_with_storage_cache(
+        &opfs_like.export_snapshot().unwrap(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(idb_fallback.backend().encrypts_at_rest(), Some(false));
+    assert!(
+        !verify_raw(&backup_raw(&idb_fallback))
+            .unwrap()
+            .manifest
+            .source_encrypted
+    );
 }
 
 /// Review finding 5: an unknown backend fails closed on both sides.

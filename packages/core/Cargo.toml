@@ -46,8 +46,8 @@ sha2             = { version = "0.11", optional = true }
 zeroize          = { version = "1.7",  optional = true, features = ["derive"] }
 # STREAM online AEAD (RustCrypto) for the authenticated backup container (v0.14.0
 # M2, decision D-01). Pure Rust, no `unsafe`, depends only on `aead` (already in
-# the tree through aes-gcm). Optional and enabled only by `backup-internals`, so
-# no shipping build links it until the backup API is public.
+# the tree through aes-gcm). Optional and enabled only by `backup`, so a build
+# without backup support does not link it.
 aead-stream      = { version = "0.6.0", optional = true }
 # Config parsing — JSON always; YAML only behind `config-yaml`.
 serde_json = { version = "1.0", features = ["preserve_order"] }
@@ -84,17 +84,21 @@ config-yaml  = ["dep:serde_norway"]
 # TalaDB release has no v2 databases in the field and should not pay for the
 # reader. One that has been live needs it, or its users' data becomes unreachable.
 legacy-migration = ["dep:redb2"]
-# UNSTABLE, NOT A SUPPORTED API. Compiles the internal streaming backup and
-# restore engine (`taladb::backup`) for TalaDB's own fuzz targets and
-# benchmarks. Its payload is unauthenticated until the v0.14.0 backup container
-# lands; it may change or disappear in any release. Applications must not
-# enable it. The authenticated container (`TDBK`, M2) needs the encryption
-# primitives and the STREAM construction, and wipes the AES key schedule, the
-# GHASH key and the HMAC key state on drop (`zeroize` features of crates
-# already in the tree; `aes/zeroize` needs `zeroize` 1.9 or later). Only the
-# backup container gains the wipe: at-rest value encryption builds a cipher
-# per value and is unchanged unless this feature is also enabled.
-backup-internals = ["encryption", "dep:aead-stream", "hmac/zeroize", "aes-gcm/zeroize"]
+# Encrypted, authenticated backup and restore (`taladb::backup`, v0.14.0).
+# PROVISIONAL until v0.14.0 is released: signatures may still change. Exposes
+# only the authenticated `TDBK` jobs (`backup::secure`) and their format
+# (`backup::container`); there is no plaintext backup or restore in this
+# surface (RB-M2-03). Needs the encryption primitives and the STREAM
+# construction, and wipes the AES key schedule, the GHASH key and the HMAC key
+# state on drop (`zeroize` features of crates already in the tree;
+# `aes/zeroize` needs `zeroize` 1.9 or later). Only the backup container gains
+# the wipe: at-rest value encryption builds a cipher per value and is unchanged
+# unless this feature is also enabled. The browser binding enables it.
+backup = ["encryption", "dep:aead-stream", "hmac/zeroize", "aes-gcm/zeroize"]
+# UNSTABLE, NOT A SUPPORTED API. `backup` plus the M1 building blocks it wraps:
+# the plaintext `TDBS` backup and restore jobs and the raw stream parser, for
+# TalaDB's own fuzz targets and benchmarks. Applications must not enable it.
+backup-internals = ["backup"]
 
 [[example]]
 name = "backup_memory"

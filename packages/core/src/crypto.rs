@@ -294,7 +294,7 @@ impl StorageBackend for EncryptedBackend {
         self.inner.close()
     }
 
-    #[cfg(any(test, feature = "backup-internals"))]
+    #[cfg(any(test, feature = "backup"))]
     fn encrypts_at_rest(&self) -> Option<bool> {
         Some(true)
     }

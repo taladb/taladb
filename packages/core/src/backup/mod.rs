@@ -1,9 +1,11 @@
-//! Streaming backup and restore engine (v0.14.0 M1, M2). **Internal.**
+//! Streaming backup and restore engine (v0.14.0 M1, M2, M4-A).
 //!
-//! Nothing here is a supported API. The module is compiled only for TalaDB's
-//! own tests, and for its fuzzers and benchmarks through the
-//! `backup-internals` feature, which is unstable and may change or disappear
-//! in any release. Public signatures are provisional until M4.
+//! The `backup` feature compiles the authenticated surface, [`secure`] and
+//! [`container`], which the browser binding uses. Its Rust signatures are
+//! provisional until v0.14.0 is released, so the module is hidden from the
+//! docs. The plaintext M1 building blocks below are reachable from outside
+//! the crate only with the unstable `backup-internals` feature, for TalaDB's
+//! own fuzzers and benchmarks (RB-M2-03).
 //!
 //! The M1 jobs ([`writer`], [`restore`]) move the plaintext `TDBS` v1
 //! key/value stream, with no authentication. They are building blocks: a
@@ -23,16 +25,35 @@
 //!   into a new database file through a staging file and no-clobber
 //!   publication ([`publish`]).
 
+// RB-M2-03 (v0.14.0 M4-A). The production `backup` feature exposes only the
+// authenticated surface: `secure` (the jobs) and `container` (the TDBK
+// format). The M1 plaintext jobs (`writer`, `restore`, `load`, `reader`,
+// `publish`) stay crate-private there: a binding cannot reach an
+// unauthenticated backup or restore. TalaDB's own tests, fuzz targets and
+// benchmarks see them through `backup-internals`.
+macro_rules! plaintext_module {
+    ($(#[$attr:meta])* $name:ident) => {
+        $(#[$attr])*
+        #[cfg(any(test, feature = "backup-internals"))]
+        pub mod $name;
+        $(#[$attr])*
+        #[cfg(not(any(test, feature = "backup-internals")))]
+        pub(crate) mod $name;
+    };
+}
+
 #[cfg(feature = "encryption")]
 pub mod container;
-pub mod load;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod publish;
-pub mod reader;
-pub mod restore;
+plaintext_module!(load);
+plaintext_module!(
+    #[cfg(not(target_arch = "wasm32"))]
+    publish
+);
+plaintext_module!(reader);
+plaintext_module!(restore);
 #[cfg(feature = "encryption")]
 pub mod secure;
-pub mod writer;
+plaintext_module!(writer);
 
 #[cfg(test)]
 mod tests;
@@ -43,10 +64,18 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use crate::Database;
 use crate::error::TalaDbError;
 
+// The option and progress types that the authenticated jobs' signatures use.
 pub use load::BatchLimits;
-pub use reader::{Malformed, TdbsLimits, TdbsReader, TdbsSink, TdbsSummary};
-pub use restore::{RestoreJob, RestoreOptions, RestoreProgress};
-pub use writer::{BackupJob, BackupProgress, BackupStep};
+pub use reader::TdbsLimits;
+pub use restore::{RestoreOptions, RestoreProgress, Restored};
+pub use writer::BackupProgress;
+// The plaintext jobs and the raw TDBS parser: internal builds only.
+#[cfg(any(test, feature = "backup-internals"))]
+pub use reader::{Malformed, TdbsReader, TdbsSink, TdbsSummary};
+#[cfg(any(test, feature = "backup-internals"))]
+pub use restore::RestoreJob;
+#[cfg(any(test, feature = "backup-internals"))]
+pub use writer::{BackupJob, BackupStep};
 
 pub(crate) const SNAPSHOT_MAGIC: &[u8; 4] = b"TDBS";
 pub(crate) const SNAPSHOT_VERSION: u32 = 1;
@@ -78,8 +107,15 @@ impl Default for StepBudget {
 ///
 /// The job registers its read transaction with `db`, so `Database::close`
 /// releases it at once even if the job is never stepped or dropped again.
-pub fn begin_backup(db: &Database) -> Result<BackupJob, TalaDbError> {
-    let job = BackupJob::begin(db.backend(), Arc::clone(&db.closed))?;
+#[cfg(any(test, feature = "backup-internals"))]
+pub fn begin_backup(db: &Database) -> Result<writer::BackupJob, TalaDbError> {
+    begin_plaintext_backup(db)
+}
+
+/// [`begin_backup`] for the authenticated job, which wraps it. Not reachable
+/// from outside the crate in a production `backup` build (RB-M2-03).
+pub(crate) fn begin_plaintext_backup(db: &Database) -> Result<writer::BackupJob, TalaDbError> {
+    let job = writer::BackupJob::begin(db.backend(), Arc::clone(&db.closed))?;
     db.register_backup(job.slot());
     Ok(job)
 }

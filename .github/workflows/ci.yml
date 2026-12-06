@@ -154,6 +154,13 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --all-features
 
+      # RB-M2-03 (v0.14.0 M4-A): with the production `backup` feature alone,
+      # the plaintext backup and restore jobs must not be nameable from outside
+      # the crate. `--all-features` turns on `backup-internals`, which exposes
+      # them, so these compile_fail doctests only run here.
+      - name: cargo test (production backup surface)
+        run: cargo test -p taladb --features backup --doc backup::secure
+
       # v0.14.0 M1 Gate B: no-clobber restore publication on this runner's
       # filesystem. The type is printed, not assumed: the probe's verdict is
       # only evidence for the filesystem it actually ran on.

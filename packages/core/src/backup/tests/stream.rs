@@ -506,6 +506,77 @@ fn backup_refuses_an_entry_over_64_mib() {
     );
 }
 
+/// Run a backup job under `limits` to its end, into a buffer.
+fn backup_under(db: &Database, limits: TdbsLimits) -> Result<Vec<u8>, TalaDbError> {
+    let mut job = begin_backup(db).expect("begin").with_limits(limits);
+    let mut out = Vec::new();
+    loop {
+        match job.step(&mut out, StepBudget::default()) {
+            Ok(BackupStep::Pending(_)) => {}
+            Ok(BackupStep::Finished(_)) => return Ok(out),
+            Err(e) => {
+                assert!(
+                    !job.holds_transaction(),
+                    "a refused job releases its transaction"
+                );
+                // Nothing past the limit was handed to the sink.
+                assert!(out.len() as u64 <= limits.max_input_bytes);
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// RB-M2-06: producer and consumer agree. The writer refuses, before writing
+/// past it, any stream that the reader would refuse under the same limits, so
+/// the default verifier accepts everything the default backup produces. At
+/// exactly the limit both sides accept.
+#[test]
+fn the_writer_stops_where_the_reader_would_refuse() {
+    let db = small_db();
+    let golden = db.export_snapshot().expect("export");
+    let entries: u64 = parse(&golden, &[usize::MAX], TdbsLimits::default())
+        .expect("parse")
+        .declared
+        .iter()
+        .map(|(_, n)| n)
+        .sum();
+    let exact = TdbsLimits {
+        max_input_bytes: golden.len() as u64,
+        max_total_entries: entries,
+        ..TdbsLimits::default()
+    };
+    let at_limit = backup_under(&db, exact).expect("a stream of exactly the limit is written");
+    assert_eq!(at_limit, golden);
+    parse(&at_limit, &[7, 4096], exact).expect("and read back under the same limits");
+
+    let short_bytes = TdbsLimits {
+        max_input_bytes: golden.len() as u64 - 1,
+        ..exact
+    };
+    let err = backup_under(&db, short_bytes).expect_err("one byte over");
+    assert!(err.to_string().contains("would exceed"), "{err}");
+    assert_eq!(
+        parse(&golden, &[usize::MAX], short_bytes).err(),
+        Some(Malformed::InputTooLarge),
+        "the reader refuses the same stream"
+    );
+
+    let short_entries = TdbsLimits {
+        max_total_entries: entries - 1,
+        ..exact
+    };
+    let err = backup_under(&db, short_entries).expect_err("one entry over");
+    assert!(err.to_string().contains("entries"), "{err}");
+    assert!(parse(&golden, &[usize::MAX], short_entries).is_err());
+
+    // The defaults the writer uses are the reader's defaults.
+    assert_eq!(
+        TdbsLimits::default().max_input_bytes,
+        crate::backup::reader::TdbsLimits::default().max_input_bytes
+    );
+}
+
 /// The legacy reader keeps accepting a future schema (G-03, deliberate); the
 /// strict restore refuses it before anything is published.
 #[test]

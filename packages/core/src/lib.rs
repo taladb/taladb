@@ -64,10 +64,11 @@
 
 pub mod aggregate;
 pub mod audit;
-// Streaming backup and restore (v0.14.0 M1): internal until the authenticated
-// container (M2) exists. Compiled only for TalaDB's own tests, fuzzers and
-// benchmarks; see the module docs.
-#[cfg(any(test, feature = "backup-internals"))]
+// Encrypted, authenticated backup and restore (v0.14.0). Compiled with the
+// `backup` feature (the browser binding enables it) and for TalaDB's own
+// tests. Hidden from the docs while the Rust signatures are provisional; see
+// the module docs.
+#[cfg(any(test, feature = "backup"))]
 #[doc(hidden)]
 pub mod backup;
 pub mod bm25;
@@ -334,7 +335,7 @@ pub struct Database {
     closed: Arc<std::sync::atomic::AtomicBool>,
     /// Read transactions held by backup jobs, so `close` can release them at
     /// once even if a job is never stepped or dropped again (v0.14.0 M1).
-    #[cfg(any(test, feature = "backup-internals"))]
+    #[cfg(any(test, feature = "backup"))]
     backup_slots: Arc<std::sync::Mutex<Vec<std::sync::Weak<backup::writer::TxnSlotInner>>>>,
 }
 
@@ -548,13 +549,13 @@ impl Database {
             watch_registries: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             search_cache: search_cache::new_shared_search_cache(),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            #[cfg(any(test, feature = "backup-internals"))]
+            #[cfg(any(test, feature = "backup"))]
             backup_slots: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
     /// Track a backup job's transaction for [`close`](Self::close).
-    #[cfg(any(test, feature = "backup-internals"))]
+    #[cfg(any(test, feature = "backup"))]
     pub(crate) fn register_backup(&self, slot: &backup::writer::TxnSlot) {
         let mut slots = self
             .backup_slots
@@ -790,7 +791,7 @@ impl Database {
             .evict_all();
         // Release every backup job's read transaction now. Collected first so
         // no two locks are held at once.
-        #[cfg(any(test, feature = "backup-internals"))]
+        #[cfg(any(test, feature = "backup"))]
         {
             let slots: Vec<_> = self
                 .backup_slots
