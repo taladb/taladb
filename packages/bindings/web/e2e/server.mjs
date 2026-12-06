@@ -6,7 +6,8 @@
 // so any path containing `@taladb/web/{pkg,worker}/` is routed to the workspace.
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 
 const HERE = new URL('.', import.meta.url).pathname;
@@ -30,6 +31,8 @@ let seq = 0;
 /** Webhook receiver behaviour, driven by /ctl/mode. */
 let mode = { status: 200, failFirst: 0, delayMs: 0 };
 let failCount = 0;
+/** Evaluation bridge state, per tab. */
+const bridge = {};
 /** Phase 10 object store: key -> bytes. */
 const objects = new Map();
 
@@ -91,6 +94,61 @@ const server = createServer(async (req, res) => {
     return json(res, 200, mode);
   }
 
+  // --- evaluation bridge (E2E_BRIDGE=1) --------------------------------------
+  // For browsers no automation library drives, such as real Safari: a tab
+  // opened on /bridge/<tab> long-polls for function sources, evaluates them
+  // and posts the results. The Node side (bridge.mjs) offers page.evaluate on
+  // top. Off unless E2E_BRIDGE is set.
+  if (process.env.E2E_BRIDGE && path.startsWith('/bridge/')) {
+    const tab = url.searchParams.get('tab') ?? '';
+    if (path === '/bridge/page.html') {
+      const html = (await readFile(join(HERE, 'index.html'), 'utf8')).replace('</body>', `<script type="module">
+        const tab = ${JSON.stringify(tab)};
+        await new Promise((r) => { const t = setInterval(() => { if (window.__ready) { clearInterval(t); r(); } }, 20); });
+        fetch('/bridge/hello?tab=' + tab, { method: 'POST' });
+        for (;;) {
+          const res = await fetch('/bridge/next?tab=' + tab);
+          if (res.status !== 200) continue;
+          const cmd = await res.json();
+          if (cmd.close) { location.href = 'about:blank'; break; }
+          let out;
+          try {
+            const fn = cmd.raw ? (0, eval)(cmd.src) : (0, eval)('(' + cmd.src + ')');
+            const value = typeof fn === 'function' ? await fn(cmd.arg) : fn;
+            out = { seq: cmd.seq, ok: true, value: value === undefined ? null : value };
+          } catch (e) { out = { seq: cmd.seq, ok: false, error: String(e?.message ?? e) + ' | ' + String(e?.stack ?? '') }; }
+          await fetch('/bridge/result?tab=' + tab, { method: 'POST', body: JSON.stringify(out) });
+        }
+      </script></body>`);
+      res.writeHead(200, { 'content-type': MIME['.html'], 'cross-origin-opener-policy': 'same-origin', 'cross-origin-embedder-policy': 'require-corp', 'cache-control': 'no-store' });
+      return res.end(html);
+    }
+    const t = (bridge[tab] ??= { queue: [], waiters: [], results: new Map(), resultWaiters: new Map(), hello: false, helloWaiters: [] });
+    if (path === '/bridge/hello') { t.hello = true; t.helloWaiters.splice(0).forEach((w) => w()); return json(res, 200, {}); }
+    if (path === '/bridge/wait-hello') { if (t.hello) return json(res, 200, {}); return t.helloWaiters.push(() => json(res, 200, {})); }
+    if (path === '/bridge/next') {
+      if (t.queue.length) return json(res, 200, t.queue.shift());
+      const timer = setTimeout(() => { t.waiters = t.waiters.filter((w) => w !== send); res.writeHead(204).end(); }, 25_000);
+      const send = (cmd) => { clearTimeout(timer); json(res, 200, cmd); };
+      return t.waiters.push(send);
+    }
+    if (path === '/bridge/eval') {
+      const cmd = await readBody(req);
+      const w = t.waiters.shift();
+      if (w) w(cmd); else t.queue.push(cmd);
+      if (cmd.close) return json(res, 200, {});
+      const done = (r) => json(res, 200, r);
+      if (t.results.has(cmd.seq)) return done(t.results.get(cmd.seq));
+      return t.resultWaiters.set(cmd.seq, done);
+    }
+    if (path === '/bridge/result') {
+      const r = await readBody(req);
+      const w = t.resultWaiters.get(r.seq);
+      if (w) { t.resultWaiters.delete(r.seq); w(r); } else t.results.set(r.seq, r);
+      return json(res, 200, {});
+    }
+  }
+
   // --- backup e2e (phase 10) -------------------------------------------------
   // A minimal object store with S3's conditional create, for the transport
   // round trip: PUT honours `If-None-Match: *` (412 if the key exists), GET
@@ -127,13 +185,12 @@ const server = createServer(async (req, res) => {
       await writeFile(join(process.env.E2E_FIXTURES, name), Buffer.concat(chunks));
       return json(res, 200, { ok: true });
     }
-    try {
-      const buf = await readFile(join(process.env.E2E_FIXTURES, name));
-      res.writeHead(200, { 'content-type': 'application/octet-stream', 'cross-origin-resource-policy': 'same-origin' });
-      return res.end(buf);
-    } catch {
-      return json(res, 404, { error: 'missing' });
-    }
+    // Streamed, never read whole: fixtures can be large (memory measurements).
+    const file = join(process.env.E2E_FIXTURES, name);
+    let size;
+    try { size = (await stat(file)).size; } catch { return json(res, 404, { error: 'missing' }); }
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': size, 'cross-origin-resource-policy': 'same-origin' });
+    return createReadStream(file).pipe(res);
   }
   // Fault injection for phase 10: the production worker, unchanged, with a
   // test prelude in front (`?fault=…`) and/or the restore's generated name

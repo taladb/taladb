@@ -157,6 +157,11 @@ function abortError(signal: AbortSignal): Error {
   return e;
 }
 
+/** Transfer a raw key copy instead of cloning it, so no second copy stays in this context. */
+function keyTransfer(key: { rawKey?: Uint8Array }): Transferable[] {
+  return key.rawKey ? [key.rawKey.buffer as ArrayBuffer] : [];
+}
+
 function keyArgs(options: BackupKeyOptions | undefined): { passphrase?: string; rawKey?: Uint8Array } {
   if (!options || typeof options !== 'object') throw new TypeError('backup options are required');
   const { passphrase, key } = options as { passphrase?: unknown; key?: unknown };
@@ -197,7 +202,7 @@ export async function runBackup(port: ToolPort, options: BackupOptions): Promise
   const stepBytes = optionalInt(options.stepBytes, 'stepBytes', 64 * 1024, 64 * MiB) ?? MiB;
   const { signal, onProgress } = options;
   if (signal?.aborted) throw abortError(signal);
-  const begun = await port.send<{ jobId: string }>('backupBegin', { ...key, iterations });
+  const begun = await port.send<{ jobId: string }>('backupBegin', { ...key, iterations }, keyTransfer(key));
   const jobId = begun.jobId;
   try {
     for (;;) {
@@ -219,8 +224,14 @@ export async function runBackup(port: ToolPort, options: BackupOptions): Promise
         continue;
       }
       const name = r.name as string;
-      const dir = await backupDirectory();
-      const file = await (await dir.getFileHandle(name)).getFile();
+      let file: File;
+      try {
+        file = await (await (await backupDirectory()).getFileHandle(name)).getFile();
+      } catch (e) {
+        // Complete, but it cannot be handed over: do not leave it orphaned.
+        await (await backupDirectory()).removeEntry(name).catch(() => {});
+        throw e;
+      }
       onProgress?.({ stage: 'backup', bytes: r.artifactBytes, totalBytes: r.artifactBytes, tablesDone: r.tables, tablesTotal: r.tables, entriesDone: r.entries });
       return {
         file, name, size: file.size, backupId: r.backupId as string,
@@ -244,11 +255,18 @@ async function pump(port: ToolPort, op: 'verifyPush' | 'restorePush', jobId: str
   const stream = typeof Blob !== 'undefined' && source instanceof Blob ? source.stream() : source;
   if (!stream || typeof (stream as ReadableStream).getReader !== 'function') throw new TypeError('source must be a Blob, File or ReadableStream');
   const reader = (stream as ReadableStream<Uint8Array>).getReader();
+  const signal = options.signal;
+  // A stalled source must not hold the worker, its lock and its staging after
+  // an abort: the pending read is raced against the signal.
+  const aborted = signal
+    ? new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(abortError(signal)), { once: true }))
+    : null;
+  aborted?.catch(() => {});
   let bytes = 0;
   try {
     for (;;) {
-      if (options.signal?.aborted) throw abortError(options.signal);
-      const { value, done } = await reader.read();
+      if (signal?.aborted) throw abortError(signal);
+      const { value, done } = await (aborted ? Promise.race([reader.read(), aborted]) : reader.read());
       if (done) return;
       if (!(value instanceof Uint8Array)) throw new TypeError('the source stream must produce Uint8Array chunks');
       for (let at = 0; at < value.byteLength; at += MAX_PUSH) {
@@ -272,10 +290,13 @@ export async function runVerify(spawn: () => ToolWorker, source: BackupSource, o
   if (options.signal?.aborted) throw abortError(options.signal);
   const tool = spawn();
   try {
-    const { jobId } = await tool.port.send<{ jobId: string }>('verifyBegin', { ...key, maxIterations, maxBytes });
+    const { jobId } = await tool.port.send<{ jobId: string }>('verifyBegin', { ...key, maxIterations, maxBytes }, keyTransfer(key));
     await pump(tool.port, 'verifyPush', jobId, source, 'verify', options);
     const r = await tool.port.send<Omit<VerifiedBackup, 'manifest'> & { manifest: Parameters<typeof manifestInfo>[0] }>('verifyFinish', { jobId });
-    return { ...r, manifest: manifestInfo(r.manifest) };
+    return {
+      backupId: r.backupId, kdf: r.kdf, manifest: manifestInfo(r.manifest), tables: r.tables,
+      entries: r.entries, payloadBytes: r.payloadBytes, artifactBytes: r.artifactBytes,
+    };
   } finally {
     tool.terminate();
   }
@@ -296,7 +317,7 @@ export async function runRestore(spawn: () => ToolWorker, source: BackupSource, 
     ({ jobId } = await tool.port.send<{ jobId: string }>('restoreBegin', {
       ...key, maxIterations, maxBytes, destinationPassphrase,
       allowPlaintextDestination: options.allowPlaintextDestination === true,
-    }));
+    }, keyTransfer(key)));
     await pump(tool.port, 'restorePush', jobId, source, 'restore', options);
     if (options.signal?.aborted) throw abortError(options.signal);
     const r = await tool.port.send<{ name: string; destinationEncrypted: boolean; manifest: Parameters<typeof manifestInfo>[0] }>('restoreFinish', { jobId });
@@ -310,6 +331,7 @@ export async function runRestore(spawn: () => ToolWorker, source: BackupSource, 
   }
 }
 
+/** Reads the first 96 bytes. A stream source is consumed (and cancelled). */
 export async function runInspect(spawn: () => ToolWorker, source: BackupSource): Promise<BackupHeaderInfo> {
   let header: Uint8Array;
   if (typeof Blob !== 'undefined' && source instanceof Blob) {

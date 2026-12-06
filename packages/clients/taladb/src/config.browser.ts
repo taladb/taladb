@@ -30,7 +30,7 @@ export interface TalaDbConfig {
    * it opens. Omit it to keep the engine default (a 1 GiB ceiling that fills
    * only as pages are read). From 1 MiB to 1 GiB in the browser (64 GiB on
    * Node.js). Applies to OPFS, the IndexedDB fallback and native files.
-   * Separate from `vector_cache_bytes`. See docs/guide/configuration.md.
+   * Separate from `vector_cache_bytes`. See docs/guide/web.md#storage-cache.
    */
   storage_cache_bytes?: number;
   sync?: SyncConfig;

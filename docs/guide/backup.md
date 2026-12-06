@@ -14,7 +14,7 @@ TalaDB backs up a database into one encrypted, authenticated file (`.tdbk`): doc
 What a backup is not:
 
 - **Not synchronization.** A backup is a snapshot of one moment. Nothing is merged, tracked or replicated.
-- **Not a replacement.** A restore always creates a **new** database under a name TalaDB generates. It never writes over, merges into or switches away from an existing database, including the one the backup came from.
+- **Not a replacement.** A restore always creates a **new** database under a name TalaDB generates. It never chooses or reuses an existing database's name, never merges into a database, and never switches your application to the new one. The database the backup came from is untouched.
 - **Not automatic.** TalaDB never schedules, uploads or restores anything by itself.
 
 ## End to end
@@ -76,10 +76,13 @@ await upload(artifact.file)
 await artifact.remove()
 ```
 
-- The database stays usable during the backup. Reads and writes from any tab interleave with it. The backup contains what was committed when it **started**.
+- The database stays usable during the backup. Reads and writes from any tab interleave with it, one bounded step at a time (`stepBytes`, default 1 MiB). A step is bounded in bytes, not time. Measured on a desktop, a 1 MiB step took up to about 300 ms, and a single large record makes its step at least that record's size. The backup contains what was committed when it **started**.
+- A **passphrase** is stretched (PBKDF2, 600,000 iterations) in the worker that owns the database. For that moment (0.5–1.3 s measured on a desktop; longer on slow devices), every tab's database requests wait. A raw `key` avoids it.
+- `db.compact()` fails while a backup holds its snapshot.
 - The returned artifact is complete: TalaDB returns it only after the final chunk was written and flushed. A failed or cancelled backup leaves nothing behind.
 - The artifact is yours. It lives in OPFS under `.taladb-backups/` until you call `artifact.remove()`. TalaDB never deletes it, and it counts against your origin's storage quota.
 - Any tab can start a backup. It runs in the tab that owns the database. If that tab closes mid-backup, the backup fails and must be started again. Nothing resumes on its own.
+- When a tab that does not own the database starts a backup, its key travels to the owner over a `BroadcastChannel`, which any script in your origin can listen to. Your origin is the trust boundary here, as it is for the database itself.
 
 ## Verify
 
@@ -92,7 +95,7 @@ const info = await verifyBackup(file, { passphrase })
 
 Verification reads the whole file. It authenticates every chunk with the key, checks that nothing is missing or extra and that the structure is valid, and writes nothing. It does **not** prove that every document is meaningful: a file made with your key by buggy or hostile code can still hold bad data. Restore keeps the engine's own checks, which fail safely.
 
-`inspectBackup(file)` reads only the header (format, key kind, backup id). It is **not authenticated**: anyone can write any header.
+`inspectBackup(file)` reads only the header (format, key kind, backup id). It is **not authenticated**: anyone can write any header. Given a stream, it consumes it.
 
 ## Restore
 
@@ -110,7 +113,11 @@ const copy = await openDB(restored.name, { passphrase: newDbPassphrase })
 - `restored.name` is new (`restored-` followed by 26 random characters). Store it if you want to open the database again later.
 - The source can be a `Blob`, a `File` or a `ReadableStream` (for example a download). It is streamed, never loaded whole.
 - **Encryption at rest is independent of the backup key.** `destination.passphrase` encrypts the new database with a fresh salt. If the backup came from an encrypted database, restoring it without encryption is refused unless you pass `allowPlaintextDestination: true`.
-- A failed, cancelled or interrupted restore never produces an openable database. If the tab closes mid-restore, the partial data stays in OPFS under `.taladb-restore/` (see [Recovery](#recovery)).
+- A failed, cancelled or interrupted restore never leaves a **partial** database under an openable name. The data is staged in a private directory (`.taladb-restore/`) and appears under its new name only once it is complete. An interruption in the last moment, after publication, can leave a complete database whose name was never returned (see [Recovery](#recovery)).
+
+### How the new name is published
+
+OPFS has no "create only if absent" operation, and its `move()` replaces an existing file in every browser. TalaDB therefore publishes under a name it generated from 128 random bits. It holds the same Web Lock that every TalaDB worker since v0.11.0 takes before opening that name, and checks that the name is free both before staging and immediately before publishing. Under that cooperative scheme, nothing can take the name in between. The guarantee does not extend to code that ignores TalaDB's lock: an older TalaDB bundle, or unrelated code in your origin. Such code could, in principle, create a file under the not-yet-disclosed random name in the moment between the last check and the move. TalaDB does not claim file-system-level exclusive creation.
 
 ## Keys and recovery
 
@@ -135,7 +142,8 @@ Tested providers: a local HTTP server and MinIO only. Amazon S3, Cloudflare R2 a
 
 - Backups, restores and databases share the origin's OPFS quota. A backup needs room for the artifact; a restore needs room for a second database. When the quota runs out, the operation fails and leaves nothing published.
 - Browsers may **evict** an origin's storage under pressure unless it is persistent (`navigator.storage.persist()`). A backup kept only in OPFS is not a safe backup: upload it or download it.
-- MEASURED-LATER: Firefox memory guidance for large downloads and restores (RB-M3-08).
+- **Large files.** Restoring is memory-bounded: about 40 MB of engine memory whatever the file size. It is slow, though: a 1.2 GB backup took 5–12 minutes in desktop browsers, so show progress (`onProgress`).
+- **Firefox and large downloads.** In Firefox, downloading a large file raises the browser's memory use by up to roughly the file's size while the download runs, whichever way you consume it. TalaDB does not claim constant-memory restores in Firefox. The measured lowest-memory approach is to download in a worker into an OPFS file, then restore from that file. On memory-constrained devices, keep backups to a few hundred MB. Chromium-based browsers stayed bounded in the same test.
 
 ## Storage cache
 
@@ -154,4 +162,5 @@ These cases need a manual step, because TalaDB never deletes files by name patte
 - **`.taladb-restore/`** in OPFS holds only interrupted restores. When no restore is running in any tab of your origin, you can remove the whole directory.
 - **A `taladb_restored-….redb` your app never recorded** comes from a restore that was interrupted after its database was published. Open it with `openDB('restored-…')`, or remove it **together with** its `.salt` file. An encrypted one whose `.salt` is missing cannot be opened; its salt may still be in `.taladb-restore/`.
 - **`.taladb-backups/*.tdbk.partial`** is a backup whose tab closed mid-way. It is incomplete; remove it.
+- **A `.taladb-backups/*.tdbk` your app never received** is a complete backup whose result was lost (for example, the owning tab closed just as it finished). Verify it like any artifact, or remove it.
 - Never pair a salt file with a database file merely because their names match.

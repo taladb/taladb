@@ -7,10 +7,12 @@
 import { adaptiveConfigJson } from './cache-config.js';
 
 let wasmReady;
+// The instance's exports, for the linear-memory size that backup tools report.
+let wasmExports = null;
 function loadWasm() {
   wasmReady ??= (async () => {
     const wasm = await import(/* @vite-ignore */ '../pkg/taladb_web.js');
-    await wasm.default();
+    wasmExports = await wasm.default();
     return wasm;
   })().catch(e => {
     // Do not cache a failed load (for example a 404 after a deploy), so a
@@ -102,7 +104,9 @@ function remote(op, args) {
         : 'TalaDB owner response timed out; mutation outcome is unknown. Do not blindly retry non-idempotent writes.'));
     }, 30000);
     const message = { type: 'taladb:request', client: clientId, id, epoch: ownerEpoch, op, args };
-    pending.set(id, { resolve, reject, timer, op, message });
+    // Only the handshake is ever re-sent; other requests (a backup key among
+    // them) are not kept here once posted.
+    pending.set(id, { resolve, reject, timer, op, message: op === 'hello' ? message : null });
     try { channel.postMessage(message); }
     catch (error) { pending.delete(id); clearTimeout(timer); reject(error); }
   });
@@ -406,6 +410,9 @@ async function dispatch(op, args) {
     let failure;
     try { if (owner && db) { db.flush(); await flushSnapshot(); } }
     catch (e) { failure = e; }
+    // End backup jobs and remove their partial files before replying: the
+    // client terminates this worker as soon as close returns.
+    await abandonBackups();
     closed = true; clearTimeout(flushTimer); clearTimeout(takeoverTimer); takeoverTimer = null; lockAbort?.abort();
     rejectPending('TalaDB database closed; outstanding mutation outcomes are unknown');
     channel?.close(); channel = null;
@@ -464,6 +471,11 @@ async function absent(dir, name) {
     return true;
   }
 }
+// Overwrite this worker's copy of a raw key once WASM has taken its own
+// (zeroizing) copy. Passphrase strings cannot be wiped in JavaScript.
+function wipe(bytes) {
+  if (bytes instanceof Uint8Array) bytes.fill(0);
+}
 function unsupported(what) {
   return new Error(`TalaDB ${what} is not supported here: it needs OPFS (FileSystemSyncAccessHandle) in a browser build with backup support. Nothing was written, and no less secure fallback is used.`);
 }
@@ -480,16 +492,19 @@ async function beginBackup(args) {
   const partial = `${token}.tdbk.partial`, name = `${token}.tdbk`;
   if (!(await absent(dir, partial)) || !(await absent(dir, name))) throw new Error('TalaDB backup name collision; nothing was written');
   const file = await dir.getFileHandle(partial, { create: true });
-  const handle = await file.createSyncAccessHandle();
+  let handle = null;
   let job;
   try {
+    handle = await file.createSyncAccessHandle();
     // Synchronous: derives the key (PBKDF2 for a passphrase), then takes the
     // snapshot. The key is not kept here.
     job = db.beginBackup(handle, args.passphrase ?? null, args.rawKey ?? null, args.iterations ?? null);
   } catch (e) {
-    handle.close();
+    handle?.close();
     await dir.removeEntry(partial).catch(() => {});
     throw e;
+  } finally {
+    wipe(args.rawKey);
   }
   const jobId = randomToken();
   backupJobs.set(jobId, { job, handle, file, dir, partial, name, epoch, touched: Date.now() });
@@ -546,16 +561,21 @@ async function discardBackup(jobId) {
 async function cancelBackup(jobId) { return { cancelled: await discardBackup(jobId) }; }
 
 // The database is closing or reopening: end every job before it is freed.
-// Partial files are removed afterwards (they belong to these jobs).
+// The jobs end synchronously (their read transactions are released at
+// once); the returned promise settles when their partial files are removed.
 function abandonBackups() {
-  for (const jobId of [...backupJobs.keys()]) void discardBackup(jobId);
+  return Promise.all([...backupJobs.keys()].map((jobId) => discardBackup(jobId)));
 }
 function sweepBackups() {
   const now = Date.now();
   for (const [jobId, j] of backupJobs) {
     // An abandoned job (its tab closed, its caller stopped stepping) must not
     // hold a read transaction indefinitely.
-    if (now - j.touched > BACKUP_IDLE_MS) enqueue(() => discardBackup(jobId)).catch(() => {});
+    // Checked again when the queued discard runs: a step queued meanwhile
+    // keeps the job alive.
+    if (now - j.touched > BACKUP_IDLE_MS) {
+      enqueue(() => (backupJobs.get(jobId) && Date.now() - backupJobs.get(jobId).touched > BACKUP_IDLE_MS ? discardBackup(jobId) : null)).catch(() => {});
+    }
   }
 }
 function stopSweepIfIdle() {
@@ -583,7 +603,7 @@ async function runTool(op, args) {
     catch (e) { await t.dispose(); throw e; }
   }
   if (op === 'verifyFinish') {
-    try { return JSON.parse(t.job.finish()); } finally { await t.dispose(); }
+    try { return { ...JSON.parse(t.job.finish()), diagnostics: diagnostics() }; } finally { await t.dispose(); }
   }
   if (op === 'restoreFinish') return restoreFinish(t);
   if (op === 'verifyCancel' || op === 'restoreCancel') { await t.dispose(); return { cancelled: true }; }
@@ -594,7 +614,9 @@ async function verifyBegin(args) {
   const wasm = await loadWasm();
   if (!wasm.VerifyJob) throw unsupported('backup verification');
   if (tools.size >= MAX_JOBS) throw new Error('Too many TalaDB backup tool jobs in this worker');
-  const job = new wasm.VerifyJob(args.passphrase ?? null, args.rawKey ?? null, args.maxIterations ?? null, args.maxBytes ?? null);
+  let job;
+  try { job = new wasm.VerifyJob(args.passphrase ?? null, args.rawKey ?? null, args.maxIterations ?? null, args.maxBytes ?? null); }
+  finally { wipe(args.rawKey); }
   const jobId = randomToken();
   tools.set(jobId, { job, touched: Date.now(), async dispose() { tools.delete(jobId); try { job.cancel(); job.free(); } catch {} } });
   return { jobId };
@@ -668,10 +690,13 @@ async function restoreBegin(args) {
     }
     const dbHandle = await jobDir.getFileHandle('db.redb', { create: true });
     handle = await dbHandle.createSyncAccessHandle();
-    // 4. The core authenticates and loads; this throws on a bad key or
-    // header before anything but the empty staging exists.
-    job = new wasm.RestoreJob(handle, salt, destinationPassphrase, args.passphrase ?? null, args.rawKey ?? null,
-      args.allowPlaintextDestination === true, args.maxIterations ?? null, args.maxBytes ?? null);
+    // 4. The core authenticates and loads. The constructor checks the key's
+    // form; the header, the key itself and every chunk are checked as the
+    // artifact is pushed, before anything but the empty staging exists.
+    try {
+      job = new wasm.RestoreJob(handle, salt, destinationPassphrase, args.passphrase ?? null, args.rawKey ?? null,
+        args.allowPlaintextDestination === true, args.maxIterations ?? null, args.maxBytes ?? null);
+    } finally { wipe(args.rawKey); }
     const jobId = randomToken();
     const t = {
       job, touched: Date.now(),
@@ -698,15 +723,24 @@ async function restoreBegin(args) {
           try {
             await saltHandle.move(root, saltFile);
           } catch (e) {
-            // This job created that root entry a moment ago, under the lock.
-            await root.removeEntry(dbFile).catch(() => {});
+            if (!(await absent(root, saltFile))) {
+              // Ambiguous: the salt may have landed. Keep both entries and the
+              // staging for manual recovery; never leave a lone salt behind.
+              jobDir = null;
+              throw new Error(`TalaDB restore publication failed after the database was placed; nothing was removed (${dbFile}, ${saltFile}, ${RESTORE_DIR}/${token}): ${e.message ?? e}`);
+            }
+            // The salt did not move: remove the database this job placed a
+            // moment ago, under the lock. If that fails, keep staging (it holds
+            // the only copy of the salt).
+            try { await root.removeEntry(dbFile); }
+            catch { jobDir = null; }
             throw e;
           }
         }
         await stagingRoot.removeEntry(token, { recursive: true }).catch(() => {});
         jobDir = null;
         // 8. Only now is the identity returned.
-        return { name, destinationEncrypted: saltHandle !== null, ...result };
+        return { name, destinationEncrypted: saltHandle !== null, ...result, diagnostics: diagnostics() };
       },
     };
     tools.set(jobId, t);
@@ -716,6 +750,12 @@ async function restoreBegin(args) {
     release();
     throw e;
   }
+}
+
+// WASM linear memory never shrinks, so its size is this worker's high-water
+// mark. Diagnostic only.
+function diagnostics() {
+  return { wasmMemoryBytes: wasmExports?.memory?.buffer?.byteLength ?? null };
 }
 
 async function restoreFinish(t) {

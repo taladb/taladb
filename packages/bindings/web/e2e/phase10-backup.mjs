@@ -497,41 +497,71 @@ export async function run(browser, r) {
     await install(B);
     await A.evaluate(async () => {
       window.db = await window.taladb.openDB('bk-mt.db');
-      await window.db.collection('m').insertMany(Array.from({ length: 3000 }, (_, i) => ({ i, pad: 'q'.repeat(300) })));
+      const pad = 'q'.repeat(2000);
+      for (let i = 0; i < 6000; i += 1000) await window.db.collection('m').insertMany(Array.from({ length: 1000 }, (_, j) => ({ i: i + j, pad })));
     });
-    const out = await B.evaluate(async () => {
+    let out;
+    try {
+      out = await B.evaluate(async () => {
+      window.__stage = 'open';
       window.db = await window.taladb.openDB('bk-mt.db');
       const primary = await window.db.isPrimary();
+      window.__stage = 'follower backup';
       const art = await window.db.backup({ key: window.__bk.RAW_KEY });
+      window.__stage = 'restore and count';
       const restored = await window.taladb.restoreBackup(art.file, { key: window.__bk.RAW_KEY });
       const copy = await window.taladb.openDB(restored.name);
       const n = await copy.collection('m').count();
       await copy.close();
       await art.remove();
-      // A slow backup that the owner's departure interrupts.
-      window.pending = window.__bk.rejection(window.db.backup({ key: window.__bk.RAW_KEY, stepBytes: 65536 }));
-      return { primary, n };
-    });
-    await sleep(50);
+      // A follower worker speaking the protocol directly, to hold a job id.
+      window.__stage = 'raw follower init';
+      window.rawF = window.__bk.raw('');
+      // The same (empty) configuration openDB sends, or the owner refuses it.
+      await window.rawF.call('init', { dbName: 'bk-mt.db', configJson: '{}' });
+      window.__stage = 'raw follower backupBegin/step';
+      const begun = await window.rawF.call('backupBegin', { rawKey: window.__bk.RAW_KEY });
+      window.staleJob = begun.jobId;
+      const first = await window.rawF.call('backupStep', { jobId: begun.jobId, maxBytes: 65536 });
+      // And a slow backup through the public API, signalled at its first step.
+      window.__stage = 'interrupted backup';
+      window.firstStep = new Promise((res) => { window.markStep = res; });
+      window.pending = window.__bk.rejection(window.db.backup({ key: window.__bk.RAW_KEY, stepBytes: 65536, onProgress: () => window.markStep() }));
+      await window.firstStep;
+      return { primary, n, first: first.state };
+      });
+    } catch (e) {
+      const stage = await B.evaluate(() => window.__stage).catch(() => '?');
+      throw new Error(`${e.message} [stage: ${stage}]`);
+    }
     await A.close();
     const after = await B.evaluate(async () => {
       const err = await window.pending;
-      await new Promise((res) => setTimeout(res, 500));
-      const primary = await window.db.isPrimary();
+      // Wait for a takeover (this tab's or the raw worker's).
+      for (let i = 0; i < 50; i++) {
+        if (await window.db.isPrimary() || (await window.rawF.call('isPrimary'))) break;
+        await new Promise((res) => setTimeout(res, 100));
+      }
+      const stale = await window.__bk.rejection(window.rawF.call('backupStep', { jobId: window.staleJob, maxBytes: 65536 }));
+      const primary = (await window.db.isPrimary()) || (await window.rawF.call('isPrimary'));
       const art = await window.db.backup({ key: window.__bk.RAW_KEY });
       const ok = art.size > 0;
       await art.remove();
       const leftovers = (await window.__bk.tree()).filter(([p]) => p.endsWith('.partial'));
+      await window.rawF.call('close').catch(() => {});
+      window.rawF.terminate();
       await window.db.close();
-      return { err, primary, ok, leftovers: leftovers.length };
+      return { err, stale, primary, ok, leftovers: leftovers.length };
     });
     await B.close();
     r.eq(out.primary, false, 'the follower is not the owner');
-    r.eq(out.n, 3000, "the follower's backup restores the owner's data");
-    r.ok(after.err !== null, `an interrupted follower backup fails, never resumes (${(after.err ?? '').slice(0, 70)})`);
-    r.eq(after.primary, true, 'the follower took over ownership');
-    r.ok(after.ok, 'and can back up as the new owner');
-    r.note(`leftover partial files after the owner closed mid-backup: ${after.leftovers}`);
+    r.eq(out.n, 6000, "the follower's backup restores the owner's data");
+    r.eq(out.first, 'pending', 'a follower job id steps on the owner');
+    r.ok(after.err !== null, `a follower backup interrupted by the owner's departure fails, never resumes (${(after.err ?? '').slice(0, 70)})`);
+    r.ok(after.stale !== null, `a job id from the previous owner is refused (${(after.stale ?? '').slice(0, 70)})`);
+    r.eq(after.primary, true, 'a remaining tab took over ownership');
+    r.ok(after.ok, 'and backups work under the new owner');
+    r.note(`partial files left by the departed owner (crash leftovers): ${after.leftovers}`);
   });
 
   await page.evaluate(async () => { await window.src.close(); });

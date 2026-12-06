@@ -1552,8 +1552,11 @@ function requireBrowserBackup(): void {
 
 /**
  * Restore an encrypted backup (`.tdbk`) into a **new** database whose name is
- * generated for it, and return that name. Never writes to, replaces or merges
- * into an existing database, including the one the backup came from. Open the
+ * generated for it, and return that name. It never chooses or reuses an
+ * existing database's name and never merges into one: the new name has 128
+ * random bits, and TalaDB's cooperative lock and absence checks guard its
+ * publication (see the guide for the narrow window this leaves against code
+ * that ignores TalaDB's lock). Open the
  * result with `openDB(restored.name, { passphrase })` when the application
  * decides to. PROVISIONAL (v0.14.0).
  *
