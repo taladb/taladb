@@ -409,6 +409,15 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
                 // the handle-less backup operations are reached through
                 // `__TalaDBTools__`, never through a closed database.
                 if (!self->db_) throw JSError(rt, "failed to start background job: database handle is null");
+                // The handle-less backup tools (restore, verify, inspect,
+                // status, cancel, removal) are reached only through
+                // `__TalaDBTools__`, which applies the platform's policy (iOS:
+                // restores excluded from device backup). Only the backup of
+                // this database goes through here.
+                if (op == "restoreBackup" || op == "verifyBackup" || op == "inspectBackup" ||
+                    op == "toolJobStatus" || op == "toolJobCancel" || op == "removeBackupArtifact") {
+                    throw JSError(rt, "not a database operation: " + op + " (use the backup tools)");
+                }
                 auto json = stringify(rt, args[1]);
                 TalaDbJob *job = taladb_call_start(self->db_, op.c_str(), json.c_str());
                 // Backup operations carry a key; the FFI copied it.
@@ -1073,21 +1082,27 @@ Value TalaDBToolsHostObject::get(Runtime &rt, const PropNameID &propName) {
                 if (count < 2) throw JSError(rt, "callAsync requires an operation and argument array");
                 auto op = cArg(rt, args[0], "operation");
                 if (!isToolJobOp(op)) throw JSError(rt, "not a backup tool operation: " + op);
+                self->remember(jobIdOf(rt, args[1]));
+                auto json = TalaDBHostObject::stringify(rt, args[1]);
                 if (op == "restoreBackup" && self->excludeRestoredFromBackup_) {
                     // The platform's policy, applied natively whatever the
-                    // caller passed (RB-M4B-06). The FFI refuses a restore
-                    // whose options are not an object.
-                    if (!args[1].isObject() || !args[1].getObject(rt).isArray(rt)) {
+                    // caller passed (RB-M4B-06). The options are rebuilt as
+                    // plain data from their JSON first, so a toJSON method, an
+                    // accessor or a Proxy on the caller's object cannot change
+                    // what reaches the FFI; then the flag is set and the JSON
+                    // made again.
+                    Value plain = TalaDBHostObject::parse(rt, json);
+                    wipe(json);
+                    if (!plain.isObject() || !plain.getObject(rt).isArray(rt)) {
                         throw JSError(rt, "restoreBackup requires an argument array");
                     }
-                    auto list = args[1].getObject(rt).getArray(rt);
+                    auto list = plain.getObject(rt).getArray(rt);
                     if (list.size(rt) < 1 || !list.getValueAtIndex(rt, 0).isObject()) {
                         throw JSError(rt, "restoreBackup requires an options object");
                     }
                     list.getValueAtIndex(rt, 0).getObject(rt).setProperty(rt, "excludeFromBackup", true);
+                    json = TalaDBHostObject::stringify(rt, plain);
                 }
-                self->remember(jobIdOf(rt, args[1]));
-                auto json = TalaDBHostObject::stringify(rt, args[1]);
                 TalaDbJob *job = taladb_call_start(nullptr, op.c_str(), json.c_str());
                 wipe(json);
                 return TalaDBHostObject::awaitJobAsPromise(rt, job, true);

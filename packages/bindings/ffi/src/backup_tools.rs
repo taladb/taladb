@@ -30,7 +30,8 @@
 //!   failed or cancelled backup removes its own partial file.
 //! - A restore creates a new database `restored-<26 base32 chars>` (128
 //!   random bits) in the given directory through the core's staging and
-//!   hard-link publication, which refuses rather than replaces and has no
+//!   no-replace publication (a hard link, or on Android a no-replace rename),
+//!   which refuses rather than replaces and has no
 //!   check-then-rename fallback.
 //! - With `excludeFromBackup` (Apple platforms only), a restore excludes its
 //!   staging files from device backup as soon as they exist, so the published

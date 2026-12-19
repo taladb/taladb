@@ -105,8 +105,9 @@ class TalaDBModule(private val reactContext: ReactApplicationContext) :
     // Restore and verify need no open database. Databases live in
     // noBackupFilesDir (see initialize); backups are written to
     // noBackupFilesDir/.taladb-backups. Both are app-internal storage, which
-    // supports the hard links restore publication needs; shared storage and
-    // document-provider URIs are never used.
+    // supports the no-replace rename (renameat2 RENAME_NOREPLACE, Android 11+)
+    // that publication needs (Android forbids apps to create hard links);
+    // shared storage and document-provider URIs are never used.
     // -----------------------------------------------------------------------
 
     override fun installBackupTools(promise: Promise) {
