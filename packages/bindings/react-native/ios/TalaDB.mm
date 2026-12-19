@@ -215,6 +215,10 @@ RCT_EXPORT_METHOD(initialize:(NSString *)dbName
 // backups are written to Application Support/.taladb-backups, which is
 // excluded from iCloud/iTunes backup and protected until first unlock, the
 // same class as the databases. Files created inside inherit that class.
+// A restore publishes a new database in Application Support itself; the
+// tools object asks the FFI to exclude its staging files from device backup
+// as soon as they exist, so the restored database and salt are never
+// eligible, before or after the app opens them (RB-M4B-06).
 
 + (NSString * _Nullable)prepareDirectory:(NSString *)path error:(NSError **)error {
     NSDictionary *protection = @{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication};
@@ -251,7 +255,10 @@ RCT_EXPORT_METHOD(installBackupTools:(RCTPromiseResolveBlock)resolve
         // An exception must not escape the JS-thread task: the promise would
         // never settle (and initialize, which awaits it, would hang).
         try {
-            taladb::TalaDBToolsHostObject::install(rt, support.UTF8String, backups.UTF8String);
+            // Restores are excluded from iCloud/device backup from their
+            // first byte: the policy initialize applies to every database.
+            taladb::TalaDBToolsHostObject::install(rt, support.UTF8String, backups.UTF8String,
+                                                   /*excludeRestoredFromBackup=*/true);
             resolve(nil);
         } catch (const std::exception &e) {
             reject(@"TALADB_TOOLS_ERROR", [NSString stringWithUTF8String:e.what()] ?: @"install failed", nil);

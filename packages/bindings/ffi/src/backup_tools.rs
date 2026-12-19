@@ -32,8 +32,14 @@
 //!   random bits) in the given directory through the core's staging and
 //!   hard-link publication, which refuses rather than replaces and has no
 //!   check-then-rename fallback.
+//! - With `excludeFromBackup` (Apple platforms only), a restore excludes its
+//!   staging files from device backup as soon as they exist, so the published
+//!   database and salt are never eligible (RB-M4B-06).
+//! - Backup and restore refuse at once, before key derivation or any file,
+//!   where the platform cannot publish (Android below API 30).
 //! - `removeBackupArtifact` deletes only a regular file whose name ends in
-//!   `.tdbk` or `.tdbk.partial`.
+//!   `.tdbk` or `.tdbk.partial` and whose content is a TDBK artifact or the
+//!   beginning of one.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -52,7 +58,7 @@ use taladb_core::backup::secure::{
 use taladb_core::backup::{BackupProgress, CancelToken, Restored, StepBudget, TdbsLimits};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{TalaDbHandle, engine_error};
+use crate::{TalaDbHandle, backup_exclusion, engine_error};
 
 /// Operations that accept a NULL database handle. Nothing else does.
 pub(crate) const HANDLE_LESS_OPS: &[&str] = &[
@@ -424,6 +430,7 @@ pub(crate) enum Prepared {
         directory: PathBuf,
         key: OwnedKey,
         options: SecureRestoreOptions,
+        exclude_from_backup: bool,
         reg: Option<Registration>,
     },
     Inspect {
@@ -523,6 +530,18 @@ pub(crate) fn prepare(op: &str, mut args_json: String) -> Result<Prepared, Strin
                 Some(Json::Bool(b)) => *b,
                 Some(_) => return Err("allowPlaintextDestination must be a boolean".into()),
             };
+            // RB-M4B-06: the restored database and salt are excluded from
+            // device backup from the moment their staging files exist.
+            let exclude_from_backup = match o.get("excludeFromBackup") {
+                None | Some(Json::Null) => false,
+                Some(Json::Bool(b)) => *b,
+                Some(_) => return Err("excludeFromBackup must be a boolean".into()),
+            };
+            if exclude_from_backup && !backup_exclusion::SUPPORTED {
+                return Err(
+                    "excludeFromBackup is supported only on Apple platforms (iOS, macOS)".into(),
+                );
+            }
             let mut options = SecureRestoreOptions {
                 kdf: kdf_limits(optional_u32(o, "maxIterations")?),
                 allow_plaintext_destination: allow_plaintext,
@@ -530,11 +549,15 @@ pub(crate) fn prepare(op: &str, mut args_json: String) -> Result<Prepared, Strin
             };
             options.restore.limits = tdbs_limits(optional_u64(o, "maxBytes")?);
             options.restore.destination_passphrase = destination;
+            if exclude_from_backup {
+                options.restore.prepare_staging_file = Some(backup_exclusion::exclude);
+            }
             Prepared::Restore {
                 source: path_arg(o, "source")?,
                 directory: path_arg(o, "directory")?,
                 key,
                 options,
+                exclude_from_backup,
                 reg: optional_job(o, "restore")?,
             }
         }
@@ -580,8 +603,16 @@ impl Prepared {
                 directory,
                 key,
                 options,
+                exclude_from_backup,
                 reg,
-            } => run_restore(&source, &directory, &key, &options, reg.as_ref())?,
+            } => run_restore(
+                &source,
+                &directory,
+                &key,
+                &options,
+                exclude_from_backup,
+                reg.as_ref(),
+            )?,
             Self::Inspect { source } => run_inspect(&source)?,
             Self::Remove { path } => run_remove(&path)?,
             Self::Status(id) => lock(table())
@@ -644,6 +675,13 @@ fn path_json(p: &Path) -> Json {
 
 fn io_err(what: &str, e: &io::Error) -> String {
     format!("backup {what}: {e}")
+}
+
+/// Refuse at once, before key derivation, a snapshot or any file, where this
+/// platform cannot publish without risking a replacement (Android below API
+/// 30). Verify and inspect publish nothing and are not restricted.
+fn require_publication(what: &str) -> Result<(), String> {
+    no_replace::check_supported().map_err(|e| format!("{what} refused: {e}; nothing was created"))
 }
 
 fn require_directory(dir: &Path) -> Result<(), String> {
@@ -813,6 +851,7 @@ fn run_backup(
     reg: Option<&Registration>,
 ) -> Result<Json, String> {
     let job = job_of(reg);
+    require_publication("backup")?;
     require_directory(directory)?;
     let mut options = BackupOptions::default();
     if let Some(i) = iterations {
@@ -967,9 +1006,11 @@ fn run_restore(
     directory: &Path,
     key: &OwnedKey,
     options: &SecureRestoreOptions,
+    exclude_from_backup: bool,
     reg: Option<&Registration>,
 ) -> Result<Json, String> {
     let job = job_of(reg);
+    require_publication("restore")?;
     require_directory(directory)?;
     let (mut input, total) = open_source(source)?;
     job.total_bytes.store(total, Ordering::Relaxed);
@@ -1002,13 +1043,48 @@ fn run_restore(
         Restored::Published { leftovers } => leftovers.iter().map(|p| path_json(p)).collect(),
         Restored::Database(_) => Vec::new(),
     };
+    let encrypted = options.restore.destination_passphrase.is_some();
+    if exclude_from_backup {
+        confirm_excluded(&dest, encrypted)?;
+    }
     Ok(json!({
         "name": name,
         "path": path_json(&dest),
-        "destinationEncrypted": options.restore.destination_passphrase.is_some(),
+        "destinationEncrypted": encrypted,
+        "excludedFromBackup": exclude_from_backup,
         "manifest": manifest_json(&manifest),
         "leftovers": leftovers,
     }))
+}
+
+/// The published database (and salt) were excluded as staging files and are
+/// the same files, so they are excluded already; this reads that back from the
+/// published names. Should a platform not carry the attribute across, it is
+/// set again here. If that fails too, the restore fails with the path: the
+/// database is complete and published, so it is not deleted (it is never
+/// rolled back once published), and the caller can remove or open it.
+fn confirm_excluded(dest: &Path, encrypted: bool) -> Result<(), String> {
+    // The salt sidecar rule of `open_encrypted` (core `salt_path_for`).
+    let salt = encrypted.then(|| {
+        dest.with_extension(format!(
+            "{}taladb-salt",
+            dest.extension()
+                .and_then(|v| v.to_str())
+                .map(|v| format!("{v}."))
+                .unwrap_or_default()
+        ))
+    });
+    for path in std::iter::once(dest).chain(salt.as_deref()) {
+        let held = backup_exclusion::is_excluded(path).unwrap_or(false);
+        if !held && let Err(e) = backup_exclusion::exclude(path) {
+            return Err(format!(
+                "restore published {} but could not exclude it from device backup ({e}); \
+                 the database is complete: remove it, or open it to apply the app's policy",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn run_inspect(source: &Path) -> Result<Json, String> {
@@ -1024,9 +1100,17 @@ fn run_inspect(source: &Path) -> Result<Json, String> {
     }))
 }
 
-/// Delete one artifact file. Only a regular file named `*.tdbk` or
-/// `*.tdbk.partial` is touched: this cannot remove a database or its salt.
+/// Delete one artifact file: a regular file named `*.tdbk` or `*.tdbk.partial`
+/// whose content is a TDBK artifact or the beginning of one. It must start
+/// with the `TDBK` signature, or be shorter than it and match as far as it
+/// goes (an empty partial file or download). A file with the name but other
+/// content is refused, so an unrelated file that happens to be named `.tdbk`,
+/// a database or a salt cannot be removed through this. A symbolic link is
+/// refused, not followed. The file is checked to be the one that was read
+/// immediately before it is unlinked.
 fn run_remove(path: &Path) -> Result<Json, String> {
+    use taladb_core::backup::container::MAGIC;
+
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1034,15 +1118,57 @@ fn run_remove(path: &Path) -> Result<Json, String> {
     if !(name.ends_with(".tdbk") || name.ends_with(".tdbk.partial")) {
         return Err("only a backup artifact (*.tdbk or *.tdbk.partial) can be removed".into());
     }
+    let named = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!(false)),
+        Err(e) => return Err(io_err("remove", &e)),
+        Ok(m) if !m.file_type().is_file() => {
+            return Err("backup artifact is not a regular file".into());
+        }
+        Ok(m) => file_id(&m),
+    };
+    let mut file = match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!(false)),
+        Err(e) => return Err(io_err("remove", &e)),
+        Ok(f) => f,
+    };
+    let opened = file_id(&file.metadata().map_err(|e| io_err("remove", &e))?);
+    if opened != named {
+        return Err(
+            "backup artifact changed while it was being removed; nothing was removed".into(),
+        );
+    }
+    let mut head = [0u8; MAGIC.len()];
+    let mut got = 0;
+    while got < head.len() {
+        match file.read(head.get_mut(got..).unwrap_or_default()) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_err("remove", &e)),
+        }
+    }
+    drop(file);
+    if head.get(..got) != MAGIC.get(..got) {
+        return Err(
+            "not a backup artifact (it does not start with the TDBK signature); nothing was removed"
+                .into(),
+        );
+    }
+    // Still the file that was read: not replaced by another in between.
     match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() && file_id(&m) == named => {}
+        Ok(_) => {
+            return Err(
+                "backup artifact changed while it was being removed; nothing was removed".into(),
+            );
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!(false)),
+        Err(e) => return Err(io_err("remove", &e)),
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(json!(true)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(json!(false)),
         Err(e) => Err(io_err("remove", &e)),
-        Ok(m) if !m.file_type().is_file() => Err("backup artifact is not a regular file".into()),
-        Ok(_) => match std::fs::remove_file(path) {
-            Ok(()) => Ok(json!(true)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(json!(false)),
-            Err(e) => Err(io_err("remove", &e)),
-        },
     }
 }
 
@@ -1628,5 +1754,155 @@ mod ffi_tests {
             }
             Ok(a) => panic!("a closed database produced an artifact: {a}"),
         }
+    }
+
+    /// RB-M4B-12: a name ending in `.tdbk` is not enough. Only a TDBK
+    /// artifact, or the beginning of one, is removed.
+    #[test]
+    fn removal_requires_artifact_content_not_just_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let remove = |p: &Path| {
+            call(
+                std::ptr::null_mut(),
+                "removeBackupArtifact",
+                &json!([{ "path": p }]),
+            )
+        };
+        // Unrelated content under an artifact name: refused, untouched.
+        for (name, body) in [
+            ("notes.tdbk", &b"my notes"[..]),
+            ("x.tdbk.partial", &b"TDBX...."[..]),
+            ("short.tdbk", &b"TX"[..]),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            let err = remove(&p).unwrap_err();
+            assert!(err.contains("not a backup artifact"), "{name}: {err}");
+            assert_eq!(std::fs::read(&p).unwrap(), body, "{name} untouched");
+        }
+        // An artifact, or the beginning of one (empty, partial signature).
+        for (name, body) in [
+            ("empty.tdbk.partial", &b""[..]),
+            ("two.tdbk.partial", &b"TD"[..]),
+            ("dl.tdbk", &b"TDBK\x01rest-of-a-truncated-download"[..]),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            assert_eq!(remove(&p).unwrap(), json!(true), "{name}");
+            assert!(!p.exists(), "{name} removed");
+        }
+        // A symbolic link named like an artifact is refused, not followed:
+        // neither it nor its target is removed.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.tdbk");
+            std::fs::write(&target, b"TDBK").unwrap();
+            let link = dir.path().join("link.tdbk");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(remove(&link).unwrap_err().contains("not a regular file"));
+            assert!(target.exists() && link.symlink_metadata().is_ok());
+        }
+        // A directory named like one is refused.
+        let d = dir.path().join("dir.tdbk");
+        std::fs::create_dir(&d).unwrap();
+        assert!(remove(&d).unwrap_err().contains("not a regular file"));
+    }
+
+    #[test]
+    fn exclude_from_backup_must_be_a_boolean() {
+        let err = call(
+            std::ptr::null_mut(),
+            "restoreBackup",
+            &json!([{ "source": "/x.tdbk", "directory": "/tmp", "rawKeyHex": RAW, "excludeFromBackup": "yes" }]),
+        )
+        .unwrap_err();
+        assert_eq!(err, "excludeFromBackup must be a boolean");
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    #[test]
+    fn exclude_from_backup_is_refused_off_apple_platforms() {
+        let err = call(
+            std::ptr::null_mut(),
+            "restoreBackup",
+            &json!([{ "source": "/x.tdbk", "directory": "/tmp", "rawKeyHex": RAW, "excludeFromBackup": true }]),
+        )
+        .unwrap_err();
+        assert!(err.contains("only on Apple platforms"), "{err}");
+    }
+
+    /// RB-M4B-06: with `excludeFromBackup`, the published database and salt
+    /// are excluded from device backup when the restore returns, and were
+    /// excluded as staging files before any data was written (the core's
+    /// `prepare_staging_file` tests pin the order and the file identity).
+    #[cfg(all(target_vendor = "apple", not(miri)))]
+    #[test]
+    fn restore_excludes_the_database_and_salt_from_device_backup() {
+        let _slots = exclusive_jobs();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("backups");
+        std::fs::create_dir(&out).unwrap();
+        let src = open(&dir.path().join("src.db"), None);
+        seed(src, 50);
+        let before = call(src, "find", &json!(["notes", {}])).unwrap();
+        let art = wait(
+            start(
+                src,
+                "backupToFile",
+                &json!([{ "directory": out, "rawKeyHex": RAW }]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        unsafe { taladb_close(src) };
+        let unrelated = dir.path().join("src.db");
+        assert!(!crate::backup_exclusion::is_excluded(&unrelated).unwrap());
+
+        for (dest_pass, salt_expected) in [(None, false), (Some("dest pass"), true)] {
+            let mut args = json!({
+                "source": art["path"], "directory": dir.path(), "rawKeyHex": RAW,
+                "excludeFromBackup": true,
+            });
+            if let Some(p) = dest_pass {
+                args["destination"] = json!({ "passphrase": p });
+            }
+            let r = wait(start(std::ptr::null_mut(), "restoreBackup", &json!([args])).unwrap())
+                .unwrap();
+            assert_eq!(r["excludedFromBackup"], true);
+            let db = std::path::PathBuf::from(r["path"].as_str().unwrap());
+            assert!(
+                crate::backup_exclusion::is_excluded(&db).unwrap(),
+                "database"
+            );
+            let mut salt = db.as_os_str().to_owned();
+            salt.push(".taladb-salt");
+            let salt = std::path::PathBuf::from(salt);
+            assert_eq!(salt.exists(), salt_expected);
+            if salt_expected {
+                assert!(crate::backup_exclusion::is_excluded(&salt).unwrap(), "salt");
+            }
+            let h = open(&db, dest_pass);
+            assert_eq!(call(h, "find", &json!(["notes", {}])).unwrap(), before);
+            unsafe { taladb_close(h) };
+            // Still excluded after an open and close.
+            assert!(crate::backup_exclusion::is_excluded(&db).unwrap());
+        }
+        // Without the option nothing changes for a restore (the policy is the
+        // caller's), and the unrelated source database was never touched.
+        let r = wait(
+            start(
+                std::ptr::null_mut(),
+                "restoreBackup",
+                &json!([{ "source": art["path"], "directory": dir.path(), "rawKeyHex": RAW }]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r["excludedFromBackup"], false);
+        assert!(
+            !crate::backup_exclusion::is_excluded(Path::new(r["path"].as_str().unwrap())).unwrap()
+        );
+        assert!(!crate::backup_exclusion::is_excluded(&unrelated).unwrap());
+        assert!(files(dir.path()).iter().all(|f| !f.contains(".restoring-")));
     }
 }

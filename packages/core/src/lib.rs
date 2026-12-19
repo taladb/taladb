@@ -62,6 +62,10 @@
 //! WASM bundle is feature-gated — see the `config-yaml`, `encryption` and
 //! `legacy-migration` features.
 
+// `unsafe` is confined to the Android publication module
+// (`backup::no_replace`), which allows it explicitly.
+#![deny(unsafe_code)]
+
 pub mod aggregate;
 pub mod audit;
 // Encrypted, authenticated backup and restore (v0.14.0). Compiled with the

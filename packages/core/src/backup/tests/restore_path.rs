@@ -680,3 +680,120 @@ fn publication_probe() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// `prepare_staging_file` (v0.14.0 M4-B-F, RB-M4B-06): attributes that must
+// hold before any data exists, carried over to the published names.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(unix, feature = "encryption"))]
+#[test]
+fn prepare_runs_on_each_empty_staging_file_and_the_published_files_are_those_files() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+
+    // (path, length at the call, (dev, ino)). A fn pointer captures nothing,
+    // so the calls are recorded in a static only this test uses.
+    static CALLS: Mutex<Vec<(std::path::PathBuf, u64, (u64, u64))>> = Mutex::new(Vec::new());
+    fn record(p: &Path) -> std::io::Result<()> {
+        let m = std::fs::metadata(p)?;
+        CALLS
+            .lock()
+            .expect("calls")
+            .push((p.to_path_buf(), m.len(), (m.dev(), m.ino())));
+        Ok(())
+    }
+
+    let bytes = backup(&small_db());
+    let dir = tempfile::tempdir().expect("dir");
+    let dest = dir.path().join("prepared.db");
+    let options = RestoreOptions {
+        prepare_staging_file: Some(record),
+        ..encrypted_dest("dest-pass")
+    };
+    restore_path(&bytes, &dest, &options, 4096).expect("restore");
+
+    let calls = CALLS.lock().expect("calls").clone();
+    assert_eq!(calls.len(), 2, "database and salt: {calls:?}");
+    for (path, len, _) in &calls {
+        assert_eq!(*len, 0, "{} was written to before prepare", path.display());
+        assert!(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("prepared.db.restoring-")),
+            "only staging files are prepared: {}",
+            path.display()
+        );
+    }
+    let id = |p: &Path| {
+        let m = std::fs::metadata(p).expect("published");
+        (m.dev(), m.ino())
+    };
+    assert_eq!(
+        calls[0].2,
+        id(&dest),
+        "the published database is the prepared file"
+    );
+    assert_eq!(
+        calls[1].2,
+        id(&salt_path_for(&dest)),
+        "the published salt is the prepared file"
+    );
+    let db = Database::open_encrypted(&dest, "dest-pass").expect("open");
+    db.close().expect("close");
+}
+
+#[test]
+fn a_failing_prepare_aborts_the_restore_and_leaves_nothing() {
+    fn refuse(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("attribute refused"))
+    }
+    let bytes = backup(&small_db());
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("other.db"), b"unrelated").expect("write");
+    let dest = dir.path().join("refused.db");
+    let options = RestoreOptions {
+        prepare_staging_file: Some(refuse),
+        ..RestoreOptions::default()
+    };
+    let err = RestoreJob::to_path(&dest, &options)
+        .err()
+        .expect("a failing prepare refuses the restore");
+    assert!(err.to_string().contains("attribute refused"), "{err}");
+    assert_eq!(
+        dir_names(dir.path()),
+        ["other.db"],
+        "nothing created, nothing removed"
+    );
+    assert_eq!(read_all(&dir.path().join("other.db")), b"unrelated");
+    // Without the hook the same destination restores normally.
+    restore_path(&bytes, &dest, &plain(), 4096).expect("restore");
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_failing_prepare_on_the_salt_leaves_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    // Accept the database, refuse the salt.
+    fn second_fails(_: &Path) -> std::io::Result<()> {
+        if N.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("salt attribute refused"))
+        }
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    let dest = dir.path().join("refused.db");
+    let options = RestoreOptions {
+        prepare_staging_file: Some(second_fails),
+        ..encrypted_dest("dest-pass")
+    };
+    let err = RestoreJob::to_path(&dest, &options).err().expect("refused");
+    assert!(err.to_string().contains("salt attribute refused"), "{err}");
+    assert!(
+        dir_names(dir.path()).is_empty(),
+        "{:?}",
+        dir_names(dir.path())
+    );
+}

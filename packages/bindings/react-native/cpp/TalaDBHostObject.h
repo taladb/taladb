@@ -122,11 +122,17 @@ public:
  * When the runtime goes away (reload, invalidation) the destructor cancels
  * every job this object started that is still running, so no restore keeps
  * working, or publishes, for a JS world that no longer exists.
+ *
+ * `excludeRestoredFromBackup` (iOS): every restore is asked to exclude its
+ * files from iCloud and device backup from the moment they exist, the policy
+ * `initialize` applies to every database (RB-M4B-06). It is set here, not by
+ * JavaScript, and cannot be turned off from JavaScript.
  */
 class TalaDBToolsHostObject : public facebook::jsi::HostObject,
                               public std::enable_shared_from_this<TalaDBToolsHostObject> {
 public:
-    TalaDBToolsHostObject(std::string databaseDirectory, std::string backupDirectory);
+    TalaDBToolsHostObject(std::string databaseDirectory, std::string backupDirectory,
+                          bool excludeRestoredFromBackup);
     ~TalaDBToolsHostObject() override;
 
     facebook::jsi::Value get(facebook::jsi::Runtime &rt,
@@ -138,11 +144,13 @@ public:
     /** Install as global.__TalaDBTools__ in the given runtime (replacing any). */
     static void install(facebook::jsi::Runtime &rt,
                         const std::string &databaseDirectory,
-                        const std::string &backupDirectory);
+                        const std::string &backupDirectory,
+                        bool excludeRestoredFromBackup);
 
 private:
     std::string databaseDirectory_;
     std::string backupDirectory_;
+    bool excludeRestoredFromBackup_;
     std::mutex jobsMutex_;
     std::vector<std::string> jobIds_;
 

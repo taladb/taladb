@@ -68,6 +68,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod async_dispatch;
+mod backup_exclusion;
 mod backup_tools;
 
 use std::cell::{Cell, RefCell};

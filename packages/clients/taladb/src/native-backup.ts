@@ -348,9 +348,10 @@ export async function runNativeInspect(source: NativeBackupFile): Promise<Backup
 
 /**
  * React Native: delete a backup file, such as a downloaded artifact once it
- * was restored. Only a regular file named `*.tdbk` or `*.tdbk.partial` is
- * removed, so this cannot delete a database. Resolves `false` if it was
- * already gone.
+ * was restored. Only a regular file named `*.tdbk` or `*.tdbk.partial`
+ * whose content is a TDBK artifact or the beginning of one is removed, so
+ * this cannot delete a database or an unrelated file. Resolves `false` if it
+ * was already gone.
  */
 export async function runNativeRemoveBackupFile(file: NativeBackupFile): Promise<boolean> {
   const t = tools();

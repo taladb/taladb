@@ -218,8 +218,18 @@ impl Staging {
     /// (empty) and, for an encrypted destination, a staging salt holding
     /// `salt`, written and synced. Returns the open staging database file for
     /// redb to take over.
-    pub(crate) fn create(dest: &Path, salt: Option<&[u8]>) -> Result<(Self, File), TalaDbError> {
+    ///
+    /// `prepare` runs on each staging file right after it is created, before
+    /// anything is written to it ([`super::restore::RestoreOptions::prepare_staging_file`]).
+    pub(crate) fn create(
+        dest: &Path,
+        salt: Option<&[u8]>,
+        prepare: Option<super::restore::PrepareStagingFile>,
+    ) -> Result<(Self, File), TalaDbError> {
         refuse_existing(dest)?;
+        // A platform that cannot publish at all (Android below API 30) is
+        // refused before any file is created.
+        no_replace::check_supported().map_err(|e| link_unsupported(&e))?;
         let file_name = dest
             .file_name()
             .ok_or_else(|| {
@@ -282,6 +292,14 @@ impl Staging {
             #[cfg(test)]
             abandoned: false,
         };
+        // Still empty: redb has not taken the file over yet.
+        if let Some(prepare) = prepare
+            && let Err(e) = prepare(&staging.db.path)
+        {
+            drop(file);
+            staging.cleanup();
+            return Err(io_error("staging", &e));
+        }
         if let Some(salt) = salt {
             let salt_path = salt_path_for(&staging.db.path);
             let written = (|| -> io::Result<FileId> {
@@ -291,6 +309,9 @@ impl Staging {
                     path: salt_path.clone(),
                     id,
                 });
+                if let Some(prepare) = prepare {
+                    prepare(&salt_path)?;
+                }
                 fault_io(FaultPoint::WriteSalt)?;
                 f.write_all(salt)?;
                 f.sync_all()?;

@@ -92,7 +92,10 @@ Java_com_taladb_TalaDBModule_nativeInstallTools(
     };
     // A C++ exception must not cross JNI (it aborts the process): return it.
     try {
-        taladb::TalaDBToolsHostObject::install(rt, utf8(databaseDirectoryJ), utf8(backupDirectoryJ));
+        // Android keeps databases in noBackupFilesDir, which is never backed
+        // up, so restores need no per-file exclusion.
+        taladb::TalaDBToolsHostObject::install(rt, utf8(databaseDirectoryJ), utf8(backupDirectoryJ),
+                                               /*excludeRestoredFromBackup=*/false);
         return nullptr;
     } catch (const std::exception &e) {
         return env->NewStringUTF(e.what());

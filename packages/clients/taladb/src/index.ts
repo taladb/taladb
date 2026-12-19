@@ -1612,8 +1612,11 @@ export async function verifyBackup(source: BackupSource | NativeBackupFile, opti
 
 /**
  * React Native: delete a backup file in app-private storage (an artifact, or
- * a downloaded copy once restored). Removes only `*.tdbk` and `*.tdbk.partial`
- * regular files. Elsewhere, use `artifact.remove()` (browser). PROVISIONAL.
+ * a downloaded copy once restored). Removes only a `*.tdbk` or
+ * `*.tdbk.partial` regular file whose content is a TalaDB backup or the
+ * beginning of one (it starts with the `TDBK` signature, or is empty); any
+ * other file is refused, whatever its name. Elsewhere, use
+ * `artifact.remove()` (browser). PROVISIONAL.
  */
 export async function removeBackupFile(file: NativeBackupFile): Promise<boolean> {
   if (detectPlatform() !== 'react-native') throw unsupportedBackup();

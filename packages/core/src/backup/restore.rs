@@ -41,7 +41,19 @@ pub struct RestoreOptions {
     /// `None`: a plaintext destination. Zeroized on drop (best effort: copies
     /// the caller made before handing it over are the caller's).
     pub destination_passphrase: Option<zeroize::Zeroizing<String>>,
+    /// Native files only: called on each staging file of a restore to a path
+    /// (the database, then an encrypted destination's salt) right after it is
+    /// created and before anything is written to it. An error aborts the
+    /// restore, and its staging files are removed. Publication keeps the file
+    /// itself (a hard link, or on Android a rename), so whatever this sets on
+    /// the file also holds under the published name. Platform bindings use it
+    /// for attributes that must hold before any data exists, such as iOS's
+    /// exclusion from device backup. `None`: nothing is called.
+    pub prepare_staging_file: Option<PrepareStagingFile>,
 }
+
+/// See [`RestoreOptions::prepare_staging_file`].
+pub type PrepareStagingFile = fn(&std::path::Path) -> std::io::Result<()>;
 
 impl std::fmt::Debug for RestoreOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -52,6 +64,10 @@ impl std::fmt::Debug for RestoreOptions {
             .field(
                 "destination_passphrase",
                 &self.destination_passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "prepare_staging_file",
+                &self.prepare_staging_file.map(|_| "<fn>"),
             )
             .finish()
     }
@@ -149,7 +165,11 @@ impl RestoreJob {
                 Some(salt)
             }
         };
-        let (staging, file) = Staging::create(dest, salt.as_ref().map(<[u8; 16]>::as_slice))?;
+        let (staging, file) = Staging::create(
+            dest,
+            salt.as_ref().map(<[u8; 16]>::as_slice),
+            options.prepare_staging_file,
+        )?;
         let cache = options
             .staging_cache_bytes
             .unwrap_or(DEFAULT_STAGING_CACHE_BYTES);

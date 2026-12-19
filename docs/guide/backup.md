@@ -145,7 +145,7 @@ await TalaDBModule.installBackupTools()
 const file = { path: downloadedPath }            // a .tdbk your app downloaded
 await verifyBackup(file, { passphrase })
 const restored = await restoreBackup(file, { passphrase, destination: { passphrase: dbPassphrase } })
-await removeBackupFile(file)
+await removeBackupFile(file)   // only a TDBK file (or an incomplete one) is ever removed
 
 // Open it when your app decides to switch.
 await TalaDBModule.initialize(restored.name, JSON.stringify({ passphrase: dbPassphrase }))
@@ -156,7 +156,8 @@ await TalaDBModule.initialize(restored.name, JSON.stringify({ passphrase: dbPass
 - **Off the UI and JavaScript threads.** Key derivation, encryption, file I/O and the restore run on a native job thread. The JavaScript thread only polls progress.
 - **The database stays usable** during a backup, which contains what was committed when it started. Closing the database (or reloading the app) ends a running backup; its partial file is removed.
 - **Restore creates a new database** named `restored-` plus 26 random characters, in the database directory, through a staging file that receives its final name in one step the operating system refuses if the name exists: a hard link on iOS, and on Android (which forbids apps to create hard links) `renameat2` with `RENAME_NOREPLACE`. Nothing is ever replaced.
-- **Android 11 (API 30) or later** is required for backup and restore: older releases do not let apps use that no-replace rename safely, so TalaDB refuses there rather than risk replacing a file. The rest of TalaDB still supports API 24. If the app is killed mid-restore, a staging file named `restored-….restoring-…` can remain; no database is published. A reload cancels a running restore.
+- **Device backup.** On iOS a restored database and its salt are excluded from iCloud and device backup from the moment their staging files are created, before any data is written, like every database `initialize` opens. If the exclusion cannot be set, the restore fails and removes its staging files. On Android, databases live in `noBackupFilesDir`, which is never backed up.
+- **Android 11 (API 30) or later** is required for backup and restore: older releases do not let apps use that no-replace rename safely, so TalaDB refuses there, before deriving a key or creating any file, rather than risk replacing a file. Verify and inspect work on every supported release, and the rest of TalaDB still supports API 24. If the app is killed mid-restore, a staging file named `restored-….restoring-…` can remain; no database is published. A reload cancels a running restore.
 - **Keys.** A raw `key` crosses the bridge as a hex string. JavaScript strings cannot be erased, so keep keys in the platform keystore and hand them over only for the call. TalaDB wipes its own native copies after use.
 - **Background.** TalaDB does not schedule work in the background or keep a job alive when the system suspends your app. A backup or restore interrupted that way fails or must be started again; nothing resumes on its own.
 

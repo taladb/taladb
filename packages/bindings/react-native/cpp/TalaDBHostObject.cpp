@@ -1,5 +1,6 @@
 #include "TalaDBHostObject.h"
 
+#include <algorithm>
 #include <memory>
 #include <cmath>
 #include <cstring>
@@ -988,9 +989,11 @@ bool plainJobId(const std::string &id) {
 } // namespace
 
 TalaDBToolsHostObject::TalaDBToolsHostObject(std::string databaseDirectory,
-                                             std::string backupDirectory)
+                                             std::string backupDirectory,
+                                             bool excludeRestoredFromBackup)
     : databaseDirectory_(std::move(databaseDirectory)),
-      backupDirectory_(std::move(backupDirectory)) {}
+      backupDirectory_(std::move(backupDirectory)),
+      excludeRestoredFromBackup_(excludeRestoredFromBackup) {}
 
 TalaDBToolsHostObject::~TalaDBToolsHostObject() {
     // A destructor must not throw, and has nobody to report to. Cancelling a
@@ -1007,18 +1010,44 @@ TalaDBToolsHostObject::~TalaDBToolsHostObject() {
     }
 }
 
+namespace {
+
+// Whether the FFI still knows a job id: its job is running. The FFI registers
+// an id synchronously when the job starts (on this thread) and forgets it when
+// the job ends, so "unknown" means ended or never started.
+bool jobRunning(const std::string &id) {
+    std::string args = "[\"" + id + "\"]";
+    char *out = taladb_call(nullptr, "toolJobStatus", args.c_str());
+    if (!out) return true; // Unknown answer: keep it, so teardown still cancels.
+    bool ended = std::string(out).find("\"state\":\"unknown\"") != std::string::npos;
+    taladb_free_string(out);
+    return !ended;
+}
+
+} // namespace
+
 void TalaDBToolsHostObject::remember(const std::string &jobId) {
     if (!plainJobId(jobId)) return;
     std::lock_guard<std::mutex> lock(jobsMutex_);
-    // Bounded: the oldest ids are of jobs long finished (the FFI allows 16
-    // at once), and cancelling those is a no-op anyway.
-    if (jobIds_.size() >= 64) jobIds_.erase(jobIds_.begin());
+    // Bounded. When full, forget the ids of jobs that have ended; a running
+    // job's id is never dropped, so teardown always cancels every running job
+    // (a long restore outlives any number of short jobs after it). The FFI
+    // runs at most 16 at once, so this always frees room; dropping the oldest
+    // remains only as a backstop.
+    if (jobIds_.size() >= 64) {
+        jobIds_.erase(std::remove_if(jobIds_.begin(), jobIds_.end(),
+                                     [](const std::string &id) { return !jobRunning(id); }),
+                      jobIds_.end());
+        if (jobIds_.size() >= 64) jobIds_.erase(jobIds_.begin());
+    }
     jobIds_.push_back(jobId);
 }
 
 void TalaDBToolsHostObject::install(Runtime &rt, const std::string &databaseDirectory,
-                                    const std::string &backupDirectory) {
-    auto host = std::make_shared<TalaDBToolsHostObject>(databaseDirectory, backupDirectory);
+                                    const std::string &backupDirectory,
+                                    bool excludeRestoredFromBackup) {
+    auto host = std::make_shared<TalaDBToolsHostObject>(databaseDirectory, backupDirectory,
+                                                        excludeRestoredFromBackup);
     rt.global().setProperty(rt, "__TalaDBTools__", Object::createFromHostObject(rt, host));
 }
 
@@ -1044,6 +1073,19 @@ Value TalaDBToolsHostObject::get(Runtime &rt, const PropNameID &propName) {
                 if (count < 2) throw JSError(rt, "callAsync requires an operation and argument array");
                 auto op = cArg(rt, args[0], "operation");
                 if (!isToolJobOp(op)) throw JSError(rt, "not a backup tool operation: " + op);
+                if (op == "restoreBackup" && self->excludeRestoredFromBackup_) {
+                    // The platform's policy, applied natively whatever the
+                    // caller passed (RB-M4B-06). The FFI refuses a restore
+                    // whose options are not an object.
+                    if (!args[1].isObject() || !args[1].getObject(rt).isArray(rt)) {
+                        throw JSError(rt, "restoreBackup requires an argument array");
+                    }
+                    auto list = args[1].getObject(rt).getArray(rt);
+                    if (list.size(rt) < 1 || !list.getValueAtIndex(rt, 0).isObject()) {
+                        throw JSError(rt, "restoreBackup requires an options object");
+                    }
+                    list.getValueAtIndex(rt, 0).getObject(rt).setProperty(rt, "excludeFromBackup", true);
+                }
                 self->remember(jobIdOf(rt, args[1]));
                 auto json = TalaDBHostObject::stringify(rt, args[1]);
                 TalaDbJob *job = taladb_call_start(nullptr, op.c_str(), json.c_str());
