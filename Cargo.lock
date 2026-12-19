@@ -1824,9 +1824,11 @@ dependencies = [
 name = "taladb-ffi"
 version = "0.13.4"
 dependencies = [
+ "getrandom 0.4.2",
  "serde_json",
  "taladb",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
