@@ -24,8 +24,9 @@
 //! **Files.**
 //! - A backup writes `<directory>/<backup id>.tdbk.partial`, created
 //!   exclusively and owner-only, and only after the engine reports the final
-//!   chunk written and the file is synced does it link the finished name
-//!   `<backup id>.tdbk` (refused, never replaced, if that name exists). A
+//!   chunk written and the file is synced does it give it the finished name
+//!   `<backup id>.tdbk` (a hard link, or a no-replace rename on Android;
+//!   refused, never replaced, if that name exists). A
 //!   failed or cancelled backup removes its own partial file.
 //! - A restore creates a new database `restored-<26 base32 chars>` (128
 //!   random bits) in the given directory through the core's staging and
@@ -43,6 +44,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use serde_json::{Value as Json, json};
 use taladb_core::backup::container::{BackupKey, Kdf, KdfLimits};
+use taladb_core::backup::no_replace;
 use taladb_core::backup::secure::{
     self, BackupManifest, BackupOptions, SecureBackupStep, SecureRestoreJob, SecureRestoreOptions,
     SecureVerifier, VerifyOptions,
@@ -135,7 +137,18 @@ impl ToolJob {
             state.token.clone()
         };
         if let Some(t) = token {
-            t.cancel();
+            // The token releases what the job holds, which for a restore can
+            // close a redb file (a final write and fsync) and unlink staging.
+            // A cancel often comes from the JavaScript thread, so do that on
+            // a thread of its own; only if none can be started, here.
+            let spare = t.clone();
+            if std::thread::Builder::new()
+                .name("taladb-cancel".into())
+                .spawn(move || spare.cancel())
+                .is_err()
+            {
+                t.cancel();
+            }
         }
     }
 
@@ -423,15 +436,37 @@ pub(crate) enum Prepared {
     Cancel(String),
 }
 
+/// The parsed arguments, whose strings are wiped when dropped: a key still in
+/// the tree (an early error, before the keys were taken out) is not left in
+/// freed memory. Depth is bounded by serde_json's parse limit (128).
+struct WipeOnDrop(Json);
+
+fn wipe_json(v: &mut Json) {
+    match v {
+        Json::String(s) => s.zeroize(),
+        Json::Array(a) => a.iter_mut().for_each(wipe_json),
+        Json::Object(o) => o.values_mut().for_each(wipe_json),
+        _ => {}
+    }
+}
+
+impl Drop for WipeOnDrop {
+    fn drop(&mut self) {
+        wipe_json(&mut self.0);
+    }
+}
+
 /// Parse `args_json` (a JSON array) for tool operation `op`. The caller
 /// passes its own copy of the arguments, which is wiped here once parsed:
 /// keys in it must not outlive the call.
 pub(crate) fn prepare(op: &str, mut args_json: String) -> Result<Prepared, String> {
-    let parsed = serde_json::from_str::<Json>(&args_json).map_err(|e| e.to_string());
+    let checked = crate::check_call_size(&args_json);
+    let parsed =
+        checked.and_then(|()| serde_json::from_str::<Json>(&args_json).map_err(|e| e.to_string()));
     args_json.zeroize();
-    let mut parsed = parsed?;
-    taladb_core::json_depth::check_json_depth(&parsed).map_err(engine_error)?;
-    let args = parsed.as_array_mut().ok_or("arguments must be an array")?;
+    let mut parsed = WipeOnDrop(parsed?);
+    taladb_core::json_depth::check_json_depth(&parsed.0).map_err(engine_error)?;
+    let args = parsed.0.as_array_mut().ok_or("arguments must be an array")?;
     let first = args.first_mut().ok_or("missing argument 0")?;
     match op {
         "toolJobStatus" => return Ok(Prepared::Status(job_id_arg(first)?)),
@@ -795,6 +830,18 @@ fn run_backup(
         path: partial_path,
         keep: false,
     };
+    // Refuse a location that cannot publish without risking a replacement
+    // now, before the snapshot is read, not after the whole backup.
+    no_replace::probe(&partial.path).map_err(|e| {
+        if no_replace::is_unsupported(&e) {
+            format!(
+                "backup refused: this directory cannot give the finished file its name \
+                 without risking replacing another ({e}); nothing was written"
+            )
+        } else {
+            io_err("output", &e)
+        }
+    })?;
 
     let budget = budget(step_bytes);
     let info = {
@@ -817,7 +864,9 @@ fn run_backup(
     // RB-M2-04: published only after `Finished` and a successful sync.
     file.sync_all().map_err(|e| io_err("output", &e))?;
     drop(file);
-    match std::fs::hard_link(&partial.path, &final_path) {
+    // A hard link (the partial name stays as a second name and is removed
+    // below), or on Android a no-replace rename (the partial name is gone).
+    match no_replace::publish(&partial.path, &final_path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             return Err(format!(
@@ -830,13 +879,10 @@ fn run_backup(
     // From here the artifact is complete under its final name. The partial
     // name is a second name for the same file; its removal cannot affect it.
     drop(partial);
-    sync_dir(directory).map_err(|e| {
-        format!(
-            "backup artifact {} is complete, but syncing its directory failed ({e}); \
-             its directory entry may not survive a crash",
-            final_path.display()
-        )
-    })?;
+    // The artifact is complete and published; a failed directory sync only
+    // means its name may not survive a power loss. Returned, not an error, so
+    // the caller does not lose track of a valid artifact.
+    let directory_synced = sync_dir(directory).is_ok();
     job.tables_done
         .store(u64::from(info.tables), Ordering::Relaxed);
     job.entries_done.store(info.entries, Ordering::Relaxed);
@@ -849,6 +895,7 @@ fn run_backup(
         "tables": info.tables,
         "entries": info.entries,
         "payloadBytes": info.tdbs_bytes,
+        "directorySynced": directory_synced,
     }))
 }
 

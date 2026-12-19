@@ -2318,12 +2318,14 @@ pub unsafe extern "C" fn taladb_call_start(
         }) else {
             return std::ptr::null_mut();
         };
+        // Tool operations check the size themselves, so that their argument
+        // copy (which can hold a key) is wiped on every path.
+        if backup_tools::is_tool_op(&op) {
+            return start_tool(handle, &op, args);
+        }
         if let Err(e) = check_call_size(&args) {
             set_last_error(e);
             return std::ptr::null_mut();
-        }
-        if backup_tools::is_tool_op(&op) {
-            return start_tool(handle, &op, args);
         }
         spawn_job(handle, move |h| execute_call(h, &op, &args))
     })
@@ -2335,6 +2337,8 @@ pub unsafe extern "C" fn taladb_call_start(
 /// handle-less whitelist (ADR-010).
 fn start_tool(handle: *mut TalaDbHandle, op: &str, args: String) -> *mut TalaDbJob {
     if handle.is_null() && !backup_tools::is_handle_less(op) {
+        let mut args = args;
+        zeroize::Zeroize::zeroize(&mut args);
         set_last_error("database handle is null".into());
         return std::ptr::null_mut();
     }
@@ -2354,15 +2358,13 @@ fn start_tool(handle: *mut TalaDbHandle, op: &str, args: String) -> *mut TalaDbJ
 
 /// `taladb_call` for a backup tool operation, on the caller's thread.
 fn call_tool(h: Option<&TalaDbHandle>, op: &str, args: String) -> *mut c_char {
-    let result = check_call_size(&args)
-        .and_then(|()| backup_tools::prepare(op, args))
-        .and_then(|p| {
-            if p.needs_database() && h.is_none() {
-                Err("database handle is null".into())
-            } else {
-                p.run(h)
-            }
-        });
+    let result = backup_tools::prepare(op, args).and_then(|p| {
+        if p.needs_database() && h.is_none() {
+            Err("database handle is null".into())
+        } else {
+            p.run(h)
+        }
+    });
     match result {
         Ok(json) => to_cstring(json),
         Err(e) => {
@@ -2593,7 +2595,7 @@ pub unsafe extern "C" fn taladb_watch_close(watch: *mut TalaDbWatch) {
 
 /// Reject an oversized request before parsing it, so one call cannot pin an
 /// unbounded JSON tree in memory.
-fn check_call_size(args_json: &str) -> Result<(), String> {
+pub(crate) fn check_call_size(args_json: &str) -> Result<(), String> {
     if args_json.len() > 32 * 1024 * 1024 {
         return Err("native request exceeds 32 MiB; split the batch".into());
     }

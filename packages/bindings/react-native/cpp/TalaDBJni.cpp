@@ -73,8 +73,9 @@ Java_com_taladb_TalaDBModule_nativeClose(JNIEnv *env, jobject, jlong jsContextNa
 }
 
 // Install `global.__TalaDBTools__`, the handle-less backup entry (v0.14.0
-// M4-B). Opens no database. Kotlin: nativeInstallTools(Long, String, String).
-extern "C" JNIEXPORT void JNICALL
+// M4-B). Opens no database. Kotlin: nativeInstallTools(Long, String, String): String?
+// (null on success, else the error).
+extern "C" JNIEXPORT jstring JNICALL
 Java_com_taladb_TalaDBModule_nativeInstallTools(
         JNIEnv  *env,
         jobject  /* thiz */,
@@ -89,5 +90,13 @@ Java_com_taladb_TalaDBModule_nativeInstallTools(
         if (c) env->ReleaseStringUTFChars(s, c);
         return out;
     };
-    taladb::TalaDBToolsHostObject::install(rt, utf8(databaseDirectoryJ), utf8(backupDirectoryJ));
+    // A C++ exception must not cross JNI (it aborts the process): return it.
+    try {
+        taladb::TalaDBToolsHostObject::install(rt, utf8(databaseDirectoryJ), utf8(backupDirectoryJ));
+        return nullptr;
+    } catch (const std::exception &e) {
+        return env->NewStringUTF(e.what());
+    } catch (...) {
+        return env->NewStringUTF("failed to install the TalaDB backup entry");
+    }
 }

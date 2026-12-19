@@ -247,9 +247,17 @@ RCT_EXPORT_METHOD(installBackupTools:(RCTPromiseResolveBlock)resolve
         reject(@"TALADB_TOOLS_ERROR", error.localizedDescription, error);
         return;
     }
-    BOOL scheduled = [self runOnJSThread:[support, backups, resolve](Runtime &rt) {
-        taladb::TalaDBToolsHostObject::install(rt, support.UTF8String, backups.UTF8String);
-        resolve(nil);
+    BOOL scheduled = [self runOnJSThread:[support, backups, resolve, reject](Runtime &rt) {
+        // An exception must not escape the JS-thread task: the promise would
+        // never settle (and initialize, which awaits it, would hang).
+        try {
+            taladb::TalaDBToolsHostObject::install(rt, support.UTF8String, backups.UTF8String);
+            resolve(nil);
+        } catch (const std::exception &e) {
+            reject(@"TALADB_TOOLS_ERROR", [NSString stringWithUTF8String:e.what()] ?: @"install failed", nil);
+        } catch (...) {
+            reject(@"TALADB_TOOLS_ERROR", @"failed to install the TalaDB backup entry", nil);
+        }
     }];
     if (!scheduled) {
         reject(@"TALADB_NO_BRIDGE", @"JSI runtime not available", nil);

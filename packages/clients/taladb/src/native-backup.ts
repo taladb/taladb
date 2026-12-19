@@ -287,7 +287,7 @@ export async function runNativeVerify(source: NativeBackupFile, options: VerifyB
     ...keyArgs(options),
     source: sourcePath(source),
     maxIterations: optionalInt(options.maxIterations, 'maxIterations', 1, 2_000_000),
-    maxBytes: optionalInt(options.maxBytes, 'maxBytes', 0, Number.MAX_SAFE_INTEGER),
+    maxBytes: optionalInt(options.maxBytes, 'maxBytes', 1, Number.MAX_SAFE_INTEGER),
   };
   const r = await runJob(t, 'verify', options, (jobId) => t.callAsync('verifyBackup', [{ ...request, jobId }]));
   return {
@@ -318,7 +318,7 @@ export async function runNativeRestore(source: NativeBackupFile, options: Native
     destination: destination === undefined ? undefined : { passphrase: destination },
     allowPlaintextDestination: options.allowPlaintextDestination,
     maxIterations: optionalInt(options.maxIterations, 'maxIterations', 1, 2_000_000),
-    maxBytes: optionalInt(options.maxBytes, 'maxBytes', 0, Number.MAX_SAFE_INTEGER),
+    maxBytes: optionalInt(options.maxBytes, 'maxBytes', 1, Number.MAX_SAFE_INTEGER),
   };
   const r = await runJob(t, 'restore', options, (jobId) => t.callAsync('restoreBackup', [{ ...request, jobId }]));
   return {

@@ -55,7 +55,7 @@ class TalaDBModule(private val reactContext: ReactApplicationContext) :
     /** Returns null on success, else the close error (the database is closed regardless). */
     private external fun nativeClose(jsContextNativePtr: Long): String?
     /** Install `global.__TalaDBTools__`, the handle-less backup entry. Opens no database. */
-    private external fun nativeInstallTools(jsContextNativePtr: Long, databaseDirectory: String, backupDirectory: String)
+    private external fun nativeInstallTools(jsContextNativePtr: Long, databaseDirectory: String, backupDirectory: String): String?
 
     // -----------------------------------------------------------------------
     // TurboModule: initialize(dbName, configJson?) → Promise<void>
@@ -123,8 +123,9 @@ class TalaDBModule(private val reactContext: ReactApplicationContext) :
             }
             reactContext.runOnJSQueueThread {
                 try {
-                    nativeInstallTools(jsContextPtr, dbDir.absolutePath, backups.absolutePath)
-                    promise.resolve(null)
+                    val error = nativeInstallTools(jsContextPtr, dbDir.absolutePath, backups.absolutePath)
+                    if (error == null) promise.resolve(null)
+                    else promise.reject("TALADB_TOOLS_ERROR", error)
                 } catch (e: Exception) {
                     promise.reject("TALADB_TOOLS_ERROR", e.message, e)
                 }

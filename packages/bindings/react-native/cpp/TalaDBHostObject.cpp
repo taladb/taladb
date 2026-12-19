@@ -410,8 +410,8 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
                 if (!self->db_) throw JSError(rt, "failed to start background job: database handle is null");
                 auto json = stringify(rt, args[1]);
                 TalaDbJob *job = taladb_call_start(self->db_, op.c_str(), json.c_str());
-                // `backupToFile` carries the backup key; the FFI copied it.
-                if (op == "backupToFile") wipe(json);
+                // Backup operations carry a key; the FFI copied it.
+                if (op == "backupToFile" || op == "verifyBackup" || op == "restoreBackup") wipe(json);
                 return awaitJobAsPromise(rt, job, true);
             });
     }
