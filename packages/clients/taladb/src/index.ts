@@ -16,6 +16,7 @@ import {
 import {
   runNativeBackup,
   runNativeInspect,
+  runNativeRemoveBackupFile,
   runNativeRestore,
   runNativeVerify,
   type NativeBackupFile,
@@ -1607,6 +1608,16 @@ export async function restoreBackup(
 export async function verifyBackup(source: BackupSource | NativeBackupFile, options: VerifyBackupOptions): Promise<VerifiedBackup> {
   if (backupPlatform() === 'react-native') return runNativeVerify(source as NativeBackupFile, options);
   return runVerify(spawnToolWorker, source as BackupSource, options);
+}
+
+/**
+ * React Native: delete a backup file in app-private storage (an artifact, or
+ * a downloaded copy once restored). Removes only `*.tdbk` and `*.tdbk.partial`
+ * regular files. Elsewhere, use `artifact.remove()` (browser). PROVISIONAL.
+ */
+export async function removeBackupFile(file: NativeBackupFile): Promise<boolean> {
+  if (detectPlatform() !== 'react-native') throw unsupportedBackup();
+  return runNativeRemoveBackupFile(file);
 }
 
 /** Read an artifact's header only. Unauthenticated; use `verifyBackup` to rely on anything. */

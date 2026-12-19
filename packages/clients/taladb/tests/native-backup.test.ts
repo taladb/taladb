@@ -3,7 +3,7 @@
 // checks what crosses JSI: paths and options only, job ids, progress,
 // cancellation and errors.
 import { afterEach, expect, it, vi } from 'vitest';
-import { inspectBackup, openDB, restoreBackup, verifyBackup } from '../src/index';
+import { inspectBackup, openDB, removeBackupFile, restoreBackup, verifyBackup } from '../src/index';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -82,6 +82,9 @@ it('verify, restore and inspect run handle-less on native files and validate inp
   const restoreCall = tools.callAsync.mock.calls.find(c => c[0] === 'restoreBackup')!;
   expect(restoreCall[1][0]).toMatchObject({ source: file.path, directory: tools.databaseDirectory, destination: { passphrase: 'new' } });
   await expect(inspectBackup(file)).resolves.toMatchObject({ authenticated: false, backupId: 'ab' });
+  await expect(removeBackupFile(file)).resolves.toBe(true);
+  expect(tools.call).toHaveBeenCalledWith('removeBackupArtifact', [{ path: file.path }]);
+  await expect(removeBackupFile({ path: 'rel.tdbk' })).rejects.toThrow('native file');
 
   await expect(verifyBackup(new Blob([]) as any, { key: KEY })).rejects.toThrow('native file');
   await expect(verifyBackup({ path: 'relative.tdbk' }, { key: KEY })).rejects.toThrow('native file');
