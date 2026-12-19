@@ -754,24 +754,34 @@ jobs:
         run: |
           set -euo pipefail
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          ADB="$SDK/platform-tools/adb"
           SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
           AVDMANAGER="$SDK/cmdline-tools/latest/bin/avdmanager"
           IMAGE="system-images;android-30;default;x86_64"
           # Bounded input, not `yes |` (see the alignment step above).
-          printf 'y\n%.0s' $(seq 20) | "$SDKMANAGER" emulator platform-tools "$IMAGE" > /dev/null
+          printf 'y\n%.0s' $(seq 20) | "$SDKMANAGER" emulator platform-tools "$IMAGE" | tail -3
           echo no | "$AVDMANAGER" create avd -n smoke -k "$IMAGE" --force
-          nohup "$SDK/emulator/emulator" -avd smoke -no-window -no-audio -no-boot-anim \
-            -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
-          "$SDK/platform-tools/adb" wait-for-device
+          "$SDK/emulator/emulator" -accel-check || true
+          "$SDK/emulator/emulator" -avd smoke -no-window -no-audio -no-boot-anim -no-snapshot \
+            -no-metrics -camera-back none -gpu swiftshader_indirect -accel on \
+            > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          EMU=$!
+          # Poll with a bound: `adb wait-for-device` blocks forever if the
+          # emulator never comes up.
           for _ in $(seq 1 120); do
-            if [ "$("$SDK/platform-tools/adb" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
-              echo "Booted: API $("$SDK/platform-tools/adb" shell getprop ro.build.version.sdk | tr -d '\r')"
+            if ! kill -0 "$EMU" 2>/dev/null; then
+              echo "::error::the emulator exited"
+              tail -80 "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            if [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
+              echo "Booted: API $("$ADB" shell getprop ro.build.version.sdk | tr -d '\r')"
               exit 0
             fi
             sleep 5
           done
-          echo "::error::the emulator did not boot"
-          tail -50 "$RUNNER_TEMP/emulator.log"
+          echo "::error::the emulator did not boot within 10 minutes"
+          tail -80 "$RUNNER_TEMP/emulator.log"
           exit 1
 
       - name: Backup tests on the emulator
