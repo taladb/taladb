@@ -760,7 +760,18 @@ jobs:
           IMAGE="system-images;android-30;default;x86_64"
           # Bounded input, not `yes |` (see the alignment step above).
           printf 'y\n%.0s' $(seq 20) | "$SDKMANAGER" emulator platform-tools "$IMAGE" | tail -3
+          # avdmanager and the emulator disagree on the default AVD
+          # directory on this image (the emulator found no smoke.ini), so
+          # name it for both, and follow avdmanager if it ignores it.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | "$AVDMANAGER" create avd -n smoke -k "$IMAGE" --force
+          if [ ! -f "$ANDROID_AVD_HOME/smoke.ini" ]; then
+            INI="$(find "$HOME" -name smoke.ini -path '*avd*' 2>/dev/null | head -1)"
+            [ -n "$INI" ] || { echo "::error::avdmanager created no smoke.ini"; exit 1; }
+            ANDROID_AVD_HOME="$(dirname "$INI")"
+          fi
+          echo "AVD home: $ANDROID_AVD_HOME"
           "$SDK/emulator/emulator" -accel-check || true
           "$SDK/emulator/emulator" -avd smoke -no-window -no-audio -no-boot-anim -no-snapshot \
             -no-metrics -camera-back none -gpu swiftshader_indirect -accel on \
