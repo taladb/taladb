@@ -167,7 +167,7 @@ fn missing_salt_error(salt_name: Option<&str>) -> TalaDbError {
     let file = salt_name.map(|n| format!(" `{n}`")).unwrap_or_default();
     TalaDbError::Encryption(format!(
         "this database is encrypted but its salt file{file} is missing; the key \
-         cannot be derived without it. Restore the file. Nothing was changed"
+         cannot be derived without it. Restore the file. No stored data was changed"
     ))
 }
 
@@ -376,7 +376,10 @@ impl Database {
         // holding it, so two opens can never act on different salts.
         let raw = RedbBackend::open_with_cache(path, cache_bytes)?;
         // Classify the raw bytes before the salt is read, created, or used, and
-        // before anything is written (S1). `true` = a new database.
+        // before TalaDB writes anything (S1). `true` = a new database. A refused
+        // open changes no stored data, but redb's own open and close still
+        // rewrite bookkeeping pages of the file (an open flag, allocator state),
+        // so its bytes can change (RB-M4B-11, `tests/refused_open_effects.rs`).
         let fresh = Self::classify_for_encryption(&raw)?;
         let existing_salt = match std::fs::read(&salt_path) {
             Ok(salt) if salt.len() == SALT_LEN => Some(salt),
@@ -390,7 +393,7 @@ impl Database {
                 };
                 return Err(TalaDbError::Encryption(format!(
                     "invalid encryption salt file `{salt_name}` ({} bytes, expected {SALT_LEN}){hint}. \
-                     Nothing was changed",
+                     No stored data was changed",
                     salt.len()
                 )));
             }
@@ -445,8 +448,9 @@ impl Database {
     /// stores itself, as the browser binding does with its OPFS sidecar.
     /// `salt` is `None` when the caller has none. Classifies the stored bytes
     /// first, exactly as [`open_encrypted`](Self::open_encrypted) does, so the
-    /// same opens are refused with the same messages and nothing is written
-    /// before the key is known to be right.
+    /// same opens are refused with the same messages and TalaDB writes nothing
+    /// before the key is known to be right. (The redb open behind `raw` keeps
+    /// its own bookkeeping; a refusal changes no stored data, not no bytes.)
     ///
     /// The caller must create a salt only for storage that is brand new (holds
     /// no bytes at all), and must never replace one it cannot read.
@@ -473,7 +477,7 @@ impl Database {
                 "the encryption salt file is missing, and this database already exists \
                  (it holds no data). A new salt is created only together with a new \
                  database: restore the salt file, or delete the database to start over. \
-                 Nothing was changed"
+                 No stored data was changed"
                     .into(),
             )),
             None => Err(missing_salt_error(None)),
@@ -503,11 +507,11 @@ impl Database {
                         "this database's schema version record is not encrypted but \
                          its documents are: the damage an open without the passphrase \
                          causes in TalaDB 0.13.1 and earlier. The documents are intact; \
-                         see the 0.13.2 release notes to repair it. Nothing was changed"
+                         see the 0.13.2 release notes to repair it. No stored data was changed"
                     }
                     _ => {
                         "this database is not encrypted; open it without a passphrase. \
-                         Nothing was changed"
+                         No stored data was changed"
                     }
                 }
                 .into(),
