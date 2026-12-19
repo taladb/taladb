@@ -31,6 +31,58 @@ const __FAULT = __FAULT__;
     if (__FAULT === 'publish-db' && /^taladb_restored-.*\.redb$/.test(name ?? '')) return Promise.reject(new DOMException('injected move failure', 'QuotaExceededError'));
     if (__FAULT === 'publish-salt' && /^taladb_restored-.*\.redb\.salt$/.test(name ?? '')) return Promise.reject(new DOMException('injected move failure', 'QuotaExceededError'));
     if (__FAULT === 'backup-publish' && /\.tdbk$/.test(name ?? '')) return Promise.reject(new DOMException('injected move failure', 'QuotaExceededError'));
+    const isDb = /^taladb_restored-.*\.redb$/.test(name ?? '');
+    const isSalt = /^taladb_restored-.*\.redb\.salt$/.test(name ?? '');
+    if (__CRASH && (isDb || isSalt)) return __crashMove(this, dir, name, rest, isDb ? 'db' : 'salt');
     return move.call(this, dir, name, ...rest);
   };
+
+  // --- Crash probes (crash-probes.mjs, RB-M4A-03) ---------------------------
+  // `pause-*` points report to /probe and then never continue, so the test
+  // can kill the browser process while the worker is parked there.
+  // `signal-*` points report, wait for the reply, then run the real move and
+  // report its duration: the test kills the browser at a delay after the
+  // report, during or around the move.
+  const __CRASH = /^(pause|signal)-/.test(__FAULT);
+  const __probe = (o) => fetch('/probe', { method: 'POST', body: JSON.stringify({ ...o, fault: __FAULT, at: performance.now() }) }).then((r) => r.text()).catch(() => {});
+  const __hang = () => new Promise(() => {});
+  const __shaHex = async (file) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  let __published = false;
+  async function __crashMove(handle, dir, name, rest, kind) {
+    const file = await handle.getFile();
+    const info = { name, kind, size: file.size, sha256: await __shaHex(file) };
+    if (__FAULT === `pause-before-${kind}-move`) { await __probe({ point: `before-${kind}-move`, ...info }); return __hang(); }
+    if (__FAULT === `signal-${kind}-move`) {
+      await __probe({ point: `${kind}-move-start`, ...info });
+      const t0 = performance.now();
+      const r = await move.call(handle, dir, name, ...rest);
+      __probe({ point: `${kind}-move-end`, name, ms: performance.now() - t0, startedAt: t0 });
+      return r;
+    }
+    const t0 = performance.now();
+    const r = await move.call(handle, dir, name, ...rest);
+    __published = true;
+    // Records what was moved (size and hash before the move) for the test.
+    await __probe({ point: `${kind}-moved`, ...info, ms: performance.now() - t0 });
+    return r;
+  }
+  // After both moves, the job removes its own staging directory and then
+  // returns the identity: pause at either point.
+  const removeEntry = FileSystemDirectoryHandle.prototype.removeEntry;
+  FileSystemDirectoryHandle.prototype.removeEntry = function (name, ...rest) {
+    if (__FAULT === 'pause-after-publish' && __published && this.name === '.taladb-restore') {
+      return __probe({ point: 'after-publish-before-cleanup', token: name }).then(__hang);
+    }
+    return removeEntry.call(this, name, ...rest);
+  };
+  if (__FAULT === 'pause-before-return') {
+    const post = self.postMessage.bind(self);
+    self.postMessage = (data, ...rest) => {
+      if (typeof data?.result?.name === 'string' && data.result.name.startsWith('restored-')) {
+        __probe({ point: 'before-return', name: data.result.name, destinationEncrypted: data.result.destinationEncrypted });
+        return undefined;
+      }
+      return post(data, ...rest);
+    };
+  }
 }
