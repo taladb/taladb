@@ -13,6 +13,15 @@ import {
   type VerifiedBackup,
   type VerifyBackupOptions,
 } from './browser-backup';
+import {
+  runNativeBackup,
+  runNativeInspect,
+  runNativeRestore,
+  runNativeVerify,
+  type NativeBackupFile,
+  type NativeRestoreBackupOptions,
+  type NativeRestoredBackup,
+} from './native-backup';
 export type {
   BackupArtifact,
   BackupHeaderInfo,
@@ -26,6 +35,13 @@ export type {
   VerifiedBackup,
   VerifyBackupOptions,
 } from './browser-backup';
+export type {
+  NativeBackupArtifact,
+  NativeBackupFile,
+  NativeBackupOptions,
+  NativeRestoreBackupOptions,
+  NativeRestoredBackup,
+} from './native-backup';
 export { createVectorClient } from './vector-client';
 export type { MemoryPressure, VectorCacheStats, VectorClient, VectorQuantization, VectorGraphOptions, VectorQueryOptions, VectorRebuildOptions, VectorBuildProgress, VectorIndexStatus, VectorQueryResult, VectorRecall } from './vector-client';
 import type {
@@ -1385,7 +1401,7 @@ async function createNativeDB(
         : undefined,
     // One process owns the file — there is no other tab to defer to.
     isPrimary: async () => true,
-    backup: async () => { throw unsupportedBackup(); },
+    backup: async (options) => runNativeBackup(native, options, () => closed),
   };
   if (migrations?.length) {
     // Feature-detected: the JSI HostObject exposes these once the native glue
@@ -1546,8 +1562,12 @@ function spawnToolWorker(): ToolWorker {
   };
 }
 
-function requireBrowserBackup(): void {
-  if (detectPlatform() !== 'browser' || typeof Worker === 'undefined') throw unsupportedBackup();
+/** Browser (a Blob or stream) or React Native (a native file), else unsupported. */
+function backupPlatform(): 'browser' | 'react-native' {
+  const platform = detectPlatform();
+  if (platform === 'react-native') return platform;
+  if (platform !== 'browser' || typeof Worker === 'undefined') throw unsupportedBackup();
+  return platform;
 }
 
 /**
@@ -1564,9 +1584,19 @@ function requireBrowserBackup(): void {
  * const restored = await restoreBackup(file, { passphrase, destination: { passphrase: dbPass } });
  * const db = await openDB(restored.name, { passphrase: dbPass });
  */
-export async function restoreBackup(source: BackupSource, options: RestoreBackupOptions): Promise<RestoredBackup> {
-  requireBrowserBackup();
-  return runRestore(spawnToolWorker, source, options);
+export async function restoreBackup(source: BackupSource, options: RestoreBackupOptions): Promise<RestoredBackup>;
+/**
+ * React Native: restore a native `.tdbk` file into a new database in the
+ * database directory (or `directory`), named `restored-…`. Open it with
+ * `TalaDBModule.initialize(restored.name, config)`.
+ */
+export async function restoreBackup(source: NativeBackupFile, options: NativeRestoreBackupOptions): Promise<NativeRestoredBackup>;
+export async function restoreBackup(
+  source: BackupSource | NativeBackupFile,
+  options: RestoreBackupOptions | NativeRestoreBackupOptions,
+): Promise<RestoredBackup | NativeRestoredBackup> {
+  if (backupPlatform() === 'react-native') return runNativeRestore(source as NativeBackupFile, options);
+  return runRestore(spawnToolWorker, source as BackupSource, options);
 }
 
 /**
@@ -1574,15 +1604,15 @@ export async function restoreBackup(source: BackupSource, options: RestoreBackup
  * nothing. Does not prove every document is semantically valid; restore
  * keeps the engine's own checks. PROVISIONAL (v0.14.0).
  */
-export async function verifyBackup(source: BackupSource, options: VerifyBackupOptions): Promise<VerifiedBackup> {
-  requireBrowserBackup();
-  return runVerify(spawnToolWorker, source, options);
+export async function verifyBackup(source: BackupSource | NativeBackupFile, options: VerifyBackupOptions): Promise<VerifiedBackup> {
+  if (backupPlatform() === 'react-native') return runNativeVerify(source as NativeBackupFile, options);
+  return runVerify(spawnToolWorker, source as BackupSource, options);
 }
 
 /** Read an artifact's header only. Unauthenticated; use `verifyBackup` to rely on anything. */
-export async function inspectBackup(source: BackupSource): Promise<BackupHeaderInfo> {
-  requireBrowserBackup();
-  return runInspect(spawnToolWorker, source);
+export async function inspectBackup(source: BackupSource | NativeBackupFile): Promise<BackupHeaderInfo> {
+  if (backupPlatform() === 'react-native') return runNativeInspect(source as NativeBackupFile);
+  return runInspect(spawnToolWorker, source as BackupSource);
 }
 
 /**

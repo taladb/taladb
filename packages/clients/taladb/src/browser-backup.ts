@@ -54,6 +54,8 @@ export interface BackupManifestInfo {
  * as a download, then call `remove()`. TalaDB never deletes it on its own.
  */
 export interface BackupArtifact {
+  /** Browser artifact. React Native returns a `NativeBackupArtifact` (`kind: 'native-file'`) instead. */
+  readonly kind: 'opfs';
   /** OPFS-backed and streamable (`file.stream()`); never loaded into memory whole. */
   readonly file: File;
   /** File name, `<random>.tdbk`. */
@@ -144,8 +146,8 @@ const HEADER_LEN = 96;
 
 export function unsupportedBackup(): Error {
   return new Error(
-    'TalaDB encrypted backup and restore are available in browsers with OPFS in this release. ' +
-      'React Native and Node.js support is not available yet. Nothing was done.',
+    'TalaDB encrypted backup and restore are available in browsers with OPFS and on React Native in this release. ' +
+      'Node.js support is not available yet. Nothing was done.',
   );
 }
 
@@ -234,7 +236,7 @@ export async function runBackup(port: ToolPort, options: BackupOptions): Promise
       }
       onProgress?.({ stage: 'backup', bytes: r.artifactBytes, totalBytes: r.artifactBytes, tablesDone: r.tables, tablesTotal: r.tables, entriesDone: r.entries });
       return {
-        file, name, size: file.size, backupId: r.backupId as string,
+        kind: 'opfs', file, name, size: file.size, backupId: r.backupId as string,
         tables: r.tables as number, entries: r.entries as number,
         remove: async () => {
           try { await (await backupDirectory()).removeEntry(name); }
