@@ -707,7 +707,8 @@ fn prepare_runs_on_each_empty_staging_file_and_the_published_files_are_those_fil
 
     // (path, length at the call, (dev, ino)). A fn pointer captures nothing,
     // so the calls are recorded in a static only this test uses.
-    static CALLS: Mutex<Vec<(std::path::PathBuf, u64, (u64, u64))>> = Mutex::new(Vec::new());
+    type Call = (std::path::PathBuf, u64, (u64, u64));
+    static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
     fn record(p: &Path) -> std::io::Result<()> {
         let m = std::fs::metadata(p)?;
         CALLS
