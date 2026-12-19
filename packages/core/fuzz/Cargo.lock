@@ -649,6 +649,7 @@ dependencies = [
  "aes-gcm",
  "getrandom 0.4.3",
  "hmac",
+ "libc",
  "pbkdf2",
  "postcard",
  "redb 2.6.3",
@@ -680,8 +681,10 @@ dependencies = [
 name = "taladb-ffi"
 version = "0.13.4"
 dependencies = [
+ "getrandom 0.4.3",
  "serde_json",
  "taladb",
+ "zeroize",
 ]
 
 [[package]]
