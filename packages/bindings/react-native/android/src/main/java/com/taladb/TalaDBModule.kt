@@ -54,6 +54,8 @@ class TalaDBModule(private val reactContext: ReactApplicationContext) :
     private external fun nativeInstall(jsContextNativePtr: Long, dbPath: String, configJson: String?): String?
     /** Returns null on success, else the close error (the database is closed regardless). */
     private external fun nativeClose(jsContextNativePtr: Long): String?
+    /** Install `global.__TalaDBTools__`, the handle-less backup entry. Opens no database. */
+    private external fun nativeInstallTools(jsContextNativePtr: Long, databaseDirectory: String, backupDirectory: String)
 
     // -----------------------------------------------------------------------
     // TurboModule: initialize(dbName, configJson?) → Promise<void>
@@ -94,6 +96,41 @@ class TalaDBModule(private val reactContext: ReactApplicationContext) :
             }
         } catch (e: Exception) {
             promise.reject("TALADB_INIT_ERROR", e.message, e)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // TurboModule: installBackupTools() → Promise<void> (v0.14.0 M4-B)
+    //
+    // Restore and verify need no open database. Databases live in
+    // noBackupFilesDir (see initialize); backups are written to
+    // noBackupFilesDir/.taladb-backups. Both are app-internal storage, which
+    // supports the hard links restore publication needs; shared storage and
+    // document-provider URIs are never used.
+    // -----------------------------------------------------------------------
+
+    override fun installBackupTools(promise: Promise) {
+        try {
+            val dbDir = reactContext.noBackupFilesDir
+            val backups = java.io.File(dbDir, ".taladb-backups")
+            if (!backups.isDirectory && !backups.mkdirs()) {
+                throw java.io.IOException("failed to create the TalaDB backup directory")
+            }
+            val jsContextPtr = reactContext.javaScriptContextHolder?.get() ?: 0L
+            if (jsContextPtr == 0L) {
+                promise.reject("TALADB_NO_RUNTIME", "JSI runtime is not available")
+                return
+            }
+            reactContext.runOnJSQueueThread {
+                try {
+                    nativeInstallTools(jsContextPtr, dbDir.absolutePath, backups.absolutePath)
+                    promise.resolve(null)
+                } catch (e: Exception) {
+                    promise.reject("TALADB_TOOLS_ERROR", e.message, e)
+                }
+            }
+        } catch (e: Exception) {
+            promise.reject("TALADB_TOOLS_ERROR", e.message, e)
         }
     }
 

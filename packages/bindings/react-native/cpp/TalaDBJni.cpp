@@ -71,3 +71,23 @@ Java_com_taladb_TalaDBModule_nativeClose(JNIEnv *env, jobject, jlong jsContextNa
     }
     return env->NewStringUTF(error.c_str());
 }
+
+// Install `global.__TalaDBTools__`, the handle-less backup entry (v0.14.0
+// M4-B). Opens no database. Kotlin: nativeInstallTools(Long, String, String).
+extern "C" JNIEXPORT void JNICALL
+Java_com_taladb_TalaDBModule_nativeInstallTools(
+        JNIEnv  *env,
+        jobject  /* thiz */,
+        jlong    jsContextNativePtr,
+        jstring  databaseDirectoryJ,
+        jstring  backupDirectoryJ)
+{
+    auto &rt = *reinterpret_cast<Runtime *>(jsContextNativePtr);
+    auto utf8 = [env](jstring s) {
+        const char *c = env->GetStringUTFChars(s, nullptr);
+        std::string out(c ? c : "");
+        if (c) env->ReleaseStringUTFChars(s, c);
+        return out;
+    };
+    taladb::TalaDBToolsHostObject::install(rt, utf8(databaseDirectoryJ), utf8(backupDirectoryJ));
+}

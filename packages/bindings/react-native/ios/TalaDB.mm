@@ -209,6 +209,53 @@ RCT_EXPORT_METHOD(initialize:(NSString *)dbName
     }
 }
 
+// ---- installBackupTools() → Promise<void>  --------------------------------
+// The handle-less backup entry (v0.14.0 M4-B): restore and verify need no
+// open database. Databases live in Application Support (see `initialize`);
+// backups are written to Application Support/.taladb-backups, which is
+// excluded from iCloud/iTunes backup and protected until first unlock, the
+// same class as the databases. Files created inside inherit that class.
+
++ (NSString * _Nullable)prepareDirectory:(NSString *)path error:(NSError **)error {
+    NSDictionary *protection = @{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication};
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:path
+                                   withIntermediateDirectories:YES
+                                                    attributes:protection
+                                                         error:error]) {
+        return nil;
+    }
+    [[NSURL fileURLWithPath:path] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    return path;
+}
+
+RCT_EXPORT_METHOD(installBackupTools:(RCTPromiseResolveBlock)resolve
+                              reject:(RCTPromiseRejectBlock)reject) {
+    NSString *support = [NSSearchPathForDirectoriesInDomains(
+        NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
+    NSError *error = nil;
+    NSDictionary *protection = @{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication};
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:support
+                                   withIntermediateDirectories:YES
+                                                    attributes:protection
+                                                         error:&error]) {
+        reject(@"TALADB_TOOLS_ERROR", error.localizedDescription, error);
+        return;
+    }
+    NSString *backups = [TalaDB prepareDirectory:[support stringByAppendingPathComponent:@".taladb-backups"]
+                                           error:&error];
+    if (!backups) {
+        reject(@"TALADB_TOOLS_ERROR", error.localizedDescription, error);
+        return;
+    }
+    BOOL scheduled = [self runOnJSThread:[support, backups, resolve](Runtime &rt) {
+        taladb::TalaDBToolsHostObject::install(rt, support.UTF8String, backups.UTF8String);
+        resolve(nil);
+    }];
+    if (!scheduled) {
+        reject(@"TALADB_NO_BRIDGE", @"JSI runtime not available", nil);
+    }
+}
+
 // ---- close() → Promise<void>  --------------------------------------------
 
 RCT_EXPORT_METHOD(close:(RCTPromiseResolveBlock)resolve

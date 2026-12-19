@@ -404,8 +404,15 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
             [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
                 if (count < 2) throw JSError(rt, "callAsync requires an operation and argument array");
                 auto op = cArg(rt, args[0], "operation");
+                // A closed object keeps refusing every operation, as before:
+                // the handle-less backup operations are reached through
+                // `__TalaDBTools__`, never through a closed database.
+                if (!self->db_) throw JSError(rt, "failed to start background job: database handle is null");
                 auto json = stringify(rt, args[1]);
-                return awaitJobAsPromise(rt, taladb_call_start(self->db_, op.c_str(), json.c_str()), true);
+                TalaDbJob *job = taladb_call_start(self->db_, op.c_str(), json.c_str());
+                // `backupToFile` carries the backup key; the FFI copied it.
+                if (op == "backupToFile") wipe(json);
+                return awaitJobAsPromise(rt, job, true);
             });
     }
     // ------------------------------------------------------------------
@@ -931,4 +938,138 @@ Value TalaDBHostObject::get(Runtime &rt, const PropNameID &propName) {
     return Value::undefined();
 }
 
+// ---------------------------------------------------------------------------
+// TalaDBToolsHostObject — handle-less backup operations (v0.14.0 M4-B)
+// ---------------------------------------------------------------------------
+
+void wipe(std::string &s) {
+    volatile char *p = s.empty() ? nullptr : &s[0];
+    for (size_t i = 0; i < s.size(); ++i) p[i] = 0;
+    s.clear();
+}
+
+namespace {
+
+// The operations this object may start. The FFI enforces the same list for
+// a NULL handle (ADR-010); this keeps the JS surface to exactly these.
+bool isToolJobOp(const std::string &op) {
+    return op == "inspectBackup" || op == "verifyBackup" || op == "restoreBackup";
+}
+
+bool isToolSyncOp(const std::string &op) {
+    return op == "toolJobStatus" || op == "toolJobCancel" || op == "removeBackupArtifact";
+}
+
+// `jobId` of an options object in args[0], if it is a string.
+std::string jobIdOf(Runtime &rt, const Value &args) {
+    if (!args.isObject()) return {};
+    auto arr = args.getObject(rt);
+    if (!arr.isArray(rt)) return {};
+    auto a = arr.getArray(rt);
+    if (a.size(rt) < 1) return {};
+    auto first = a.getValueAtIndex(rt, 0);
+    if (!first.isObject()) return {};
+    auto id = first.getObject(rt).getProperty(rt, "jobId");
+    return id.isString() ? id.getString(rt).utf8(rt) : std::string();
+}
+
+// The job ids are 1–64 characters of [A-Za-z0-9_-] (the FFI refuses others),
+// so building the JSON by hand needs no escaping.
+bool plainJobId(const std::string &id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (char c : id) {
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+TalaDBToolsHostObject::TalaDBToolsHostObject(std::string databaseDirectory,
+                                             std::string backupDirectory)
+    : databaseDirectory_(std::move(databaseDirectory)),
+      backupDirectory_(std::move(backupDirectory)) {}
+
+TalaDBToolsHostObject::~TalaDBToolsHostObject() {
+    // A destructor must not throw, and has nobody to report to. Cancelling a
+    // finished job is a no-op that returns false.
+    std::vector<std::string> ids;
+    {
+        std::lock_guard<std::mutex> lock(jobsMutex_);
+        ids.swap(jobIds_);
+    }
+    for (const auto &id : ids) {
+        std::string args = "[\"" + id + "\"]";
+        char *out = taladb_call(nullptr, "toolJobCancel", args.c_str());
+        if (out) taladb_free_string(out);
+    }
+}
+
+void TalaDBToolsHostObject::remember(const std::string &jobId) {
+    if (!plainJobId(jobId)) return;
+    std::lock_guard<std::mutex> lock(jobsMutex_);
+    // Bounded: the oldest ids are of jobs long finished (the FFI allows 16
+    // at once), and cancelling those is a no-op anyway.
+    if (jobIds_.size() >= 64) jobIds_.erase(jobIds_.begin());
+    jobIds_.push_back(jobId);
+}
+
+void TalaDBToolsHostObject::install(Runtime &rt, const std::string &databaseDirectory,
+                                    const std::string &backupDirectory) {
+    auto host = std::make_shared<TalaDBToolsHostObject>(databaseDirectory, backupDirectory);
+    rt.global().setProperty(rt, "__TalaDBTools__", Object::createFromHostObject(rt, host));
+}
+
+std::vector<PropNameID> TalaDBToolsHostObject::getPropertyNames(Runtime &rt) {
+    std::vector<PropNameID> result;
+    for (const char *n : {"callAsync", "call", "databaseDirectory", "backupDirectory"}) {
+        result.push_back(PropNameID::forAscii(rt, n));
+    }
+    return result;
+}
+
+Value TalaDBToolsHostObject::get(Runtime &rt, const PropNameID &propName) {
+    auto name = propName.utf8(rt);
+    auto self = shared_from_this();
+
+    if (name == "databaseDirectory") return String::createFromUtf8(rt, databaseDirectory_);
+    if (name == "backupDirectory") return String::createFromUtf8(rt, backupDirectory_);
+
+    // callAsync(op, args): verify, restore or inspect on the job executor.
+    if (name == "callAsync") {
+        return Function::createFromHostFunction(rt, PropNameID::forAscii(rt, "callAsync"), 2,
+            [self](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
+                if (count < 2) throw JSError(rt, "callAsync requires an operation and argument array");
+                auto op = cArg(rt, args[0], "operation");
+                if (!isToolJobOp(op)) throw JSError(rt, "not a backup tool operation: " + op);
+                self->remember(jobIdOf(rt, args[1]));
+                auto json = TalaDBHostObject::stringify(rt, args[1]);
+                TalaDbJob *job = taladb_call_start(nullptr, op.c_str(), json.c_str());
+                wipe(json);
+                return TalaDBHostObject::awaitJobAsPromise(rt, job, true);
+            });
+    }
+
+    // call(op, args): status, cancel, artifact removal. Short; on this thread.
+    if (name == "call") {
+        return Function::createFromHostFunction(rt, PropNameID::forAscii(rt, "call"), 2,
+            [](Runtime &rt, const Value &, const Value *args, size_t count) -> Value {
+                if (count < 2) throw JSError(rt, "call requires an operation and argument array");
+                auto op = cArg(rt, args[0], "operation");
+                if (!isToolSyncOp(op)) throw JSError(rt, "not a backup tool operation: " + op);
+                auto json = TalaDBHostObject::stringify(rt, args[1]);
+                char *out = taladb_call(nullptr, op.c_str(), json.c_str());
+                if (!out) throw ffiError(rt, op.c_str());
+                std::string result(out);
+                taladb_free_string(out);
+                return TalaDBHostObject::parse(rt, result);
+            });
+    }
+
+    return Value::undefined();
+}
+
 } // namespace taladb
+
