@@ -426,16 +426,21 @@ fn bare_redb_open_and_close_rewrites_bookkeeping() {
     let logical_before = fingerprint_copy(&path);
     let before = std::fs::read(&path).unwrap();
     let backend = RedbBackend::open(&path).unwrap();
-    let while_open = std::fs::read(&path).unwrap();
+    // Windows enforces redb's byte-range locks, so an open database file
+    // cannot be read there; the open state is measured elsewhere only.
+    #[cfg(not(windows))]
+    {
+        let while_open = std::fs::read(&path).unwrap();
+        report(
+            "native",
+            "bare-redb-open (file still open)",
+            &before,
+            &while_open,
+            "",
+        );
+    }
     drop(backend);
     let after = std::fs::read(&path).unwrap();
     assert_eq!(fingerprint_copy(&path), logical_before);
-    report(
-        "native",
-        "bare-redb-open (file still open)",
-        &before,
-        &while_open,
-        "",
-    );
     report("native", "bare-redb-open-and-close", &before, &after, "");
 }
