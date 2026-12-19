@@ -767,6 +767,14 @@ jobs:
       - name: Browser integration — storage, ownership, and vectors
         run: node packages/bindings/web/e2e/run.mjs 1 2 3 6
 
+      # v0.14.0 M4-B.0 (RB-M4A-05): the browser backup gate, in Chrome. Phase
+      # 10 covers backup, verify, restore, the forced-collision, lock, crash,
+      # flush, short-write and publication faults, and the follower/owner
+      # cases; phase 3 above is the multi-tab regression it builds on. Other
+      # engines stay in the manual validation matrix.
+      - name: Browser integration — encrypted backup and restore
+        run: node packages/bindings/web/e2e/run.mjs 10
+
       - name: Build the storefront example against the fresh WASM
         run: |
           pnpm --filter @taladb/react build
