@@ -1789,6 +1789,7 @@ dependencies = [
  "criterion",
  "getrandom 0.4.2",
  "hmac",
+ "libc",
  "pbkdf2",
  "postcard",
  "redb 2.6.3",

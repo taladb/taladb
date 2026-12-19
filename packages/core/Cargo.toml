@@ -112,6 +112,12 @@ required-features = ["backup"]
 name = "engine"
 harness = false
 
+# Android only (v0.14.0 M4-B): `renameat2(RENAME_NOREPLACE)` for restore and
+# artifact publication, because Android forbids apps to create hard links.
+# Already in the Android dependency tree (through getrandom); no new crate.
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3.10"
