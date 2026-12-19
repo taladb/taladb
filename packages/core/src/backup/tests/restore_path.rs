@@ -207,8 +207,11 @@ fn a_crash_between_database_and_salt_fails_closed() {
     // bytes are not compared; the content is, after completion below.
     let _ = before;
 
-    // Manual completion: the operator links the staging salt.
-    std::fs::hard_link(&staged_salt, salt_path_for(&dest)).expect("operator link");
+    // Manual completion: the operator gives the staging salt its name, the
+    // platform's way (a hard link; on Android, which forbids app and shell
+    // hard links, a no-replace rename).
+    crate::backup::no_replace::publish(&staged_salt, &salt_path_for(&dest))
+        .expect("operator publication");
     let db = Database::open_encrypted(&dest, "p").expect("opens once completed");
     assert_eq!(dump(&db), dump(&src));
 }
@@ -359,8 +362,18 @@ fn staging_cleanup_failure_after_publication_is_reported_not_fatal() {
         || restore_path(&bytes, &dest, &plain(), 4096),
     )
     .expect("published");
-    assert_eq!(leftovers.len(), 1);
-    assert!(leftovers[0].to_string_lossy().contains(".restoring-"));
+    // With hard links the staging name is a second name for the published
+    // file and is reported. A rename (Android) leaves no staging name at all.
+    let expected = match crate::backup::no_replace::METHOD {
+        crate::backup::no_replace::Method::HardLink => 1,
+        crate::backup::no_replace::Method::Rename => 0,
+    };
+    assert_eq!(leftovers.len(), expected, "{leftovers:?}");
+    assert!(
+        leftovers
+            .iter()
+            .all(|l| l.to_string_lossy().contains(".restoring-"))
+    );
     assert_eq!(dump(&Database::open(&dest).expect("open")), dump(&src));
 }
 
