@@ -466,7 +466,10 @@ pub(crate) fn prepare(op: &str, mut args_json: String) -> Result<Prepared, Strin
     args_json.zeroize();
     let mut parsed = WipeOnDrop(parsed?);
     taladb_core::json_depth::check_json_depth(&parsed.0).map_err(engine_error)?;
-    let args = parsed.0.as_array_mut().ok_or("arguments must be an array")?;
+    let args = parsed
+        .0
+        .as_array_mut()
+        .ok_or("arguments must be an array")?;
     let first = args.first_mut().ok_or("missing argument 0")?;
     match op {
         "toolJobStatus" => return Ok(Prepared::Status(job_id_arg(first)?)),
