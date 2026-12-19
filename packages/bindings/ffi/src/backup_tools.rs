@@ -1360,10 +1360,15 @@ mod ffi_tests {
             assert_eq!(err, "database handle is null", "{op}");
         }
         // A whitelisted op with a NULL handle runs (and reports its own error).
+        // An absolute path on every platform ("/nonexistent" is not one on
+        // Windows, which has drive letters).
+        let missing = std::env::temp_dir()
+            .join("taladb-nonexistent-dir")
+            .join("x.tdbk");
         let err = call(
             std::ptr::null_mut(),
             "inspectBackup",
-            &json!([{ "source": "/nonexistent/x.tdbk" }]),
+            &json!([{ "source": missing }]),
         )
         .unwrap_err();
         assert!(err.starts_with("backup source:"), "{err}");
