@@ -32,7 +32,8 @@ try {
 
 const PASS = 'correct horse battery staple';
 
-describe.skipIf(!nativeAvailable)('Node.js backup (native engine)', () => {
+// Each passphrase operation derives a 600,000-iteration key on a job thread.
+describe.skipIf(!nativeAvailable)('Node.js backup (native engine)', { timeout: 60_000 }, () => {
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'taladb-m4c-client-'));
