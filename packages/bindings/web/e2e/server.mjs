@@ -205,16 +205,24 @@ const server = createServer(async (req, res) => {
   // Fault injection for phase 10: the production worker, unchanged, with a
   // test prelude in front (`?fault=…`) and/or the restore's generated name
   // pinned (`?forceName=…`) to force a collision. Served only to tests.
-  if (path.endsWith('@taladb/web/worker/taladb.worker.js') && (url.searchParams.has('fault') || url.searchParams.has('forceName'))) {
+  // M4-C: a page opened with `?idb=1` gets workers without OPFS sync access
+  // handles, as in a browser that has none: the IndexedDB fallback. Matched on
+  // the worker request's Referer (the page), so one origin serves both kinds
+  // of page; every worker response is no-store.
+  const idbPage = /[?&]idb=1(?:&|$)/.test(req.headers.referer ?? '');
+  if (path.endsWith('@taladb/web/worker/taladb.worker.js') && (url.searchParams.has('fault') || url.searchParams.has('forceName') || idbPage)) {
     let src = await readFile(join(REPO, 'packages/bindings/web/worker/taladb.worker.js'), 'utf8');
     const forced = url.searchParams.get('forceName');
     if (forced) {
       if (!/^[a-z0-9-]+$/.test(forced)) return json(res, 400, { error: 'forceName' });
       const line = 'const name = `restored-${randomToken()}`;';
       if (!src.includes(line)) return json(res, 500, { error: 'worker changed: forced-name hook not found' });
-      src = src.replace(line, `const name = ${JSON.stringify(forced)};`);
+      // Both restore paths (OPFS and, since M4-C, the IndexedDB fallback).
+      src = src.replaceAll(line, `const name = ${JSON.stringify(forced)};`);
     }
-    const prelude = (await readFile(join(HERE, 'fault-prelude.js'), 'utf8')).replace('__FAULT__', JSON.stringify(url.searchParams.get('fault') ?? ''));
+    const prelude = (await readFile(join(HERE, 'fault-prelude.js'), 'utf8'))
+      .replace('__FAULT__', JSON.stringify(url.searchParams.get('fault') ?? ''))
+      .replace('__NO_OPFS__', JSON.stringify(idbPage || url.searchParams.get('fault') === 'no-opfs'));
     // After the worker's last import. Refuse to serve rather than inject a
     // prelude that never runs (a fault test would then pass vacuously).
     const lastImport = [...src.matchAll(/^import [^\n]*;$/gm)].pop();
