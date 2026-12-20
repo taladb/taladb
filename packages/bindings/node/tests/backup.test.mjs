@@ -224,9 +224,16 @@ test('closing the database during a backup ends it and keeps the database intact
   const out = tempDir();
   try {
     const db = makeDb(dir, 30000);
-    const { job, result } = db.startBackup({ directory: out, rawKey: KEY, stepBytes: 16 * 1024 });
+    // close() flushes and drops the storage first (slow on Windows runners)
+    // and the job stops at its first step after that, so a backup that ends
+    // while close() runs completes normally. One-byte steps keep this one
+    // running far longer than close() takes.
+    const { job, result } = db.startBackup({ directory: out, rawKey: KEY, stepBytes: 1 });
     while (job.status().bytes === 0) await new Promise(r => setTimeout(r, 1));
     db.close();
+    const s = job.status();
+    assert.ok(s.tablesTotal === 0 || s.tablesDone < s.tablesTotal,
+      `precondition: the backup was still running when close() returned (${JSON.stringify(s)})`);
     await assert.rejects(result, /closed|cancel/i);
     assert.deepEqual(readdirSync(out), [], 'the partial artifact was removed');
     const again = TalaDbNode.open(join(dir, 'src.redb'), null, null);
