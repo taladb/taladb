@@ -38,8 +38,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use napi::bindgen_prelude::{AsyncTask, Buffer};
-use napi::{CleanupEnvHook, Env, JsObject, Task};
+use napi::bindgen_prelude::AsyncTask;
+use napi::{CleanupEnvHook, Env, JsBuffer, JsObject, JsUnknown, Task, ValueType};
 use napi_derive::napi;
 use serde_json::{Value as Json, json};
 use taladb_core::Database;
@@ -84,31 +84,23 @@ enum OwnedKey {
 }
 
 impl OwnedKey {
-    /// Exactly one of the two. The passphrase string napi made is moved in
-    /// (and so wiped on drop); the raw key is copied out of the caller's
+    /// Exactly one of the two, each checked by type here with a fixed
+    /// message: napi's own conversion errors quote the value they refused,
+    /// which for a key would put it in the error. The passphrase is copied
+    /// into a zeroizing string; the raw key is copied out of the caller's
     /// buffer, which the TypeScript client then overwrites.
-    fn new(passphrase: Option<String>, raw_key: Option<&Buffer>) -> napi::Result<Self> {
+    fn new(passphrase: Option<JsUnknown>, raw_key: Option<JsUnknown>) -> napi::Result<Self> {
+        let passphrase = secret_string(passphrase, "passphrase")?;
+        let raw_key = secret_key(raw_key)?;
         match (passphrase, raw_key) {
             (Some(p), None) => {
-                let p = Zeroizing::new(p);
                 if p.is_empty() {
                     return Err(reason("passphrase must be a nonempty string"));
                 }
                 Ok(Self::Passphrase(p))
             }
-            (None, Some(raw)) => {
-                let bytes: &[u8] = raw;
-                let mut key = Zeroizing::new([0u8; 32]);
-                if bytes.len() != key.len() {
-                    return Err(reason("a raw backup key must be exactly 32 bytes"));
-                }
-                key.copy_from_slice(bytes);
-                Ok(Self::Raw(key))
-            }
-            (Some(p), Some(_)) => {
-                drop(Zeroizing::new(p));
-                Err(reason("pass either a passphrase or a raw key, not both"))
-            }
+            (None, Some(k)) => Ok(Self::Raw(k)),
+            (Some(_), Some(_)) => Err(reason("pass either a passphrase or a raw key, not both")),
             (None, None) => Err(reason("a backup passphrase or raw key is required")),
         }
     }
@@ -119,6 +111,37 @@ impl OwnedKey {
             Self::Raw(k) => BackupKey::Raw(&k[..]),
         }
     }
+}
+
+/// A secret string option: absent, or a string. Anything else is refused
+/// without quoting it.
+fn secret_string(v: Option<JsUnknown>, name: &str) -> napi::Result<Option<Zeroizing<String>>> {
+    let Some(v) = v else { return Ok(None) };
+    match v.get_type()? {
+        ValueType::Undefined | ValueType::Null => Ok(None),
+        ValueType::String => Ok(Some(Zeroizing::new(
+            v.coerce_to_string()?.into_utf8()?.into_owned()?,
+        ))),
+        _ => Err(reason(format!("{name} must be a string"))),
+    }
+}
+
+/// A raw key option: absent, or a `Buffer` of exactly 32 bytes, copied.
+fn secret_key(v: Option<JsUnknown>) -> napi::Result<Option<Zeroizing<[u8; 32]>>> {
+    let Some(v) = v else { return Ok(None) };
+    match v.get_type()? {
+        ValueType::Undefined | ValueType::Null => return Ok(None),
+        ValueType::Object if v.is_buffer()? => {}
+        _ => return Err(reason("rawKey must be a Buffer of 32 bytes")),
+    }
+    let buf = JsBuffer::try_from(v)?.into_value()?;
+    let bytes: &[u8] = &buf;
+    let mut key = Zeroizing::new([0u8; 32]);
+    if bytes.len() != key.len() {
+        return Err(reason("a raw backup key must be exactly 32 bytes"));
+    }
+    key.copy_from_slice(bytes);
+    Ok(Some(key))
 }
 
 /// Resolve `path` against the current working directory if it is relative,
@@ -171,9 +194,11 @@ fn tdbs_limits(max_bytes: Option<f64>) -> napi::Result<TdbsLimits> {
 pub struct BackupToFileOptions {
     /// Directory the artifact is written to. Must exist.
     pub directory: String,
-    pub passphrase: Option<String>,
+    #[napi(ts_type = "string")]
+    pub passphrase: Option<JsUnknown>,
     /// 32 bytes of key material.
-    pub raw_key: Option<Buffer>,
+    #[napi(ts_type = "Buffer")]
+    pub raw_key: Option<JsUnknown>,
     /// PBKDF2 iterations for a passphrase (600,000 to 2,000,000).
     pub iterations: Option<u32>,
     /// Payload bytes per step (default 1 MiB).
@@ -184,8 +209,10 @@ pub struct BackupToFileOptions {
 #[napi(object)]
 pub struct VerifyFileOptions {
     pub source: String,
-    pub passphrase: Option<String>,
-    pub raw_key: Option<Buffer>,
+    #[napi(ts_type = "string")]
+    pub passphrase: Option<JsUnknown>,
+    #[napi(ts_type = "Buffer")]
+    pub raw_key: Option<JsUnknown>,
     pub max_iterations: Option<u32>,
     pub max_bytes: Option<f64>,
 }
@@ -196,10 +223,13 @@ pub struct RestoreFileOptions {
     pub source: String,
     /// Directory the new database is created in. Must exist.
     pub directory: String,
-    pub passphrase: Option<String>,
-    pub raw_key: Option<Buffer>,
+    #[napi(ts_type = "string")]
+    pub passphrase: Option<JsUnknown>,
+    #[napi(ts_type = "Buffer")]
+    pub raw_key: Option<JsUnknown>,
     /// Encrypt the restored database under this passphrase, with a fresh salt.
-    pub destination_passphrase: Option<String>,
+    #[napi(ts_type = "string")]
+    pub destination_passphrase: Option<JsUnknown>,
     pub allow_plaintext_destination: Option<bool>,
     pub max_iterations: Option<u32>,
     pub max_bytes: Option<f64>,
@@ -335,9 +365,11 @@ type Resolver = Box<dyn FnOnce(Env) -> napi::Result<Json> + Send>;
 type Deferred = napi::JsDeferred<Json, Resolver>;
 
 /// Start `work` on a thread of its own and return `{ job, result }`. The
-/// promise is created only once the thread exists, and handed to it, so a
-/// thread that cannot be started leaves no promise unsettled. The thread
-/// settles it on every path, a panic included, unless the promise's
+/// thread waits for the promise, which is created, guarded and wrapped only
+/// once the thread exists: a thread that cannot be started leaves no
+/// promise, and a failure after the promise exists rejects it, cancels the
+/// job and drops its hook, so nothing runs or settles unseen. The thread
+/// settles the promise on every path, a panic included, unless its
 /// environment was torn down first (see [`Gate`]).
 fn start(
     env: &mut Env,
@@ -352,7 +384,7 @@ fn start(
         .name(format!("taladb-{}", stage.as_str()))
         .spawn(move || {
             let _slot = slot;
-            // No promise (its creation failed): nothing to run or report.
+            // No promise (it could not be set up): nothing to run or report.
             let Ok((deferred, gate, key)) = rx.recv() else {
                 return;
             };
@@ -372,14 +404,44 @@ fn start(
             drop(open);
         })
         .map_err(|e| reason(format!("cannot start a backup job thread: {e}")))?;
+    // From here an error drops `tx`, and the waiting thread ends unused.
     let (deferred, promise) = env.create_deferred::<Json, Resolver>()?;
-    let (gate, key) = guard(env, &job)?;
-    // The thread is waiting for it; a send fails only if that thread is gone.
-    tx.send((deferred, gate, key))
-        .map_err(|_| reason("backup job thread ended before it started"))?;
-    let mut out = env.create_object()?;
-    out.set_named_property("job", BackupJob { job }.into_instance(*env)?)?;
-    out.set_named_property("result", promise)?;
+    let wrapped = guard(env, &job).and_then(|(gate, key)| {
+        let out = (|| {
+            let mut out = env.create_object()?;
+            out.set_named_property(
+                "job",
+                BackupJob {
+                    job: Arc::clone(&job),
+                }
+                .into_instance(*env)?,
+            )?;
+            out.set_named_property("result", promise)?;
+            Ok(out)
+        })();
+        match out {
+            Ok(out) => Ok((out, gate, key)),
+            Err(e) => {
+                unguard(env, key);
+                Err(e)
+            }
+        }
+    });
+    let (out, gate, key) = match wrapped {
+        Ok(v) => v,
+        Err(e) => {
+            deferred.reject(reason("backup job could not be started"));
+            return Err(e);
+        }
+    };
+    // The thread is waiting; a send fails only if it is gone, and gives the
+    // promise back to be rejected here.
+    if let Err(mpsc::SendError((deferred, _, _))) = tx.send((deferred, gate, key)) {
+        job.cancel();
+        unguard(env, key);
+        deferred.reject(reason("backup job thread ended before it started"));
+        return Err(reason("backup job thread ended before it started"));
+    }
     Ok(out)
 }
 
@@ -426,7 +488,7 @@ pub(crate) fn start_backup(
         iterations,
         step_bytes,
     } = options;
-    let key = OwnedKey::new(passphrase, raw_key.as_ref())?;
+    let key = OwnedKey::new(passphrase, raw_key)?;
     let directory = path_arg(&directory, "directory")?;
     let mut backup = BackupOptions::default();
     if let Some(i) = iterations {
@@ -475,7 +537,7 @@ pub fn start_verify_backup(mut env: Env, options: VerifyFileOptions) -> napi::Re
         max_iterations,
         max_bytes,
     } = options;
-    let key = OwnedKey::new(passphrase, raw_key.as_ref())?;
+    let key = OwnedKey::new(passphrase, raw_key)?;
     let source = path_arg(&source, "source")?;
     let verify = VerifyOptions {
         kdf: kdf_limits(max_iterations),
@@ -512,8 +574,8 @@ pub fn start_restore_backup(mut env: Env, options: RestoreFileOptions) -> napi::
         max_iterations,
         max_bytes,
     } = options;
-    let destination = destination_passphrase.map(Zeroizing::new);
-    let key = OwnedKey::new(passphrase, raw_key.as_ref())?;
+    let destination = secret_string(destination_passphrase, "destination.passphrase")?;
+    let key = OwnedKey::new(passphrase, raw_key)?;
     if destination.as_ref().is_some_and(|p| p.is_empty()) {
         return Err(reason("destination.passphrase must be a nonempty string"));
     }

@@ -3,9 +3,14 @@
 //! The file layer the native bindings share: the C FFI (React Native, Swift,
 //! Kotlin) and the Node.js binding call these functions, so every native
 //! platform writes, publishes, reads and removes artifacts the same way.
-//! Moved here unchanged in behaviour from the FFI's `backup_tools.rs` in
-//! M4-C, so that the Node.js binding gains no second implementation. Only
-//! argument parsing, job tables and result encoding stay in each binding.
+//! Moved here from the FFI's `backup_tools.rs` in M4-C, so that the Node.js
+//! binding gains no second implementation. Only argument parsing, job tables
+//! and result encoding stay in each binding. Two deliberate differences from
+//! the FFI's version: where there is no directory sync (Windows) a backup
+//! reports `directory_synced: false` (it reported `true`), and a source that
+//! is not a regular file is refused before it is opened (a FIFO could block
+//! the open). Owner-only permissions (`0o600`) apply on Unix only; on Windows
+//! files inherit the directory's access rules.
 //!
 //! - A backup writes `<directory>/<backup id>.tdbk.partial`, created
 //!   exclusively and owner-only. Only after the engine reports the final chunk
@@ -293,6 +298,14 @@ fn require_directory(dir: &Path) -> Result<(), FileError> {
 }
 
 fn open_source(source: &Path) -> Result<(File, u64), FileError> {
+    // Checked before opening too: opening a FIFO or some devices blocks until
+    // a writer appears, which no cancel could interrupt.
+    if !std::fs::metadata(source)
+        .map_err(|e| io_err("source", &e))?
+        .is_file()
+    {
+        return Err("backup source is not a regular file".into());
+    }
     let file = File::open(source).map_err(|e| io_err("source", &e))?;
     let meta = file.metadata().map_err(|e| io_err("source", &e))?;
     if !meta.is_file() {

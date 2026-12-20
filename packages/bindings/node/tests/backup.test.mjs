@@ -468,3 +468,37 @@ test('backup runs inside a worker thread', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('review fixes: a FIFO source is refused at once; mistyped secrets are refused without quoting them', async () => {
+  const dir = tempDir();
+  try {
+    if (!isWindows) {
+      const fifo = join(dir, 'pipe.tdbk');
+      require('node:child_process').execFileSync('mkfifo', [fifo]);
+      const t0 = performance.now();
+      await assert.rejects(startVerifyBackup({ source: fifo, rawKey: KEY }).result, /not a regular file/);
+      await assert.rejects(startRestoreBackup({ source: fifo, directory: dir, rawKey: KEY }).result, /not a regular file/);
+      await assert.rejects(inspectBackupFile(fifo), /not a regular file/);
+      assert.ok(performance.now() - t0 < 2000, 'no open() blocked on the FIFO');
+      for (let i = 0; i < 100 && backupJobsInFlight() > 0; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(backupJobsInFlight(), 0);
+    }
+    const secret = 'top-secret-passphrase-value';
+    const secretBytes = Buffer.from(secret);
+    const probes = [
+      () => startVerifyBackup({ source: join(dir, 'x.tdbk'), passphrase: secretBytes }),
+      () => startVerifyBackup({ source: join(dir, 'x.tdbk'), passphrase: { secret } }),
+      () => startVerifyBackup({ source: join(dir, 'x.tdbk'), rawKey: secret }),
+      () => startVerifyBackup({ source: join(dir, 'x.tdbk'), rawKey: [...secretBytes] }),
+      () => startRestoreBackup({ source: join(dir, 'x.tdbk'), directory: dir, rawKey: KEY, destinationPassphrase: { secret } }),
+    ];
+    for (const p of probes) {
+      let message = null;
+      try { p(); } catch (e) { message = String(e.message); }
+      assert.ok(message !== null, 'refused synchronously');
+      assert.ok(!message.includes('secret') && !message.includes('116,111,112') && !message.includes('top-'), `no secret in: ${message}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

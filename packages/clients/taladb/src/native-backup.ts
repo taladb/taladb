@@ -47,6 +47,13 @@ export interface NativeBackupArtifact extends NativeBackupFile {
   readonly backupId: string;
   readonly tables: number;
   readonly entries: number;
+  /**
+   * Whether the directory entry was synced. `false` only means the name may
+   * not survive a power loss (always `false` on Windows, which has no
+   * directory sync); the file itself was synced. Absent from older native
+   * modules.
+   */
+  readonly directorySynced?: boolean;
   /** Delete the file. Resolves `false` if it was already gone. */
   remove(): Promise<boolean>;
 }
@@ -283,6 +290,7 @@ export async function runNativeBackup(
     backupId: r.backupId as string,
     tables: r.tables as number,
     entries: r.entries as number,
+    directorySynced: typeof r.directorySynced === 'boolean' ? r.directorySynced : undefined,
     remove: async () => t.call('removeBackupArtifact', [{ path }]) as boolean,
   };
 }

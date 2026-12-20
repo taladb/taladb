@@ -381,7 +381,7 @@ async function killedRestore(fault, point, delayMs) {
     return { present, count, srcCount };
   }, hit.name);
   await k.close();
-  return { delayMs, name: hit.name, ...state };
+  return { delayMs, restoredName: hit.name, ...state };
 }
 await step('idb: browser killed before the IndexedDB add — nothing published, source intact', async () => {
   const r = await killedRestore('pause-before-idb-add', 'before-idb-add', 0);

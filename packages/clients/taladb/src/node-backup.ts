@@ -230,6 +230,7 @@ export async function runNodeBackup(
         backupId: r.backupId as string,
         tables: r.tables as number,
         entries: r.entries as number,
+        directorySynced: r.directorySynced as boolean,
         remove: () => runNodeRemoveBackupFile(module, { path }),
       };
     },
