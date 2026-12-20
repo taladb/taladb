@@ -676,12 +676,21 @@ export interface TalaDB {
   flushWebhook?(timeoutMs?: number): Promise<boolean>;
   /**
    * Create an encrypted, authenticated backup (`.tdbk`) of this database.
-   * Browser (OPFS) only in this release; elsewhere it rejects with a clear
-   * error and does nothing. Key derivation for a passphrase (PBKDF2) runs in
-   * the worker that owns the database and briefly holds up every tab's
-   * requests; `compact()` fails while a backup holds its snapshot. The database stays usable during the backup, and
-   * the backup reflects the moment it started. PROVISIONAL (v0.14.0).
+   * The database stays usable during the backup, and the backup reflects the
+   * moment it started; `compact()` fails while a backup holds its snapshot.
+   * PROVISIONAL (v0.14.0).
+   *
+   * - Browser (OPFS): resolves a `BackupArtifact` (`kind: 'opfs'`, an
+   *   OPFS-backed `File`). Key derivation for a passphrase (PBKDF2) runs in the
+   *   worker that owns the database and briefly holds up every tab's requests.
+   * - React Native: resolves a `NativeBackupArtifact` (`kind: 'native-file'`,
+   *   a file path in app-private storage, not a Blob). All work, key
+   *   derivation included, runs on a native job thread. `directory` chooses
+   *   where it is written.
+   * - Node.js: rejects with a clear error and does nothing.
    */
-  backup(options: import('./browser-backup').BackupOptions): Promise<import('./browser-backup').BackupArtifact>;
+  backup(
+    options: import('./native-backup').NativeBackupOptions,
+  ): Promise<import('./browser-backup').BackupArtifact | import('./native-backup').NativeBackupArtifact>;
   close(): Promise<void>;
 }

@@ -68,6 +68,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod async_dispatch;
+mod backup_exclusion;
+mod backup_tools;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, CString};
@@ -2082,8 +2084,20 @@ where
     // Give the worker owned, Arc-backed database state. The opaque FFI handle
     // may then be closed as soon as the job starts without invalidating the
     // worker's database or sync hook.
+    // SAFETY: non-null, and every `*_start` caller passes a live handle from
+    // `taladb_open*` (their documented contract). Only cloned here; the clone
+    // owns its own `Arc`s, so nothing borrows the caller's handle afterwards.
     let owned_handle = unsafe { &*handle }.clone();
+    spawn_worker(move || work(&owned_handle))
+}
 
+/// Run `work` on a new job thread under the shared concurrency cap. Used by
+/// [`spawn_job`] and by the handle-less backup tool operations, which need no
+/// database (v0.14.0 M4-B, ADR-010).
+fn spawn_worker<F>(work: F) -> *mut TalaDbJob
+where
+    F: FnOnce() -> Result<String, String> + Send + 'static,
+{
     // Claim a slot before spawning. `fetch_update` rather than a load-then-store:
     // two `*_start` calls from different threads must not both see the same free
     // slot and take it.
@@ -2143,9 +2157,7 @@ where
             // Contain the panic here as well as signalling completion, so the
             // result slot carries a message the caller can surface instead of
             // an empty "job produced no result".
-            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                work(&owned_handle)
-            })) {
+            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
                 Ok(r) => r,
                 Err(payload) => Err(format!(
                     "internal error: background job panicked — please report this. \
@@ -2285,9 +2297,15 @@ pub unsafe extern "C" fn taladb_job_cancel(job: *mut TalaDbJob) {
 
 /// Start a bounded JSON operation on a background worker.
 ///
+/// `handle` may be NULL only for the handle-less backup operations
+/// (`inspectBackup`, `verifyBackup`, `restoreBackup`, `toolJobStatus`,
+/// `toolJobCancel`, `removeBackupArtifact`; v0.14.0). Any other operation
+/// with a NULL handle fails with "database handle is null", as before.
+///
 /// # Safety
-/// The handle must be live; both strings must be valid NUL-terminated UTF-8
-/// for this call. All arguments are copied before returning.
+/// The handle must be live or NULL; both strings must be valid
+/// NUL-terminated UTF-8 for this call. All arguments are copied before
+/// returning.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn taladb_call_start(
     handle: *mut TalaDbHandle,
@@ -2301,12 +2319,60 @@ pub unsafe extern "C" fn taladb_call_start(
         }) else {
             return std::ptr::null_mut();
         };
+        // Tool operations check the size themselves, so that their argument
+        // copy (which can hold a key) is wiped on every path.
+        if backup_tools::is_tool_op(&op) {
+            return start_tool(handle, &op, args);
+        }
         if let Err(e) = check_call_size(&args) {
             set_last_error(e);
             return std::ptr::null_mut();
         }
         spawn_job(handle, move |h| execute_call(h, &op, &args))
     })
+}
+
+/// `taladb_call_start` for a backup tool operation. The arguments are parsed
+/// and the job registered here, on the caller's thread, so status and cancel
+/// find it as soon as this returns. A NULL handle is accepted only for the
+/// handle-less whitelist (ADR-010).
+fn start_tool(handle: *mut TalaDbHandle, op: &str, args: String) -> *mut TalaDbJob {
+    if handle.is_null() && !backup_tools::is_handle_less(op) {
+        let mut args = args;
+        zeroize::Zeroize::zeroize(&mut args);
+        set_last_error("database handle is null".into());
+        return std::ptr::null_mut();
+    }
+    let prepared = match backup_tools::prepare(op, args) {
+        Ok(p) => p,
+        Err(e) => {
+            set_last_error(e);
+            return std::ptr::null_mut();
+        }
+    };
+    if prepared.needs_database() {
+        spawn_job(handle, move |h| prepared.run(Some(h)))
+    } else {
+        spawn_worker(move || prepared.run(None))
+    }
+}
+
+/// `taladb_call` for a backup tool operation, on the caller's thread.
+fn call_tool(h: Option<&TalaDbHandle>, op: &str, args: String) -> *mut c_char {
+    let result = backup_tools::prepare(op, args).and_then(|p| {
+        if p.needs_database() && h.is_none() {
+            Err("database handle is null".into())
+        } else {
+            p.run(h)
+        }
+    });
+    match result {
+        Ok(json) => to_cstring(json),
+        Err(e) => {
+            set_last_error(e);
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// Run a JSON operation synchronously on the calling thread.
@@ -2319,6 +2385,10 @@ pub unsafe extern "C" fn taladb_call_start(
 /// it on a background executor — this reaches every operation in the dispatch
 /// table, including ones with no dedicated export (`listIndexes`,
 /// `vectorCommand`), without a job handle to poll.
+///
+/// `handle` may be NULL only for the handle-less backup operations listed at
+/// [`taladb_call_start`]; any other operation then fails with "database
+/// handle is null", as before.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn taladb_call(
     handle: *mut TalaDbHandle,
@@ -2327,6 +2397,26 @@ pub unsafe extern "C" fn taladb_call(
 ) -> *mut c_char {
     ffi_guard(std::ptr::null_mut(), move || {
         clear_last_error();
+        if handle.is_null() {
+            // A NULL handle reaches only the handle-less backup operations
+            // (ADR-010). Every other operation is refused with the same
+            // message as before.
+            // SAFETY: `op` is null or a NUL-terminated string valid for this
+            // call, per `taladb_call`'s contract.
+            return match unsafe { cstr_to_string(op) } {
+                Some(op) if backup_tools::is_handle_less(&op) => {
+                    // SAFETY: as above, for `args_json`.
+                    match unsafe { cstr_to_string(args_json) } {
+                        Some(args) => call_tool(None, &op, args),
+                        None => std::ptr::null_mut(),
+                    }
+                }
+                _ => {
+                    set_last_error("database handle is null".into());
+                    std::ptr::null_mut()
+                }
+            };
+        }
         let (Some(h), Some(op), Some(args)) = (
             unsafe { ptr_to_ref(handle) },
             unsafe { cstr_to_string(op) },
@@ -2334,6 +2424,9 @@ pub unsafe extern "C" fn taladb_call(
         ) else {
             return std::ptr::null_mut();
         };
+        if backup_tools::is_tool_op(&op) {
+            return call_tool(Some(h), &op, args);
+        }
         match check_call_size(&args).and_then(|()| execute_call(h, &op, &args)) {
             Ok(json) => to_cstring(json),
             Err(e) => {
@@ -2503,7 +2596,7 @@ pub unsafe extern "C" fn taladb_watch_close(watch: *mut TalaDbWatch) {
 
 /// Reject an oversized request before parsing it, so one call cannot pin an
 /// unbounded JSON tree in memory.
-fn check_call_size(args_json: &str) -> Result<(), String> {
+pub(crate) fn check_call_size(args_json: &str) -> Result<(), String> {
     if args_json.len() > 32 * 1024 * 1024 {
         return Err("native request exceeds 32 MiB; split the batch".into());
     }
@@ -2652,7 +2745,7 @@ mod tests {
     /// Held for the duration of any test that spawns jobs. Poisoning is
     /// ignored: a panic in one job test should fail that test, not cascade
     /// into every other one.
-    fn exclusive_jobs() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn exclusive_jobs() -> std::sync::MutexGuard<'static, ()> {
         JOB_SLOTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4247,6 +4340,45 @@ mod tests {
 #[cfg(test)]
 mod miri_safe {
     use super::*;
+
+    /// ADR-010 (v0.14.0 M4-B): a NULL handle reaches only the handle-less
+    /// backup operations. The others are refused before any dereference, by
+    /// both the synchronous and the job entry points; a whitelisted one runs
+    /// and returns an owned string the caller frees.
+    #[test]
+    fn a_null_handle_reaches_only_the_backup_whitelist() {
+        let args = cstr("[\"notes\", {}]");
+        for op in ["find", "insert", "compact", "backupToFile", "unknown"] {
+            let op = cstr(op);
+            let out = unsafe { taladb_call(std::ptr::null_mut(), op.as_ptr(), args.as_ptr()) };
+            assert!(out.is_null());
+            assert_eq!(
+                last_error_string().as_deref(),
+                Some("database handle is null")
+            );
+            let job =
+                unsafe { taladb_call_start(std::ptr::null_mut(), op.as_ptr(), args.as_ptr()) };
+            assert!(job.is_null());
+            assert_eq!(
+                last_error_string().as_deref(),
+                Some("database handle is null")
+            );
+        }
+        let op = cstr("toolJobStatus");
+        let id = cstr("[\"no-such-job\"]");
+        let out = unsafe { taladb_call(std::ptr::null_mut(), op.as_ptr(), id.as_ptr()) };
+        assert!(!out.is_null(), "{:?}", last_error_string());
+        assert_eq!(
+            unsafe { CStr::from_ptr(out) }.to_str().ok(),
+            Some("{\"state\":\"unknown\"}")
+        );
+        unsafe { taladb_free_string(out) };
+        // A NULL op or argument string with a NULL handle is still an error.
+        let out = unsafe { taladb_call(std::ptr::null_mut(), std::ptr::null(), id.as_ptr()) };
+        assert!(out.is_null());
+        let out = unsafe { taladb_call(std::ptr::null_mut(), op.as_ptr(), std::ptr::null()) };
+        assert!(out.is_null());
+    }
 
     fn cstr(s: &str) -> CString {
         CString::new(s).unwrap()

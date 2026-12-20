@@ -171,6 +171,16 @@ const server = createServer(async (req, res) => {
       return res.end(bytes);
     }
   }
+  // Crash probes (crash-probes.mjs): a fault-prelude pause point reports
+  // itself here, and the line on stdout lets the runner kill the browser at
+  // once. The worker waits for this response before it goes on (or hangs).
+  if (path === '/probe' && process.env.E2E_PROBE) {
+    // A probe can be cut off by the kill it announces: never crash on that.
+    let body;
+    try { body = await readBody(req); } catch { return undefined; }
+    console.log(`PROBE ${JSON.stringify({ ...body, serverAt: Date.now() })}`);
+    return json(res, 200, { ok: true });
+  }
   if (path === '/ctl/objects') {
     return json(res, 200, [...objects].map(([key, b]) => ({ key, size: b.length, sha256: createHash('sha256').update(b).digest('hex') })));
   }

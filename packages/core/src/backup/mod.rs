@@ -44,6 +44,11 @@ macro_rules! plaintext_module {
 
 #[cfg(feature = "encryption")]
 pub mod container;
+/// Atomic no-replace publication of a file under a new name (hard link, or
+/// `renameat2(RENAME_NOREPLACE)` on Android). Used by restore publication and
+/// by the native bindings' artifact publication.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod no_replace;
 plaintext_module!(load);
 plaintext_module!(
     #[cfg(not(target_arch = "wasm32"))]

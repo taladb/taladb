@@ -207,8 +207,11 @@ fn a_crash_between_database_and_salt_fails_closed() {
     // bytes are not compared; the content is, after completion below.
     let _ = before;
 
-    // Manual completion: the operator links the staging salt.
-    std::fs::hard_link(&staged_salt, salt_path_for(&dest)).expect("operator link");
+    // Manual completion: the operator gives the staging salt its name, the
+    // platform's way (a hard link; on Android, which forbids app and shell
+    // hard links, a no-replace rename).
+    crate::backup::no_replace::publish(&staged_salt, &salt_path_for(&dest))
+        .expect("operator publication");
     let db = Database::open_encrypted(&dest, "p").expect("opens once completed");
     assert_eq!(dump(&db), dump(&src));
 }
@@ -359,8 +362,18 @@ fn staging_cleanup_failure_after_publication_is_reported_not_fatal() {
         || restore_path(&bytes, &dest, &plain(), 4096),
     )
     .expect("published");
-    assert_eq!(leftovers.len(), 1);
-    assert!(leftovers[0].to_string_lossy().contains(".restoring-"));
+    // With hard links the staging name is a second name for the published
+    // file and is reported. A rename (Android) leaves no staging name at all.
+    let expected = match crate::backup::no_replace::METHOD {
+        crate::backup::no_replace::Method::HardLink => 1,
+        crate::backup::no_replace::Method::Rename => 0,
+    };
+    assert_eq!(leftovers.len(), expected, "{leftovers:?}");
+    assert!(
+        leftovers
+            .iter()
+            .all(|l| l.to_string_lossy().contains(".restoring-"))
+    );
     assert_eq!(dump(&Database::open(&dest).expect("open")), dump(&src));
 }
 
@@ -679,4 +692,122 @@ fn publication_probe() {
             format!("{:?}", dir_names(d)),
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// `prepare_staging_file` (v0.14.0 M4-B-F, RB-M4B-06): attributes that must
+// hold before any data exists, carried over to the published names.
+// ---------------------------------------------------------------------------
+
+#[cfg(all(unix, feature = "encryption"))]
+#[test]
+fn prepare_runs_on_each_empty_staging_file_and_the_published_files_are_those_files() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+
+    // (path, length at the call, (dev, ino)). A fn pointer captures nothing,
+    // so the calls are recorded in a static only this test uses.
+    type Call = (std::path::PathBuf, u64, (u64, u64));
+    static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
+    fn record(p: &Path) -> std::io::Result<()> {
+        let m = std::fs::metadata(p)?;
+        CALLS
+            .lock()
+            .expect("calls")
+            .push((p.to_path_buf(), m.len(), (m.dev(), m.ino())));
+        Ok(())
+    }
+
+    let bytes = backup(&small_db());
+    let dir = tempfile::tempdir().expect("dir");
+    let dest = dir.path().join("prepared.db");
+    let options = RestoreOptions {
+        prepare_staging_file: Some(record),
+        ..encrypted_dest("dest-pass")
+    };
+    restore_path(&bytes, &dest, &options, 4096).expect("restore");
+
+    let calls = CALLS.lock().expect("calls").clone();
+    assert_eq!(calls.len(), 2, "database and salt: {calls:?}");
+    for (path, len, _) in &calls {
+        assert_eq!(*len, 0, "{} was written to before prepare", path.display());
+        assert!(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("prepared.db.restoring-")),
+            "only staging files are prepared: {}",
+            path.display()
+        );
+    }
+    let id = |p: &Path| {
+        let m = std::fs::metadata(p).expect("published");
+        (m.dev(), m.ino())
+    };
+    assert_eq!(
+        calls[0].2,
+        id(&dest),
+        "the published database is the prepared file"
+    );
+    assert_eq!(
+        calls[1].2,
+        id(&salt_path_for(&dest)),
+        "the published salt is the prepared file"
+    );
+    let db = Database::open_encrypted(&dest, "dest-pass").expect("open");
+    db.close().expect("close");
+}
+
+#[test]
+fn a_failing_prepare_aborts_the_restore_and_leaves_nothing() {
+    fn refuse(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::other("attribute refused"))
+    }
+    let bytes = backup(&small_db());
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("other.db"), b"unrelated").expect("write");
+    let dest = dir.path().join("refused.db");
+    let options = RestoreOptions {
+        prepare_staging_file: Some(refuse),
+        ..RestoreOptions::default()
+    };
+    let err = RestoreJob::to_path(&dest, &options)
+        .err()
+        .expect("a failing prepare refuses the restore");
+    assert!(err.to_string().contains("attribute refused"), "{err}");
+    assert_eq!(
+        dir_names(dir.path()),
+        ["other.db"],
+        "nothing created, nothing removed"
+    );
+    assert_eq!(read_all(&dir.path().join("other.db")), b"unrelated");
+    // Without the hook the same destination restores normally.
+    restore_path(&bytes, &dest, &plain(), 4096).expect("restore");
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn a_failing_prepare_on_the_salt_leaves_nothing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    // Accept the database, refuse the salt.
+    fn second_fails(_: &Path) -> std::io::Result<()> {
+        if N.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("salt attribute refused"))
+        }
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    let dest = dir.path().join("refused.db");
+    let options = RestoreOptions {
+        prepare_staging_file: Some(second_fails),
+        ..encrypted_dest("dest-pass")
+    };
+    let err = RestoreJob::to_path(&dest, &options).err().expect("refused");
+    assert!(err.to_string().contains("salt attribute refused"), "{err}");
+    assert!(
+        dir_names(dir.path()).is_empty(),
+        "{:?}",
+        dir_names(dir.path())
+    );
 }

@@ -7,6 +7,12 @@
 //! `ERROR_ALREADY_EXISTS`). An application that opens, and so creates, the
 //! destination while a restore runs keeps its file; the restore fails.
 //!
+//! **Android** forbids apps to create hard links (its SELinux policy grants
+//! app data files `rename` but not `link`). There the same no-replace step is
+//! `renameat2(…, RENAME_NOREPLACE)`, which the kernel refuses with `EEXIST`
+//! just as atomically; the staging name then disappears instead of staying
+//! as a second name. See [`super::no_replace`].
+//!
 //! There is deliberately **no fallback**. Where a filesystem cannot create a
 //! hard link (FAT, exFAT, some Android shared storage), a check followed by a
 //! `rename` would replace a destination created between the two, so restore is
@@ -36,6 +42,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::TalaDbError;
 
+use super::no_replace;
 use super::restore::{FaultPoint, fault_io};
 
 /// The salt sidecar path for a database path: the rule `open_encrypted` uses.
@@ -211,8 +218,18 @@ impl Staging {
     /// (empty) and, for an encrypted destination, a staging salt holding
     /// `salt`, written and synced. Returns the open staging database file for
     /// redb to take over.
-    pub(crate) fn create(dest: &Path, salt: Option<&[u8]>) -> Result<(Self, File), TalaDbError> {
+    ///
+    /// `prepare` runs on each staging file right after it is created, before
+    /// anything is written to it ([`super::restore::RestoreOptions::prepare_staging_file`]).
+    pub(crate) fn create(
+        dest: &Path,
+        salt: Option<&[u8]>,
+        prepare: Option<super::restore::PrepareStagingFile>,
+    ) -> Result<(Self, File), TalaDbError> {
         refuse_existing(dest)?;
+        // A platform that cannot publish at all (Android below API 30) is
+        // refused before any file is created.
+        no_replace::check_supported().map_err(|e| link_unsupported(&e))?;
         let file_name = dest
             .file_name()
             .ok_or_else(|| {
@@ -247,11 +264,9 @@ impl Staging {
         // once data is written to it, so a staging file there could neither be
         // published nor recognised as ours afterwards. The probe link is a
         // second name for the empty file just created, removed at once.
-        let mut probe = db_path.clone().into_os_string();
-        probe.push(".link");
-        let probe = PathBuf::from(probe);
-        let probed =
-            fault_io(FaultPoint::LinkProbe).and_then(|()| std::fs::hard_link(&db_path, &probe));
+        // On Android, which forbids app hard links, the probe is a
+        // `renameat2(RENAME_NOREPLACE)` of a throwaway file (`no_replace`).
+        let probed = fault_io(FaultPoint::LinkProbe).and_then(|()| no_replace::probe(&db_path));
         if let Err(e) = probed {
             drop(file);
             let _ = std::fs::remove_file(&db_path);
@@ -260,11 +275,6 @@ impl Staging {
             } else {
                 io_error("staging", &e)
             });
-        }
-        if let Err(e) = std::fs::remove_file(&probe) {
-            drop(file);
-            let _ = std::fs::remove_file(&db_path);
-            return Err(io_error("staging", &e));
         }
 
         let mut staging = Self {
@@ -282,6 +292,14 @@ impl Staging {
             #[cfg(test)]
             abandoned: false,
         };
+        // Still empty: redb has not taken the file over yet.
+        if let Some(prepare) = prepare
+            && let Err(e) = prepare(&staging.db.path)
+        {
+            drop(file);
+            staging.cleanup();
+            return Err(io_error("staging", &e));
+        }
         if let Some(salt) = salt {
             let salt_path = salt_path_for(&staging.db.path);
             let written = (|| -> io::Result<FileId> {
@@ -291,6 +309,9 @@ impl Staging {
                     path: salt_path.clone(),
                     id,
                 });
+                if let Some(prepare) = prepare {
+                    prepare(&salt_path)?;
+                }
                 fault_io(FaultPoint::WriteSalt)?;
                 f.write_all(salt)?;
                 f.sync_all()?;
@@ -443,7 +464,7 @@ impl Drop for Staging {
 /// filesystem cannot make links (and so cannot publish safely); or another
 /// I/O failure (space, permissions).
 fn link(from: &Path, to: &Path) -> Result<(), TalaDbError> {
-    match std::fs::hard_link(from, to) {
+    match no_replace::publish(from, to) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(destination_exists()),
         Err(e) if links_unsupported(&e) => Err(link_unsupported(&e)),
@@ -455,32 +476,16 @@ fn link(from: &Path, to: &Path) -> Result<(), TalaDbError> {
 /// some FUSE filesystems: "Operation not permitted" for link(2)), and
 /// Windows' "invalid function" on volumes without hard links.
 fn links_unsupported(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::Unsupported)
-        || matches!(e.raw_os_error(), Some(code) if is_unsupported_code(code))
+    no_replace::is_unsupported(e)
 }
 
-#[cfg(unix)]
-fn is_unsupported_code(code: i32) -> bool {
-    // EPERM = 1 on every Unix; ENOTSUP/EOPNOTSUPP map to `Unsupported`.
-    code == 1
-}
-
-#[cfg(windows)]
-fn is_unsupported_code(code: i32) -> bool {
-    // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED.
-    code == 1 || code == 50
-}
-
-#[cfg(not(any(unix, windows)))]
-fn is_unsupported_code(_code: i32) -> bool {
-    false
-}
 
 fn link_unsupported(e: &io::Error) -> TalaDbError {
     TalaDbError::Storage(format!(
-        "restore refused: this filesystem could not create a hard link ({e}), \
-         which restore needs to publish a database without risking replacing \
-         one; restore to a directory on a filesystem that supports hard links. \
+        "restore refused: this location cannot give a file a new name without \
+         risking replacing an existing one ({e}); restore needs that to publish \
+         a database (a hard link, or renameat2 with RENAME_NOREPLACE on Android \
+         11 or later). Restore to app-internal storage on a supported system. \
          Nothing was published"
     ))
 }

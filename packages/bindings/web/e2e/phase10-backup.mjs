@@ -334,10 +334,17 @@ export async function run(browser, r) {
       await a.remove(); await b.remove();
       const other = await openDB('bk-close.db');
       await other.collection('x').insertMany(Array.from({ length: 3000 }, (_, i) => ({ i, pad: 'y'.repeat(500) })));
-      const p = window.__bk.rejection(other.backup({ key: window.__bk.RAW_KEY, stepBytes: 65536 }));
-      await new Promise((res) => setTimeout(res, 30));
-      await other.close();
+      // Close at the first progress report, with small steps so hundreds
+      // remain: a fixed delay raced the backup, which a fast machine finished
+      // before the close arrived (first CI run).
+      let closing = null;
+      const p = window.__bk.rejection(other.backup({
+        key: window.__bk.RAW_KEY,
+        stepBytes: 4096,
+        onProgress: () => { closing ??= other.close(); },
+      }));
       const closeErr = await p;
+      await closing;
       await new Promise((res) => setTimeout(res, 100));
       return { cancelErr, afterCancel, twoDistinct, closeErr, afterClose: await partials(), srcUsable: await db.collection('docs').count() };
     });

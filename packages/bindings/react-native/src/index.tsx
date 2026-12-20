@@ -30,11 +30,27 @@ function rejectNul(value: string | undefined, what: string): Error | null {
 
 export const TalaDBModule = {
   /** Open the native database with durability, encryption and vector cache settings. */
-  initialize: (dbName: string, configJson?: string) => {
+  initialize: async (dbName: string, configJson?: string) => {
     const invalid = rejectNul(dbName, 'database name') ?? rejectNul(configJson, 'config JSON');
-    if (invalid) return Promise.reject(invalid);
-    return NativeTalaDB.initialize(dbName, configJson);
+    if (invalid) throw invalid;
+    await NativeTalaDB.initialize(dbName, configJson);
+    // The backup entry (`restoreBackup` and friends from `taladb`). Its
+    // failure, or a native binary that predates it, never fails the open: the
+    // backup functions then report that the entry is missing, with this cause.
+    if (typeof NativeTalaDB.installBackupTools === 'function') {
+      try {
+        await NativeTalaDB.installBackupTools();
+      } catch (e) {
+        (globalThis as { __TalaDBToolsError__?: unknown }).__TalaDBToolsError__ = e;
+      }
+    }
   },
+  /**
+   * Make `restoreBackup`, `verifyBackup` and `inspectBackup` (from `taladb`)
+   * usable without opening a database, for example to restore on a new
+   * device. `initialize` does this too. PROVISIONAL (v0.14.0).
+   */
+  installBackupTools: () => NativeTalaDB.installBackupTools(),
   /**
    * Close the database and release its file. Rejects when the final flush of
    * batched (eventual durability) writes fails; the database is closed anyway,

@@ -121,12 +121,12 @@ fn unreadable(what: &str, bytes: &[u8]) -> TalaDbError {
         TalaDbError::Encryption(format!(
             "the database's {what} cannot be read with the key it was opened with \
              (none, or a different one): the database is encrypted, or is not \
-             encrypted the way this open assumes, or is damaged. Nothing was changed"
+             encrypted the way this open assumes, or is damaged. No stored data was changed"
         ))
     } else {
         TalaDbError::Migration(format!(
             "the database's {what} is malformed ({} bytes); refusing to migrate it. \
-             Nothing was changed",
+             No stored data was changed",
             bytes.len()
         ))
     }
@@ -268,7 +268,7 @@ fn refuse_ciphertext_documents(txn: &dyn ReadTxn) -> Result<(), TalaDbError> {
                 "this database's schema version record is not encrypted but the documents in \
                  `{table}` are: the damage an open without the passphrase causes in TalaDB \
                  0.13.1 and earlier. The documents are intact; see the 0.13.2 release notes to \
-                 repair it. Nothing was changed"
+                 repair it. No stored data was changed"
             )));
         }
     }

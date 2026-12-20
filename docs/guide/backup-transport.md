@@ -47,7 +47,7 @@ await verifyBackup(file, { passphrase: backupPassphrase })
 const restored = await restoreBackup(file, { passphrase: backupPassphrase /* , new database options */ })
 ```
 
-The backup is encrypted and authenticated on the device before upload. The storage provider, your backend and anyone holding a download URL see only ciphertext. A download is never restored automatically. Restore always creates a new database and never replaces an existing one.
+The backup is encrypted and authenticated on the device before upload. The storage provider, your backend and anyone holding a download URL see only ciphertext. A download is never restored automatically. Restore always creates a new database under a newly generated name. Natively it publishes with a step the operating system refuses for an existing name (a hard link, or on Android `renameat2` with `RENAME_NOREPLACE`); in browsers, which have no such primitive, it relies on a 128-bit random name and TalaDB's cooperative lock (see [the backup guide](./backup.md#how-the-new-name-is-published)).
 
 ## Your backend issues the URLs
 

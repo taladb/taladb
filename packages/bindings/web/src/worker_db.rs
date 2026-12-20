@@ -244,7 +244,9 @@ impl WorkerDB {
         // the raw bytes are classified first, exactly as the native
         // `open_encrypted` does, so a plaintext database, a missing salt and a
         // wrong passphrase are refused with the same messages and before
-        // anything is written. The 16-byte salt is an OPFS sidecar the JS
+        // TalaDB writes anything: no stored data changes, though redb's own
+        // open and close bookkeeping can still rewrite parts of the file
+        // (RB-M4B-11). The 16-byte salt is an OPFS sidecar the JS
         // worker reads, and creates only for a brand-new database file; it
         // passes `null` when there is none, and no salt is ever invented here.
         let db = match passphrase {
