@@ -12,7 +12,8 @@
 // how a missing platform binary (v0.13.4 M4, X-01) went unnoticed.
 //
 // Exercises: load, CRUD, indexed query, close and reopen, eventual durability
-// with flush, and an encrypted database (reopen, wrong passphrase refused).
+// with flush, an encrypted database (reopen, wrong passphrase refused), and
+// (v0.14.0) an encrypted backup through to a restored database.
 
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
@@ -43,19 +44,19 @@ const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'
 const binary = path.join(pkgDir, `taladb-node.${suffix}.node`)
 assert.ok(fs.existsSync(binary), `the package has no ${path.basename(binary)}`)
 
-const { TalaDbNode } = require('@taladb/node')
+const { TalaDbNode, startVerifyBackup, startRestoreBackup, inspectBackupFile, removeBackupFile } = require('@taladb/node')
 const loaded = Object.keys(require.cache).filter((p) => p.endsWith('.node'))
 assert.deepEqual(loaded.map((p) => fs.realpathSync(p)), [binary], `loaded ${loaded.join(', ')}`)
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'taladb-pkg-smoke-'))
 const checks = []
-const check = (name, fn) => {
-  fn()
+const check = async (name, fn) => {
+  await fn()
   checks.push(name)
 }
 try {
   const file = path.join(dir, 'smoke.db')
-  check('crud-and-indexed-query', () => {
+  await check('crud-and-indexed-query', () => {
     const db = TalaDbNode.open(file)
     const c = db.collection('books')
     c.createIndex('year')
@@ -70,14 +71,14 @@ try {
     assert.equal(c.count({ year: { $gte: 1800 } }), 2)
     db.close()
   })
-  check('close-and-reopen', () => {
+  await check('close-and-reopen', () => {
     const db = TalaDbNode.open(file)
     const c = db.collection('books')
     assert.equal(c.count({}), 2)
     assert.equal(c.findOne({ title: 'Fili' }).read, true)
     db.close()
   })
-  check('eventual-durability-flush-close', () => {
+  await check('eventual-durability-flush-close', () => {
     const f = path.join(dir, 'eventual.db')
     const db = TalaDbNode.open(f, JSON.stringify({ durability: { flush_every_write: false } }))
     db.collection('log').insert({ n: 1 })
@@ -88,7 +89,7 @@ try {
     assert.equal(again.collection('log').count({}), 2)
     again.close()
   })
-  check('encryption', () => {
+  await check('encryption', () => {
     const f = path.join(dir, 'secure.db')
     // Synthetic test value, not a credential.
     const pass = 'synthetic-package-smoke-passphrase'
@@ -100,6 +101,22 @@ try {
     const again = TalaDbNode.open(f, null, pass)
     assert.equal(again.collection('secret').findOne({}).s, 'hidden')
     again.close()
+  })
+  await check('backup-verify-restore', async () => {
+    // Synthetic test values, not credentials.
+    const key = Buffer.alloc(32, 7)
+    const db = TalaDbNode.open(file)
+    const art = await db.startBackup({ directory: dir, rawKey: key }).result
+    db.close()
+    assert.ok(fs.existsSync(art.path) && fs.statSync(art.path).size === art.size)
+    assert.equal((await inspectBackupFile(art.path)).authenticated, false)
+    assert.equal((await startVerifyBackup({ source: art.path, rawKey: key }).result).backupId, art.backupId)
+    await assert.rejects(startVerifyBackup({ source: art.path, rawKey: Buffer.alloc(32, 8) }).result)
+    const restored = await startRestoreBackup({ source: art.path, directory: dir, rawKey: key, destinationPassphrase: 'synthetic-restore-passphrase' }).result
+    const back = TalaDbNode.open(restored.path, null, 'synthetic-restore-passphrase')
+    assert.equal(back.collection('books').count({}), 2)
+    back.close()
+    assert.equal(await removeBackupFile(art.path), true)
   })
 } finally {
   fs.rmSync(dir, { recursive: true, force: true })
