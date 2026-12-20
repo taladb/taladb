@@ -146,8 +146,8 @@ const HEADER_LEN = 96;
 
 export function unsupportedBackup(): Error {
   return new Error(
-    'TalaDB encrypted backup and restore are available in browsers with OPFS and on React Native in this release. ' +
-      'Node.js support is not available yet. Nothing was done.',
+    'TalaDB encrypted backup and restore are not available here. They need a browser worker (OPFS, or the ' +
+      'IndexedDB fallback within its limits), React Native, or Node.js with @taladb/node. Nothing was done.',
   );
 }
 

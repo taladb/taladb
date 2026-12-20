@@ -687,7 +687,9 @@ export interface TalaDB {
    *   a file path in app-private storage, not a Blob). All work, key
    *   derivation included, runs on a native job thread. `directory` chooses
    *   where it is written.
-   * - Node.js: rejects with a clear error and does nothing.
+   * - Node.js: resolves a `NativeBackupArtifact` (`kind: 'native-file'`, a
+   *   file path) in `directory`, which is required. All work, key derivation
+   *   included, runs on a native job thread, never on the event loop.
    */
   backup(
     options: import('./native-backup').NativeBackupOptions,

@@ -51,10 +51,17 @@ export interface NativeBackupArtifact extends NativeBackupFile {
   remove(): Promise<boolean>;
 }
 
-/** React Native: where a backup is written (default: the backup directory). */
+/**
+ * Where a backup is written. React Native: default the backup directory.
+ * Node.js: required; an existing directory (a relative path is resolved
+ * against `process.cwd()`).
+ */
 export type NativeBackupOptions = BackupOptions & { directory?: string };
 
-/** React Native: where a restore publishes (default: the database directory). */
+/**
+ * Where a restore publishes. React Native: default the database directory.
+ * Node.js: required; an existing directory.
+ */
 export type NativeRestoreBackupOptions = RestoreBackupOptions & { directory?: string };
 
 /**
