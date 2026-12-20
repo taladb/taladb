@@ -283,6 +283,28 @@ impl WorkerDB {
         crate::backup::begin_backup(&self.db, out, passphrase, raw_key, iterations)
     }
 
+    /// Begin an encrypted backup of an IndexedDB-fallback database into
+    /// memory (v0.14.0 M4-C). As `beginBackup`, but the artifact is drained
+    /// with `job.takeOutput()` after every step, and the backup fails once it
+    /// passes `max_artifact_bytes`.
+    #[cfg(all(target_arch = "wasm32", feature = "backup"))]
+    #[wasm_bindgen(js_name = beginBackupToMemory)]
+    pub fn begin_backup_to_memory(
+        &self,
+        passphrase: Option<String>,
+        raw_key: Option<Vec<u8>>,
+        iterations: Option<u32>,
+        max_artifact_bytes: f64,
+    ) -> Result<crate::backup::BackupJob, JsValue> {
+        crate::backup::begin_backup_to_memory(
+            &self.db,
+            passphrase,
+            raw_key,
+            iterations,
+            max_artifact_bytes,
+        )
+    }
+
     // ------------------------------------------------------------------
     // Internal helpers
     // ------------------------------------------------------------------

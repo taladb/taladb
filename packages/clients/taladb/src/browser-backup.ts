@@ -48,15 +48,22 @@ export interface BackupManifestInfo {
 }
 
 /**
- * A completed, encrypted backup (`.tdbk`), stored in the origin's private
- * file system (OPFS) under `.taladb-backups/`. Returned only after the final
- * chunk was written and flushed. The application owns it: upload it, offer it
- * as a download, then call `remove()`. TalaDB never deletes it on its own.
+ * A completed, encrypted backup (`.tdbk`) in a browser. Returned only after
+ * the final chunk was written (and, in OPFS, flushed). The application owns
+ * it: upload it, offer it as a download, then call `remove()`. TalaDB never
+ * deletes it on its own.
+ *
+ * - `kind: 'opfs'`: stored in the origin's private file system (OPFS) under
+ *   `.taladb-backups/`; `file` is OPFS-backed and streamed from disk.
+ * - `kind: 'memory'` (the IndexedDB fallback, in a browser without OPFS):
+ *   `file` holds the artifact in memory, at most about 33 MiB (the
+ *   fallback's 32 MiB database limit). Nothing is stored; `remove()` only
+ *   lets it be garbage-collected once the application drops `file` too.
  */
 export interface BackupArtifact {
-  /** Browser artifact. React Native returns a `NativeBackupArtifact` (`kind: 'native-file'`) instead. */
-  readonly kind: 'opfs';
-  /** OPFS-backed and streamable (`file.stream()`); never loaded into memory whole. */
+  /** React Native and Node.js return a `NativeBackupArtifact` (`kind: 'native-file'`) instead. */
+  readonly kind: 'opfs' | 'memory';
+  /** Streamable (`file.stream()`). OPFS-backed for `'opfs'`; in memory for `'memory'`. */
   readonly file: File;
   /** File name, `<random>.tdbk`. */
   readonly name: string;
@@ -65,7 +72,7 @@ export interface BackupArtifact {
   readonly backupId: string;
   readonly tables: number;
   readonly entries: number;
-  /** Delete the artifact from OPFS. */
+  /** Delete the artifact from OPFS (`'opfs'`); release it (`'memory'`). */
   remove(): Promise<void>;
 }
 
@@ -115,6 +122,12 @@ export interface VerifiedBackup {
  */
 export interface RestoredBackup {
   readonly name: string;
+  /**
+   * Browser: where the database was created, OPFS or (in a browser without
+   * OPFS) the IndexedDB fallback; `openDB(name)` in the same browser finds
+   * it either way. Absent on React Native and Node.js.
+   */
+  readonly storage?: 'opfs' | 'indexeddb';
   readonly destinationEncrypted: boolean;
   readonly manifest: BackupManifestInfo;
 }
@@ -206,6 +219,8 @@ export async function runBackup(port: ToolPort, options: BackupOptions): Promise
   if (signal?.aborted) throw abortError(signal);
   const begun = await port.send<{ jobId: string }>('backupBegin', { ...key, iterations }, keyTransfer(key));
   const jobId = begun.jobId;
+  // IndexedDB fallback only: the artifact's pieces, in order.
+  let parts: BlobPart[] = [];
   try {
     for (;;) {
       if (signal?.aborted) throw abortError(signal);
@@ -217,7 +232,11 @@ export async function runBackup(port: ToolPort, options: BackupOptions): Promise
         backupId?: string;
         tables?: number;
         entries?: number;
+        /** IndexedDB fallback: the artifact bytes this step wrote. */
+        chunk?: Uint8Array<ArrayBuffer>;
+        memory?: boolean;
       }>('backupStep', { jobId, maxBytes: stepBytes });
+      if (r.chunk && r.chunk.byteLength > 0) parts.push(r.chunk);
       if (r.state === 'pending') {
         onProgress?.({
           stage: 'backup', bytes: r.artifactBytes, totalBytes: null,
@@ -226,6 +245,19 @@ export async function runBackup(port: ToolPort, options: BackupOptions): Promise
         continue;
       }
       const name = r.name as string;
+      if (r.memory) {
+        // IndexedDB fallback: the artifact was assembled here, step by step.
+        let held: BlobPart[] | null = parts;
+        const file = new File(held, name, { type: 'application/octet-stream' });
+        held = null;
+        parts = [];
+        onProgress?.({ stage: 'backup', bytes: r.artifactBytes, totalBytes: r.artifactBytes, tablesDone: r.tables, tablesTotal: r.tables, entriesDone: r.entries });
+        return {
+          kind: 'memory', file, name, size: file.size, backupId: r.backupId as string,
+          tables: r.tables as number, entries: r.entries as number,
+          remove: async () => {},
+        };
+      }
       let file: File;
       try {
         file = await (await (await backupDirectory()).getFileHandle(name)).getFile();
@@ -319,11 +351,14 @@ export async function runRestore(spawn: () => ToolWorker, source: BackupSource, 
     ({ jobId } = await tool.port.send<{ jobId: string }>('restoreBegin', {
       ...key, maxIterations, maxBytes, destinationPassphrase,
       allowPlaintextDestination: options.allowPlaintextDestination === true,
+      // Lets the IndexedDB fallback refuse an artifact over its limit before
+      // any key derivation.
+      sizeHint: typeof Blob !== 'undefined' && source instanceof Blob ? source.size : undefined,
     }, keyTransfer(key)));
     await pump(tool.port, 'restorePush', jobId, source, 'restore', options);
     if (options.signal?.aborted) throw abortError(options.signal);
-    const r = await tool.port.send<{ name: string; destinationEncrypted: boolean; manifest: Parameters<typeof manifestInfo>[0] }>('restoreFinish', { jobId });
-    return { name: r.name, destinationEncrypted: r.destinationEncrypted, manifest: manifestInfo(r.manifest) };
+    const r = await tool.port.send<{ name: string; destinationEncrypted: boolean; storage?: 'opfs' | 'indexeddb'; manifest: Parameters<typeof manifestInfo>[0] }>('restoreFinish', { jobId });
+    return { name: r.name, destinationEncrypted: r.destinationEncrypted, storage: r.storage, manifest: manifestInfo(r.manifest) };
   } catch (e) {
     // Removes the job's staging and releases its lock before the worker goes.
     if (jobId !== null) await tool.port.send('restoreCancel', { jobId }).catch(() => {});
