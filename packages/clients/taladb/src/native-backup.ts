@@ -47,14 +47,28 @@ export interface NativeBackupArtifact extends NativeBackupFile {
   readonly backupId: string;
   readonly tables: number;
   readonly entries: number;
+  /**
+   * Whether the directory entry was synced. `false` only means the name may
+   * not survive a power loss (always `false` on Windows, which has no
+   * directory sync); the file itself was synced. Absent from older native
+   * modules.
+   */
+  readonly directorySynced?: boolean;
   /** Delete the file. Resolves `false` if it was already gone. */
   remove(): Promise<boolean>;
 }
 
-/** React Native: where a backup is written (default: the backup directory). */
+/**
+ * Where a backup is written. React Native: default the backup directory.
+ * Node.js: required; an existing directory (a relative path is resolved
+ * against `process.cwd()`).
+ */
 export type NativeBackupOptions = BackupOptions & { directory?: string };
 
-/** React Native: where a restore publishes (default: the database directory). */
+/**
+ * Where a restore publishes. React Native: default the database directory.
+ * Node.js: required; an existing directory.
+ */
 export type NativeRestoreBackupOptions = RestoreBackupOptions & { directory?: string };
 
 /**
@@ -276,6 +290,7 @@ export async function runNativeBackup(
     backupId: r.backupId as string,
     tables: r.tables as number,
     entries: r.entries as number,
+    directorySynced: typeof r.directorySynced === 'boolean' ? r.directorySynced : undefined,
     remove: async () => t.call('removeBackupArtifact', [{ path }]) as boolean,
   };
 }

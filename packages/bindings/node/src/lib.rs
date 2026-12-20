@@ -8,6 +8,7 @@ use taladb_core::{
     VectorMetric, VectorSearchResult,
 };
 
+pub mod backup;
 mod napi_json;
 
 fn err_to_napi(e: TalaDbError) -> napi::Error {
@@ -349,6 +350,24 @@ impl TalaDBNode {
     #[napi(js_name = "setUserVersion")]
     pub fn set_user_version(&self, version: u32) -> napi::Result<()> {
         self.db()?.set_user_version(version).map_err(err_to_napi)
+    }
+
+    /// Start an encrypted backup into a new `.tdbk` file in
+    /// `options.directory`. Reads and writes continue meanwhile; the backup
+    /// holds what was committed when its snapshot was taken (after key
+    /// derivation). Returns `{ job, result }`: `result` resolves once the
+    /// artifact is complete, synced and under its final name. PROVISIONAL.
+    #[napi(
+        js_name = "startBackup",
+        ts_return_type = "{ job: BackupJob; result: Promise<any> }"
+    )]
+    pub fn start_backup(
+        &self,
+        mut env: Env,
+        options: backup::BackupToFileOptions,
+    ) -> napi::Result<napi::JsObject> {
+        let db = self.db()?.clone();
+        backup::start_backup(&mut env, db, options)
     }
 
     /// Get a collection by name.

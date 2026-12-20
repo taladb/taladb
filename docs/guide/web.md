@@ -36,7 +36,9 @@ On browsers without OPFS, TalaDB automatically falls back to an
 IndexedDB-backed in-memory database. Data still persists across page reloads.
 By default each write is acknowledged only after its snapshot is written to
 IndexedDB. With `flush_every_write: false`, snapshots are written on a short
-timer (`flush_ms`, default 500 ms) so bulk inserts stay fast.
+timer (`flush_ms`, default 500 ms) so bulk inserts stay fast. Encrypted
+backup and restore work on the fallback within its 32 MiB limit, without an
+encrypted destination (see [Browsers without OPFS](./backup.md#browsers-without-opfs-indexeddb-fallback)).
 
 The fallback is used only when the browser has no OPFS API. When the API is
 there but the browser refuses to store data in it, `openDB` fails with the

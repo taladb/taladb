@@ -1,5 +1,6 @@
-// Encrypted backup, verification and restore (v0.14.0 M4-A). OPFS only:
-// every job reads or writes through a sync access handle.
+// Encrypted backup, verification and restore (v0.14.0 M4-A; the IndexedDB
+// fallback in M4-C). OPFS jobs read or write through a sync access handle;
+// IndexedDB-fallback jobs work in memory within the fallback's 32 MiB limit.
 #[cfg(all(target_arch = "wasm32", feature = "backup"))]
 mod backup;
 mod storage;

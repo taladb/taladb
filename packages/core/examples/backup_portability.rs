@@ -5,6 +5,12 @@
 //! make  <db> <out.tdbk> <src-pass|->                    every feature, raw-key backup
 //! check <in.tdbk> <expect-db> <expect-pass|-> <dest-pass|->
 //!       restore natively into a new file and compare with <expect-db>
+//! digest <db> <pass|->                     SHA-256 of export_snapshot (M4-C)
+//! artifact-digest <in.tdbk> <raw|pass:P>   restore to a temp file, then digest
+//! queries <db> <pass|->                    search results as JSON (M4-C):
+//!       exact, HNSW, BM25, hybrid, and the staged build continued to the end
+//! restore-to <in.tdbk> <dest> <raw|pass:P> [dest-pass] one restore to a fixed path (the
+//!       cross-process same-destination race; prints ok or the refusal)
 //! ```
 //!
 //! The raw key is the browser e2e's (`RAW_KEY`, byte i = (7i + 3) mod 256),
@@ -188,12 +194,166 @@ fn check(input: &Path, expect: &Path, expect_pass: &str, dest_pass: &str) -> R<(
     Ok(())
 }
 
+/// `raw` (the shared raw key) or `pass:<passphrase>`.
+fn with_key<T>(spec: &str, f: impl FnOnce(BackupKey<'_>) -> R<T>) -> R<T> {
+    if let Some(p) = spec.strip_prefix("pass:") {
+        f(BackupKey::Passphrase(p))
+    } else if spec == "raw" {
+        let key = raw_key();
+        f(BackupKey::Raw(&key))
+    } else {
+        Err(format!("unknown key spec {spec}").into())
+    }
+}
+
+fn plaintext_restore() -> SecureRestoreOptions {
+    SecureRestoreOptions {
+        allow_plaintext_destination: true,
+        ..SecureRestoreOptions::default()
+    }
+}
+
+fn artifact_digest(input: &Path, key: &str) -> R<()> {
+    let dir = tempfile::tempdir()?;
+    let dest = dir.path().join("restored.db");
+    let manifest = with_key(key, |k| {
+        Ok(restore_backup_to_path(
+            &mut std::fs::File::open(input)?,
+            k,
+            &dest,
+            &plaintext_restore(),
+        )?)
+    })?;
+    let db = Database::open(&dest)?;
+    println!(
+        "{{\"phase\":\"artifact-digest\",\"snapshot_sha256\":\"{}\",\"producer\":\"{}\",\"source_encrypted\":{},\"user_version\":{}}}",
+        sha(&db)?,
+        manifest.producer,
+        manifest.source_encrypted,
+        db.user_version()?
+    );
+    Ok(())
+}
+
+fn ids<D>(hits: &[D], doc: impl Fn(&D) -> &taladb::Document) -> Vec<String> {
+    hits.iter().map(|h| doc(h).id.to_string()).collect()
+}
+
+fn queries(db_path: &Path, pass: &str) -> R<()> {
+    // A copy: continuing the staged build writes, and the input must stay as it was.
+    let dir = tempfile::tempdir()?;
+    let copy = dir.path().join("q.db");
+    std::fs::copy(db_path, &copy)?;
+    let salt = db_path.with_extension(format!(
+        "{}taladb-salt",
+        db_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!("{e}."))
+            .unwrap_or_default()
+    ));
+    if salt.exists() {
+        std::fs::copy(&salt, copy.with_extension("db.taladb-salt"))?;
+    }
+    let db = open(&copy, pass)?;
+    let q8: Vec<f32> = (0..8).map(|i| ((i as f32) * 0.37).sin()).collect();
+    let q16: Vec<f32> = (0..16).map(|i| ((i as f32) * 0.21).cos()).collect();
+    let docs = db.collection("docs")?;
+    let exact = docs.find_nearest("v", &q8, 10, None)?;
+    let bm25 = docs.search_text("body", "alpha note 42", 10)?;
+    let hybrid = docs.hybrid_search(taladb::fts::HybridQuery::new(
+        "body",
+        "beta note 7",
+        "v",
+        &q8,
+        10,
+    ))?;
+    let graph = db.collection("graph")?.find_nearest("v", &q16, 10, None)?;
+    let staged = db.collection("staged")?;
+    let before = staged.vector_index_status("v")?;
+    let mut continued = serde_json::Value::Null;
+    if let Some(build) = before.build.clone() {
+        let mut last = build;
+        while last.state != "ready"
+            && last.state != "done"
+            && last.state != "finished"
+            && last.processed < last.total
+        {
+            last = staged.step_vector_build("v", &last.id, 64)?;
+        }
+        continued = serde_json::json!({ "state": last.state, "processed": last.processed, "total": last.total });
+    }
+    let staged_hits = staged.find_nearest("v", &q8, 10, None)?;
+    let out = serde_json::json!({
+        "phase": "queries",
+        "counts": {
+            "docs": docs.count(Filter::All)?,
+            "deleted_absent": docs.count(Filter::Gte("n".into(), Value::Int(100)))? == 0,
+            "empty": db.collection("empty")?.count(Filter::All)?,
+            "secret": db.collection("secret")?.count(Filter::All)?,
+            "graph": db.collection("graph")?.count(Filter::All)?,
+            "staged": staged.count(Filter::All)?,
+        },
+        "exact": ids(&exact, |h| &h.document),
+        "bm25": ids(&bm25, |h| &h.document),
+        "hybrid": ids(&hybrid, |h| &h.document),
+        "hnsw": ids(&graph, |h| &h.document),
+        "staged_before": before.build.map(|b| serde_json::json!({ "state": b.state, "processed": b.processed, "total": b.total })),
+        "staged_continued": continued,
+        "staged_hits": ids(&staged_hits, |h| &h.document),
+        "user_version": db.user_version()?,
+    });
+    println!("{out}");
+    Ok(())
+}
+
+fn restore_to(input: &Path, dest: &Path, key: &str, dest_pass: Option<&str>) -> R<()> {
+    let mut options = plaintext_restore();
+    if let Some(p) = dest_pass {
+        options.restore.destination_passphrase = Some(zeroize::Zeroizing::new(p.to_owned()));
+    }
+    let r = with_key(key, |k| {
+        Ok(restore_backup_to_path(
+            &mut std::fs::File::open(input)?,
+            k,
+            dest,
+            &options,
+        ))
+    })?;
+    match r {
+        Ok(m) => println!(
+            "{{\"phase\":\"restore-to\",\"ok\":true,\"producer\":\"{}\"}}",
+            m.producer
+        ),
+        Err(e) => println!(
+            "{{\"phase\":\"restore-to\",\"ok\":false,\"error\":{}}}",
+            serde_json::Value::String(e.to_string())
+        ),
+    }
+    Ok(())
+}
+
 fn main() -> R<()> {
     let a: Vec<String> = std::env::args().collect();
     let arg = |i: usize| a.get(i).map(String::as_str).ok_or("missing argument");
     match arg(1)? {
         "make" => make(Path::new(arg(2)?), Path::new(arg(3)?), arg(4)?),
         "check" => check(Path::new(arg(2)?), Path::new(arg(3)?), arg(4)?, arg(5)?),
+        "digest" => {
+            println!(
+                "{{\"phase\":\"digest\",\"snapshot_sha256\":\"{}\"}}",
+                sha(&open(Path::new(arg(2)?), arg(3)?)?)?
+            );
+            Ok(())
+        }
+        "artifact-digest" => artifact_digest(Path::new(arg(2)?), arg(3)?),
+        "queries" => queries(Path::new(arg(2)?), arg(3)?),
+        "restore-to" => restore_to(
+            Path::new(arg(2)?),
+            Path::new(arg(3)?),
+            arg(4)?,
+            a.get(5).map(String::as_str),
+        ),
         other => Err(format!("unknown phase {other}").into()),
     }
 }

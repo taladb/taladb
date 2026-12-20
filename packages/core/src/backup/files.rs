@@ -1,0 +1,926 @@
+//! Encrypted backup artifacts as files (v0.14.0 M4-B, shared from M4-C).
+//!
+//! The file layer the native bindings share: the C FFI (React Native, Swift,
+//! Kotlin) and the Node.js binding call these functions, so every native
+//! platform writes, publishes, reads and removes artifacts the same way.
+//! Moved here from the FFI's `backup_tools.rs` in M4-C, so that the Node.js
+//! binding gains no second implementation. Only argument parsing, job tables
+//! and result encoding stay in each binding. Two deliberate differences from
+//! the FFI's version: where there is no directory sync (Windows) a backup
+//! reports `directory_synced: false` (it reported `true`), and a source that
+//! is not a regular file is refused before it is opened (a FIFO could block
+//! the open). Owner-only permissions (`0o600`) apply on Unix only; on Windows
+//! files inherit the directory's access rules.
+//!
+//! - A backup writes `<directory>/<backup id>.tdbk.partial`, created
+//!   exclusively and owner-only. Only after the engine reports the final chunk
+//!   written and the file is synced does it get the finished name
+//!   `<backup id>.tdbk`, by [`no_replace::publish`] (a hard link, or a
+//!   no-replace rename on Android). That name is refused, never replaced, if
+//!   it exists. A failed or cancelled backup removes its own partial file, and
+//!   only while that name still holds the file it created.
+//! - A restore creates a new database `restored-<26 base32 chars>` (128
+//!   random bits) in the given directory through
+//!   [`SecureRestoreJob::to_path`]: staging, authentication and validation,
+//!   then no-replace publication. There is no check-then-rename fallback.
+//! - Backup and restore refuse at once, before key derivation or any file,
+//!   where the platform cannot publish ([`no_replace::check_supported`]).
+//! - [`remove_artifact`] deletes only a regular file named `*.tdbk` or
+//!   `*.tdbk.partial` whose content is a TDBK artifact or the beginning of one.
+//!
+//! Paths are the caller's: this module does not resolve relative paths or
+//! decide which directories are allowed. [`check_path`] refuses the
+//! accidents both bindings refuse (a relative path, a `..` component).
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use zeroize::Zeroizing;
+
+use super::container::{BackupKey, MAGIC};
+use super::no_replace;
+use super::secure::{
+    self, BackupManifest, BackupOptions, SecureBackupStep, SecureRestoreJob, SecureRestoreOptions,
+    SecureVerifier, UnverifiedHeader, VerifiedBackup, VerifyOptions,
+};
+use super::{BackupProgress, CancelToken, Restored, StepBudget};
+use crate::Database;
+use crate::error::TalaDbError;
+
+/// Bytes read from an artifact per push.
+const READ_BLOCK: usize = 64 * 1024;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Why a file operation failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum FileError {
+    /// The engine refused or failed (authentication, limits, storage). Keeps
+    /// the engine's error, and so its code.
+    Engine(TalaDbError),
+    /// A file-level refusal or failure. The message is for the caller; it
+    /// never holds key material.
+    File(String),
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Engine(e) => e.fmt(f),
+            Self::File(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for FileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Engine(e) => Some(e),
+            Self::File(_) => None,
+        }
+    }
+}
+
+impl From<TalaDbError> for FileError {
+    fn from(e: TalaDbError) -> Self {
+        Self::Engine(e)
+    }
+}
+
+impl From<String> for FileError {
+    fn from(m: String) -> Self {
+        Self::File(m)
+    }
+}
+
+impl From<&str> for FileError {
+    fn from(m: &str) -> Self {
+        Self::File(m.to_owned())
+    }
+}
+
+fn io_err(what: &str, e: &io::Error) -> FileError {
+    FileError::File(format!("backup {what}: {e}"))
+}
+
+/// The message of a job cancelled by [`FileJob::cancel`].
+pub const CANCELLED_MESSAGE: &str = "backup job was cancelled";
+
+// ---------------------------------------------------------------------------
+// Job state: progress and cancellation
+// ---------------------------------------------------------------------------
+
+/// Which operation a [`FileJob`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Backup,
+    Verify,
+    Restore,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Backup => "backup",
+            Self::Verify => "verify",
+            Self::Restore => "restore",
+        }
+    }
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: bool,
+    token: Option<CancelToken>,
+}
+
+/// One running operation's progress counters and cancellation. A binding
+/// creates one per operation, shares it (in an `Arc`) with whoever reports
+/// progress or cancels, and passes it to the operation. It holds counters and
+/// a cancel token, nothing else.
+pub struct FileJob {
+    stage: Stage,
+    bytes: AtomicU64,
+    /// `u64::MAX` while unknown.
+    total_bytes: AtomicU64,
+    tables_done: AtomicU64,
+    tables_total: AtomicU64,
+    entries_done: AtomicU64,
+    cancel: Mutex<CancelState>,
+}
+
+/// A snapshot of a [`FileJob`]'s counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileJobProgress {
+    pub stage: Stage,
+    /// Artifact bytes written (backup) or read (verify, restore) so far.
+    pub bytes: u64,
+    /// Artifact size, when known (verify, restore).
+    pub total_bytes: Option<u64>,
+    pub tables_done: u64,
+    pub tables_total: u64,
+    pub entries_done: u64,
+    pub cancel_requested: bool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // The guarded value is a flag and an optional token, each updated by a
+    // single assignment: a panic elsewhere cannot leave it half-written, so a
+    // poisoned lock still holds a usable value.
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl FileJob {
+    pub fn new(stage: Stage) -> Self {
+        Self {
+            stage,
+            bytes: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(u64::MAX),
+            tables_done: AtomicU64::new(0),
+            tables_total: AtomicU64::new(0),
+            entries_done: AtomicU64::new(0),
+            cancel: Mutex::new(CancelState::default()),
+        }
+    }
+
+    pub fn stage(&self) -> Stage {
+        self.stage
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        lock(&self.cancel).cancelled
+    }
+
+    /// Request cancellation. The operation stops at its next check; a
+    /// token already attached runs now, on a thread of its own when one can
+    /// be started (it releases a read transaction or restore staging, which
+    /// can close a redb file: a final write and sync), so a cancel from an
+    /// event-loop thread does not wait for that. Idempotent.
+    ///
+    /// Key derivation (PBKDF2 for a passphrase) cannot be interrupted: a
+    /// cancel during it takes effect as soon as it ends, before any snapshot
+    /// is read or any file is written.
+    pub fn cancel(&self) {
+        let token = {
+            let mut state = lock(&self.cancel);
+            state.cancelled = true;
+            state.token.clone()
+        };
+        if let Some(t) = token {
+            let spare = t.clone();
+            if std::thread::Builder::new()
+                .name("taladb-cancel".into())
+                .spawn(move || spare.cancel())
+                .is_err()
+            {
+                t.cancel();
+            }
+        }
+    }
+
+    /// Attach the engine job's token. Under the same lock as `cancel`, so a
+    /// cancel either finds the token or is seen here: none is lost between
+    /// the two. Returns `Err` when a cancel came first (the token has then
+    /// been run).
+    fn attach(&self, token: CancelToken) -> Result<(), FileError> {
+        let cancelled = {
+            let mut state = lock(&self.cancel);
+            if !state.cancelled {
+                state.token = Some(token.clone());
+            }
+            state.cancelled
+        };
+        if cancelled {
+            token.cancel();
+            return Err(CANCELLED_MESSAGE.into());
+        }
+        Ok(())
+    }
+
+    pub fn progress(&self) -> FileJobProgress {
+        let total = self.total_bytes.load(Ordering::Relaxed);
+        FileJobProgress {
+            stage: self.stage,
+            bytes: self.bytes.load(Ordering::Relaxed),
+            total_bytes: (total != u64::MAX).then_some(total),
+            tables_done: self.tables_done.load(Ordering::Relaxed),
+            tables_total: self.tables_total.load(Ordering::Relaxed),
+            entries_done: self.entries_done.load(Ordering::Relaxed),
+            cancel_requested: self.is_cancelled(),
+        }
+    }
+
+    fn store_progress(&self, p: BackupProgress) {
+        self.tables_done.store(p.tables_done, Ordering::Relaxed);
+        self.tables_total.store(p.tables_total, Ordering::Relaxed);
+        self.entries_done.store(p.entries_done, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths and file helpers
+// ---------------------------------------------------------------------------
+
+/// Refuse a relative path or one with a `..` component. The caller is the
+/// application itself (the same process); this refuses accidents, such as a
+/// path resolved against an unknown working directory, not an adversary.
+/// `name` names the argument in the message.
+pub fn check_path(path: &Path, name: &str) -> Result<(), FileError> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{name} must be a nonempty path").into());
+    }
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!("{name} must be an absolute path without '..'").into());
+    }
+    Ok(())
+}
+
+/// Refuse at once, before key derivation, a snapshot or any file, where this
+/// platform cannot publish without risking a replacement (Android below API
+/// 30). Verify and inspect publish nothing and are not restricted.
+fn require_publication(what: &str) -> Result<(), FileError> {
+    no_replace::check_supported()
+        .map_err(|e| FileError::File(format!("{what} refused: {e}; nothing was created")))
+}
+
+fn require_directory(dir: &Path) -> Result<(), FileError> {
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err("backup directory is not a directory".into()),
+        Err(e) => Err(io_err("directory", &e)),
+    }
+}
+
+fn open_source(source: &Path) -> Result<(File, u64), FileError> {
+    // Checked before opening too: opening a FIFO or some devices blocks until
+    // a writer appears, which no cancel could interrupt.
+    if !std::fs::metadata(source)
+        .map_err(|e| io_err("source", &e))?
+        .is_file()
+    {
+        return Err("backup source is not a regular file".into());
+    }
+    let file = File::open(source).map_err(|e| io_err("source", &e))?;
+    let meta = file.metadata().map_err(|e| io_err("source", &e))?;
+    if !meta.is_file() {
+        return Err("backup source is not a regular file".into());
+    }
+    Ok((file, meta.len()))
+}
+
+fn read_some(input: &mut File, buf: &mut [u8]) -> Result<usize, FileError> {
+    loop {
+        match input.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_err("source", &e)),
+        }
+    }
+}
+
+/// Make `dir`'s entries durable. A filesystem that cannot sync a directory
+/// says so; the entry is then as durable as that filesystem makes it.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        match File::open(dir).and_then(|d| d.sync_all()) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidInput
+                        | io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no portable directory sync; report it as not done.
+        let _ = dir;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileId {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn file_id(meta: &std::fs::Metadata) -> FileId {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileId {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // No stable file identity in std elsewhere: every file compares
+        // equal, and the exclusive creation, the name rules and the TDBK
+        // signature check are what remain.
+        let _ = meta;
+        FileId {}
+    }
+}
+
+/// A name this job created, removed on drop unless kept, and only while it
+/// still names the job's own file.
+struct OwnedName {
+    path: PathBuf,
+    id: FileId,
+    keep: bool,
+}
+
+impl OwnedName {
+    fn remove(&self) -> io::Result<()> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(m) if m.file_type().is_file() && file_id(&m) == self.id => {
+                match std::fs::remove_file(&self.path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Drop for OwnedName {
+    fn drop(&mut self) {
+        if !self.keep {
+            // Best effort on a failure path: the caller already has the error
+            // that matters. A leftover `.tdbk.partial` is never returned as
+            // an artifact.
+            let _ = self.remove();
+        }
+    }
+}
+
+fn create_new(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// Counts the artifact bytes the job writes, and stores them for progress.
+struct CountingFile<'a> {
+    file: &'a mut File,
+    job: &'a FileJob,
+    n: u64,
+}
+
+impl Write for CountingFile<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.n = self.n.saturating_add(n as u64);
+        self.job.bytes.store(self.n, Ordering::Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Lowercase hex, for backup ids.
+pub fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len().saturating_mul(2));
+    for b in bytes {
+        s.push(char::from(DIGITS[usize::from(b >> 4)]));
+        s.push(char::from(DIGITS[usize::from(b & 15)]));
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+/// A completed, published backup artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFile {
+    /// `<directory>/<backup id>.tdbk`.
+    pub path: PathBuf,
+    pub name: String,
+    pub directory: PathBuf,
+    pub size: u64,
+    pub backup_id: [u8; 16],
+    pub tables: u32,
+    pub entries: u64,
+    pub payload_bytes: u64,
+    /// Whether the directory entry was synced. `false` only means the name
+    /// may not survive a power loss; the artifact itself was synced.
+    pub directory_synced: bool,
+}
+
+/// Back up `db` (everything committed when the snapshot is taken, after key
+/// derivation) into a new artifact in `directory`.
+///
+/// # Errors
+/// Refused before anything is created where the platform cannot publish or
+/// `directory` is not a directory; an engine error (key, limits, database
+/// closed); an I/O error; [`CANCELLED_MESSAGE`] after [`FileJob::cancel`].
+/// On every error the partial file is removed.
+pub fn backup_to_directory(
+    db: &Database,
+    directory: &Path,
+    key: BackupKey<'_>,
+    options: &BackupOptions,
+    budget: StepBudget,
+    job: &FileJob,
+) -> Result<BackupFile, FileError> {
+    require_publication("backup")?;
+    require_directory(directory)?;
+    // Key derivation (PBKDF2 for a passphrase) runs here, on this thread,
+    // before the snapshot is taken.
+    let mut backup = secure::begin_secure_backup(db, key, options)?;
+    job.attach(backup.cancel_token())?;
+
+    let id = hex(&backup.backup_id());
+    let partial_path = directory.join(format!("{id}.tdbk.partial"));
+    let final_path = directory.join(format!("{id}.tdbk"));
+    let mut file = create_new(&partial_path).map_err(|e| io_err("output", &e))?;
+    let partial = OwnedName {
+        id: file_id(&file.metadata().map_err(|e| io_err("output", &e))?),
+        path: partial_path,
+        keep: false,
+    };
+    // Refuse a location that cannot publish without risking a replacement
+    // now, before the snapshot is read, not after the whole backup.
+    no_replace::probe(&partial.path).map_err(|e| {
+        if no_replace::is_unsupported(&e) {
+            FileError::File(format!(
+                "backup refused: this directory cannot give the finished file its name \
+                 without risking replacing another ({e}); nothing was written"
+            ))
+        } else {
+            io_err("output", &e)
+        }
+    })?;
+
+    let info = {
+        let mut out = CountingFile {
+            file: &mut file,
+            job,
+            n: 0,
+        };
+        loop {
+            if job.is_cancelled() {
+                backup.cancel();
+                return Err(CANCELLED_MESSAGE.into());
+            }
+            match backup.step(&mut out, budget)? {
+                SecureBackupStep::Pending(p) => job.store_progress(p),
+                SecureBackupStep::Finished(info) => break info,
+            }
+        }
+    };
+    // RB-M2-04: published only after `Finished` and a successful sync.
+    file.sync_all().map_err(|e| io_err("output", &e))?;
+    drop(file);
+    // A hard link (the partial name stays as a second name and is removed
+    // below), or on Android a no-replace rename (the partial name is gone).
+    match no_replace::publish(&partial.path, &final_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(format!(
+                "backup artifact {} already exists; nothing was replaced",
+                final_path.display()
+            )
+            .into());
+        }
+        Err(e) => return Err(io_err("publication", &e)),
+    }
+    // From here the artifact is complete under its final name. The partial
+    // name is a second name for the same file; its removal cannot affect it.
+    drop(partial);
+    // The artifact is complete and published; a failed directory sync only
+    // means its name may not survive a power loss. Returned, not an error, so
+    // the caller does not lose track of a valid artifact.
+    let directory_synced = sync_dir(directory).is_ok();
+    job.tables_done
+        .store(u64::from(info.tables), Ordering::Relaxed);
+    job.tables_total
+        .store(u64::from(info.tables), Ordering::Relaxed);
+    job.entries_done.store(info.entries, Ordering::Relaxed);
+    Ok(BackupFile {
+        path: final_path,
+        name: format!("{id}.tdbk"),
+        directory: directory.to_path_buf(),
+        size: info.artifact_bytes,
+        backup_id: info.backup_id,
+        tables: info.tables,
+        entries: info.entries,
+        payload_bytes: info.tdbs_bytes,
+        directory_synced,
+    })
+}
+
+/// Authenticate the artifact at `source` completely and check its structure,
+/// writing nothing.
+///
+/// # Errors
+/// An engine error (wrong key, tampering, truncation, limits), an I/O error,
+/// or [`CANCELLED_MESSAGE`].
+pub fn verify_file(
+    source: &Path,
+    key: BackupKey<'_>,
+    options: &VerifyOptions,
+    job: &FileJob,
+) -> Result<VerifiedBackup, FileError> {
+    let (mut input, total) = open_source(source)?;
+    job.total_bytes.store(total, Ordering::Relaxed);
+    let mut verifier = SecureVerifier::new(key, options)?;
+    job.attach(verifier.cancel_token())?;
+    let mut buf = Zeroizing::new(vec![0u8; READ_BLOCK]);
+    let mut read = 0u64;
+    loop {
+        if job.is_cancelled() {
+            return Err(CANCELLED_MESSAGE.into());
+        }
+        let n = read_some(&mut input, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        verifier.push(buf.get(..n).unwrap_or_default())?;
+        read = read.saturating_add(n as u64);
+        job.bytes.store(read, Ordering::Relaxed);
+    }
+    Ok(verifier.finish()?)
+}
+
+/// `restored-` and 26 lowercase Crockford base32 characters carrying 128
+/// bits from the operating system's CSPRNG: the browser binding's format.
+///
+/// # Errors
+/// When the operating system's random source fails.
+pub fn restored_name() -> Result<String, FileError> {
+    const CROCKFORD: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| FileError::File(format!("restore name: {e}")))?;
+    let v = u128::from_be_bytes(bytes);
+    let mut name = String::with_capacity(35);
+    name.push_str("restored-");
+    for i in (0..26u32).rev() {
+        let digit = (v >> (5 * i)) & 31;
+        // `digit` < 32 by the mask.
+        let c = CROCKFORD
+            .get(usize::try_from(digit).unwrap_or_default())
+            .copied()
+            .unwrap_or(b'0');
+        name.push(char::from(c));
+    }
+    Ok(name)
+}
+
+/// A database restored and published by [`restore_file`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredFile {
+    /// `restored-…`, the new database's file name.
+    pub name: String,
+    pub path: PathBuf,
+    pub manifest: BackupManifest,
+    /// Staging names that could not be removed after publication: second
+    /// names for the published files, safe to delete. Usually empty.
+    pub leftovers: Vec<PathBuf>,
+}
+
+/// Restore the artifact at `source` into a new database in `directory`. The
+/// name is generated (see [`restored_name`]); an existing database or salt
+/// is never replaced.
+///
+/// # Errors
+/// Refused before anything is created where the platform cannot publish;
+/// an engine error (wrong key, tampering, truncation, limits, refused
+/// destination); an I/O error; [`CANCELLED_MESSAGE`]. On every error the
+/// job's own staging files are removed and nothing is published.
+pub fn restore_file(
+    source: &Path,
+    directory: &Path,
+    key: BackupKey<'_>,
+    options: &SecureRestoreOptions,
+    job: &FileJob,
+) -> Result<RestoredFile, FileError> {
+    require_publication("restore")?;
+    require_directory(directory)?;
+    let (mut input, total) = open_source(source)?;
+    job.total_bytes.store(total, Ordering::Relaxed);
+    let name = restored_name()?;
+    let dest = directory.join(&name);
+    // Refuses at once if the name or its salt exists; publication refuses
+    // again, atomically.
+    let mut restore = SecureRestoreJob::to_path(&dest, key, options)?;
+    job.attach(restore.cancel_token())?;
+    let mut buf = Zeroizing::new(vec![0u8; READ_BLOCK]);
+    let mut read = 0u64;
+    loop {
+        if job.is_cancelled() {
+            restore.cancel();
+            return Err(CANCELLED_MESSAGE.into());
+        }
+        let n = read_some(&mut input, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        restore.push(buf.get(..n).unwrap_or_default())?;
+        read = read.saturating_add(n as u64);
+        job.bytes.store(read, Ordering::Relaxed);
+    }
+    let (manifest, restored) = restore.finish()?;
+    let leftovers = match restored {
+        Restored::Published { leftovers } => leftovers,
+        Restored::Database(_) => Vec::new(),
+    };
+    Ok(RestoredFile {
+        name,
+        path: dest,
+        manifest,
+        leftovers,
+    })
+}
+
+/// Read the artifact's outer header only. **Unauthenticated.**
+///
+/// # Errors
+/// An I/O error, or a header the engine does not recognise.
+pub fn inspect_file(source: &Path) -> Result<UnverifiedHeader, FileError> {
+    let (mut input, _) = open_source(source)?;
+    Ok(secure::inspect_backup(&mut input)?)
+}
+
+/// Delete one artifact file: a regular file named `*.tdbk` or `*.tdbk.partial`
+/// whose content is a TDBK artifact or the beginning of one. It must start
+/// with the `TDBK` signature, or be shorter than it and match as far as it
+/// goes (an empty partial file or download). A file with the name but other
+/// content is refused, so an unrelated file that happens to be named `.tdbk`,
+/// a database or a salt cannot be removed through this. A symbolic link is
+/// refused, not followed. The file is checked to be the one that was read
+/// immediately before it is unlinked. Returns `false` if it was already gone.
+///
+/// # Errors
+/// Any other name, kind or content; an I/O error.
+pub fn remove_artifact(path: &Path) -> Result<bool, FileError> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("artifact path has no file name")?;
+    if !(name.ends_with(".tdbk") || name.ends_with(".tdbk.partial")) {
+        return Err("only a backup artifact (*.tdbk or *.tdbk.partial) can be removed".into());
+    }
+    let named = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err("remove", &e)),
+        Ok(m) if !m.file_type().is_file() => {
+            return Err("backup artifact is not a regular file".into());
+        }
+        Ok(m) => file_id(&m),
+    };
+    let mut file = match File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err("remove", &e)),
+        Ok(f) => f,
+    };
+    let opened = file_id(&file.metadata().map_err(|e| io_err("remove", &e))?);
+    if opened != named {
+        return Err(
+            "backup artifact changed while it was being removed; nothing was removed".into(),
+        );
+    }
+    let mut head = [0u8; MAGIC.len()];
+    let mut got = 0;
+    while got < head.len() {
+        match file.read(head.get_mut(got..).unwrap_or_default()) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_err("remove", &e)),
+        }
+    }
+    drop(file);
+    if head.get(..got) != MAGIC.get(..got) {
+        return Err(
+            "not a backup artifact (it does not start with the TDBK signature); nothing was removed"
+                .into(),
+        );
+    }
+    // Still the file that was read: not replaced by another in between.
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() && file_id(&m) == named => {}
+        Ok(_) => {
+            return Err(
+                "backup artifact changed while it was being removed; nothing was removed".into(),
+            );
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_err("remove", &e)),
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io_err("remove", &e)),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::backup::container::Kdf;
+
+    #[test]
+    fn restored_names_match_the_browser_format() {
+        let a = restored_name().unwrap();
+        let b = restored_name().unwrap();
+        assert_ne!(a, b);
+        let suffix = a.strip_prefix("restored-").unwrap();
+        assert_eq!(suffix.len(), 26);
+        assert!(
+            suffix
+                .bytes()
+                .all(|c| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&c))
+        );
+    }
+
+    #[test]
+    fn hex_encodes_lowercase() {
+        assert_eq!(hex(&[0, 1, 0xab, 0xff]), "0001abff");
+    }
+
+    #[test]
+    fn a_cancel_before_attach_is_not_lost() {
+        let job = FileJob::new(Stage::Verify);
+        job.cancel();
+        let key = [7u8; 32];
+        let mut verifier =
+            SecureVerifier::new(BackupKey::Raw(&key), &VerifyOptions::default()).unwrap();
+        assert!(job.attach(verifier.cancel_token()).is_err());
+        // The late token ran: the verifier is cancelled.
+        assert!(verifier.push(b"TDBK").is_err());
+        assert!(job.progress().cancel_requested);
+    }
+
+    #[test]
+    fn paths_must_be_absolute_without_parent_components() {
+        assert!(check_path(Path::new(""), "source").is_err());
+        assert!(check_path(Path::new("relative/x.tdbk"), "source").is_err());
+        let abs = std::env::temp_dir();
+        assert!(check_path(&abs, "directory").is_ok());
+        assert!(check_path(&abs.join("..").join("x"), "directory").is_err());
+    }
+
+    #[test]
+    fn backup_verify_inspect_restore_remove_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("src.redb")).unwrap();
+        let col = db.collection("notes").unwrap();
+        col.insert(vec![("n".into(), crate::Value::Int(1))])
+            .unwrap();
+        let key = [9u8; 32];
+        let job = FileJob::new(Stage::Backup);
+        let out = backup_to_directory(
+            &db,
+            dir.path(),
+            BackupKey::Raw(&key),
+            &BackupOptions::default(),
+            StepBudget::default(),
+            &job,
+        )
+        .unwrap();
+        assert!(out.path.exists());
+        assert!(!dir.path().join(format!("{}.partial", out.name)).exists());
+        assert_eq!(job.progress().bytes, out.size);
+
+        let header = inspect_file(&out.path).unwrap();
+        assert_eq!(header.backup_id, out.backup_id);
+        assert_eq!(header.kdf, Kdf::RawKey);
+
+        let v = verify_file(
+            &out.path,
+            BackupKey::Raw(&key),
+            &VerifyOptions::default(),
+            &FileJob::new(Stage::Verify),
+        )
+        .unwrap();
+        assert_eq!(v.backup_id, out.backup_id);
+        assert!(
+            verify_file(
+                &out.path,
+                BackupKey::Raw(&[1u8; 32]),
+                &VerifyOptions::default(),
+                &FileJob::new(Stage::Verify),
+            )
+            .is_err()
+        );
+
+        let restored = restore_file(
+            &out.path,
+            dir.path(),
+            BackupKey::Raw(&key),
+            &SecureRestoreOptions::default(),
+            &FileJob::new(Stage::Restore),
+        )
+        .unwrap();
+        let back = Database::open(&restored.path).unwrap();
+        assert_eq!(
+            back.collection("notes")
+                .unwrap()
+                .count(crate::Filter::All)
+                .unwrap(),
+            1
+        );
+
+        // Not an artifact by name, or by content: refused.
+        assert!(remove_artifact(&restored.path).is_err());
+        let fake = dir.path().join("fake.tdbk");
+        std::fs::write(&fake, b"not a backup").unwrap();
+        assert!(remove_artifact(&fake).is_err());
+        assert!(fake.exists());
+        assert!(remove_artifact(&out.path).unwrap());
+        assert!(!remove_artifact(&out.path).unwrap());
+    }
+
+    #[test]
+    fn a_cancelled_backup_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("src.redb")).unwrap();
+        let col = db.collection("c").unwrap();
+        for i in 0..200 {
+            col.insert(vec![("i".into(), crate::Value::Int(i))])
+                .unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let job = FileJob::new(Stage::Backup);
+        job.cancel();
+        let e = backup_to_directory(
+            &db,
+            out.path(),
+            BackupKey::Raw(&[3u8; 32]),
+            &BackupOptions::default(),
+            StepBudget::default(),
+            &job,
+        )
+        .unwrap_err();
+        assert_eq!(e.to_string(), CANCELLED_MESSAGE);
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+}

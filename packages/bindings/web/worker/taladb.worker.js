@@ -58,6 +58,10 @@ const pending = new Map();
 const MAX_PENDING = 128;
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+// IndexedDB fallback backups (M4-C): the artifact of a snapshot within the
+// 32 MiB limit, plus room for the container's per-chunk tags, header,
+// manifest and trailer (about 0.03 %).
+const MAX_IDB_ARTIFACT_BYTES = MAX_SNAPSHOT_BYTES + 1024 * 1024;
 const mutations = new Set(['insert', 'insertMany', 'updateOne', 'updateMany', 'deleteOne', 'deleteMany',
   'createIndex', 'dropIndex', 'createCompoundIndex', 'dropCompoundIndex', 'createFtsIndex', 'dropFtsIndex',
   'createVectorIndex', 'dropVectorIndex', 'upgradeVectorIndex', 'setUserVersion']);
@@ -483,7 +487,8 @@ function unsupported(what) {
 // --- Backup (owner) --------------------------------------------------------
 
 async function beginBackup(args) {
-  if (backend !== 'opfs' || !syncHandle) throw unsupported('backup of this database (the IndexedDB fallback has no backup in this release)');
+  if (backend === 'indexeddb') return beginMemoryBackup(args);
+  if (backend !== 'opfs' || !syncHandle) throw unsupported('backup of this database');
   if (typeof db.beginBackup !== 'function') throw unsupported('backup');
   if (backupJobs.size >= MAX_JOBS) throw new Error(`TalaDB runs at most ${MAX_JOBS} backups at once per database`);
   const root = await navigator.storage.getDirectory();
@@ -512,6 +517,25 @@ async function beginBackup(args) {
   return { jobId, backupId: job.backupId() };
 }
 
+// IndexedDB fallback (M4-C): the database is in memory, so the backup is
+// too. Each step's artifact bytes go back with the step's reply and the
+// caller assembles them; this worker keeps at most one step's output. The
+// artifact is capped at MAX_IDB_ARTIFACT_BYTES, the fallback's own limit.
+async function beginMemoryBackup(args) {
+  if (typeof db.beginBackupToMemory !== 'function') throw unsupported('backup of an IndexedDB-fallback database (this build has none)');
+  if (backupJobs.size >= MAX_JOBS) throw new Error(`TalaDB runs at most ${MAX_JOBS} backups at once per database`);
+  let job;
+  try {
+    job = db.beginBackupToMemory(args.passphrase ?? null, args.rawKey ?? null, args.iterations ?? null, MAX_IDB_ARTIFACT_BYTES);
+  } finally {
+    wipe(args.rawKey);
+  }
+  const jobId = randomToken();
+  backupJobs.set(jobId, { job, memory: true, name: `${randomToken()}.tdbk`, epoch, touched: Date.now() });
+  backupSweep ??= setInterval(sweepBackups, 5_000);
+  return { jobId, backupId: job.backupId() };
+}
+
 function liveBackup(jobId) {
   const j = backupJobs.get(jobId);
   // A job belongs to the owner that began it, at that epoch. After a takeover
@@ -529,6 +553,15 @@ async function stepBackup(args) {
   } catch (e) {
     await discardBackup(args.jobId);
     throw e;
+  }
+  if (j.memory) {
+    // Pending or finished, the bytes this step wrote go with its reply.
+    const chunk = j.job.takeOutput();
+    if (r.state !== 'finished') return { ...r, chunk };
+    backupJobs.delete(args.jobId);
+    j.job.free();
+    stopSweepIfIdle();
+    return { ...r, chunk, name: j.name, memory: true };
   }
   if (r.state !== 'finished') return r;
   // Finished: the core wrote the final chunk and flushed the handle (RB-M2-04).
@@ -553,8 +586,11 @@ async function discardBackup(jobId) {
   if (!j) return false;
   backupJobs.delete(jobId);
   try { j.job.cancel(); j.job.free(); } catch {}
-  try { j.handle.close(); } catch {}
-  await j.dir.removeEntry(j.partial).catch(() => {});
+  // An in-memory (IndexedDB fallback) job has no file to close or remove.
+  if (!j.memory) {
+    try { j.handle.close(); } catch {}
+    await j.dir.removeEntry(j.partial).catch(() => {});
+  }
   stopSweepIfIdle();
   return true;
 }
@@ -645,10 +681,102 @@ async function writeNewFile(dir, name, bytes) {
   return fh;
 }
 
+// Whether this context can open OPFS databases: the condition under which
+// openOwner() uses OPFS instead of the IndexedDB fallback, so a restore
+// lands where openDB() will look for it.
+function opfsSyncAvailable() {
+  return typeof navigator.storage?.getDirectory === 'function'
+    && typeof FileSystemFileHandle !== 'undefined'
+    && typeof FileSystemFileHandle.prototype.createSyncAccessHandle === 'function';
+}
+
+// Add a restored snapshot under a new key. `add`, unlike `put`, refuses a key
+// that exists, inside the transaction: an existing database is never
+// replaced. Committed with strict durability where the browser supports it.
+async function idbAddSnapshot(name, bytes) {
+  const idb = await idbOpen();
+  try {
+    await new Promise((resolve, reject) => {
+      let tx;
+      try { tx = idb.transaction('snapshots', 'readwrite', { durability: 'strict' }); }
+      catch { tx = idb.transaction('snapshots', 'readwrite'); }
+      const req = tx.objectStore('snapshots').add(bytes, name);
+      // The request error aborts the transaction; report it from onabort.
+      req.onerror = (e) => { e.preventDefault?.(); tx.abort(); };
+      tx.oncomplete = resolve;
+      tx.onerror = tx.onabort = () => {
+        const error = req.error ?? tx.error;
+        reject(error?.name === 'ConstraintError'
+          ? new Error('TalaDB restore refused: the generated database name already exists; nothing was replaced')
+          : new Error(`TalaDB restore could not be stored in IndexedDB; nothing was published: ${error?.name ?? ''} ${error?.message ?? 'transaction aborted'}`));
+      };
+    });
+  } finally { idb.close(); }
+}
+
+// Restore for a browser without OPFS sync access handles (M4-C): into a fresh
+// in-memory database, then, once authenticated, validated and migrated, its
+// snapshot is added to IndexedDB under a new generated name in one
+// transaction. Nothing is visible before that transaction commits, so a tab
+// that closes or crashes first leaves nothing. Limited like the fallback
+// itself: 32 MiB of payload, and no encryption at rest.
+async function idbRestoreBegin(args) {
+  if (!self.indexedDB) throw unsupported('restore (this browser has neither OPFS nor IndexedDB)');
+  const wasm = await loadWasm();
+  if (typeof wasm.RestoreJob?.inMemory !== 'function') throw unsupported('restore into the IndexedDB fallback (this build has none)');
+  if (tools.size >= MAX_JOBS) throw new Error('Too many TalaDB backup tool jobs in this worker');
+  if (args.destinationPassphrase !== undefined && args.destinationPassphrase !== null) {
+    wipe(args.rawKey);
+    throw new Error('TalaDB restore refused: this browser has no OPFS, and the IndexedDB fallback cannot encrypt a database at rest, so an encrypted destination (destination.passphrase) is not available here. Nothing was written.');
+  }
+  if (typeof args.sizeHint === 'number' && args.sizeHint > MAX_IDB_ARTIFACT_BYTES) {
+    wipe(args.rawKey);
+    throw new Error(`TalaDB restore refused: this browser has no OPFS, and the IndexedDB fallback restores backups of at most ${MAX_IDB_ARTIFACT_BYTES} bytes (this one has ${args.sizeHint}). Nothing was written.`);
+  }
+  const name = `restored-${randomToken()}`;
+  // The cooperative lock every worker takes before opening this name, where
+  // the browser has Web Locks; `add` refuses an existing key regardless.
+  const release = navigator.locks?.request ? await holdLock(`taladb:taladb_${name}.redb`) : () => {};
+  if (!release) { wipe(args.rawKey); throw new Error('TalaDB restore refused: the generated database name is in use; nothing was written'); }
+  let job = null;
+  try {
+    const maxBytes = Math.min(args.maxBytes ?? MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_BYTES);
+    job = wasm.RestoreJob.inMemory(args.passphrase ?? null, args.rawKey ?? null, args.allowPlaintextDestination === true,
+      args.maxIterations ?? null, maxBytes);
+  } catch (e) {
+    release();
+    throw e;
+  } finally {
+    wipe(args.rawKey);
+  }
+  const jobId = randomToken();
+  const t = {
+    job, touched: Date.now(),
+    async dispose() {
+      tools.delete(jobId);
+      try { job?.cancel(); job?.free(); } catch {}
+      job = null;
+      release();
+    },
+    async publish() {
+      // Authenticate the final chunk and trailer, validate, migrate; the
+      // restored database comes back as the fallback's snapshot form.
+      const bytes = job.finishToSnapshot(MAX_SNAPSHOT_BYTES);
+      const result = JSON.parse(job.manifest());
+      job.free(); job = null;
+      await idbAddSnapshot(name, bytes);
+      return { name, destinationEncrypted: false, storage: 'indexeddb', ...result, diagnostics: diagnostics() };
+    },
+  };
+  tools.set(jobId, t);
+  return { jobId };
+}
+
 // Restore lifecycle: V014_M4A_RESTORE_SAFETY_REPORT.md §1.2. A new, generated
 // database name only; never an existing or caller-chosen one.
 async function restoreBegin(args) {
-  if (!navigator.storage?.getDirectory || !navigator.locks?.request) throw unsupported('restore');
+  if (!opfsSyncAvailable()) return idbRestoreBegin(args);
+  if (!navigator.locks?.request) throw unsupported('restore');
   const wasm = await loadWasm();
   if (!wasm.RestoreJob) throw unsupported('restore');
   if (tools.size >= MAX_JOBS) throw new Error('Too many TalaDB backup tool jobs in this worker');
@@ -740,7 +868,7 @@ async function restoreBegin(args) {
         await stagingRoot.removeEntry(token, { recursive: true }).catch(() => {});
         jobDir = null;
         // 8. Only now is the identity returned.
-        return { name, destinationEncrypted: saltHandle !== null, ...result, diagnostics: diagnostics() };
+        return { name, destinationEncrypted: saltHandle !== null, storage: 'opfs', ...result, diagnostics: diagnostics() };
       },
     };
     tools.set(jobId, t);

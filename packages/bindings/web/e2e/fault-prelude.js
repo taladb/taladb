@@ -2,6 +2,9 @@
 // worker by server.mjs, only for test URLs. Each fault targets files by the
 // names the backup and restore code gives them, so database I/O is untouched.
 const __FAULT = __FAULT__;
+// M4-C: no OPFS sync access handles (removed at the end of this block, after
+// the wrappers below are installed), so the worker uses the IndexedDB fallback.
+const __NO_OPFS = __NO_OPFS__;
 {
   const names = new WeakMap();
   const create = FileSystemFileHandle.prototype.createSyncAccessHandle;
@@ -85,4 +88,31 @@ const __FAULT = __FAULT__;
       return post(data, ...rest);
     };
   }
+
+  // --- IndexedDB fallback restore (M4-C) ---------------------------------
+  // `idbAddSnapshot` is the worker's publication step (a function
+  // declaration, so its binding can be replaced here). `pause-before-idb-add`
+  // reports and never publishes; `signal-idb-add` reports, publishes, and
+  // reports again, so the runner can kill the browser around the commit.
+  // `idb-add-abort` aborts the publishing transaction (a quota failure or an
+  // eviction looks the same to the worker: an aborted transaction).
+  if (__FAULT === 'pause-before-idb-add' || __FAULT === 'signal-idb-add') {
+    const real = idbAddSnapshot;
+    idbAddSnapshot = async (name, bytes) => {
+      if (__FAULT === 'pause-before-idb-add') { await __probe({ point: 'before-idb-add', name, size: bytes.byteLength }); return __hang(); }
+      await __probe({ point: 'idb-add-start', name, size: bytes.byteLength });
+      const t0 = performance.now();
+      await real(name, bytes);
+      __probe({ point: 'idb-add-end', name, ms: performance.now() - t0 });
+    };
+  }
+  if (__FAULT === 'idb-add-abort') {
+    const add = IDBObjectStore.prototype.add;
+    IDBObjectStore.prototype.add = function (value, key) {
+      const req = add.call(this, value, key);
+      if (typeof key === 'string' && key.startsWith('restored-')) this.transaction.abort();
+      return req;
+    };
+  }
+  if (__NO_OPFS) delete FileSystemFileHandle.prototype.createSyncAccessHandle;
 }

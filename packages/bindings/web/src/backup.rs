@@ -21,6 +21,14 @@
 //! - Restore writes into a fresh, empty staging file in a private OPFS
 //!   directory. The worker publishes it (see `taladb.worker.js`); nothing
 //!   here names or moves a database.
+//! - The IndexedDB fallback (M4-C), whose databases are in memory and
+//!   persisted as one whole `TDBS` snapshot of at most 32 MiB: a backup
+//!   writes into a bounded in-memory buffer that the worker drains after
+//!   every step ([`BackupJob::take_output`]); a restore loads into a fresh
+//!   in-memory database and hands back its snapshot
+//!   ([`RestoreJob::finish_to_snapshot`]), which the worker stores under a
+//!   new name with a no-overwrite IndexedDB `add`. The same core jobs run;
+//!   only the sink and the destination differ.
 
 use std::io::Write;
 
@@ -156,6 +164,70 @@ impl Write for HandleWriter {
     }
 }
 
+/// A bounded in-memory sink for the IndexedDB fallback. The worker drains it
+/// after every step, so it holds about one step of output at a time; the
+/// whole artifact is capped at `max` bytes.
+struct MemoryWriter {
+    buf: Vec<u8>,
+    total: u64,
+    max: u64,
+}
+
+impl Write for MemoryWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let total = self
+            .total
+            .checked_add(buf.len() as u64)
+            .filter(|&t| t <= self.max)
+            .ok_or_else(|| {
+                std::io::Error::other(format!(
+                    "backup exceeds the IndexedDB fallback's limit of {} bytes; use a browser with OPFS for larger databases",
+                    self.max
+                ))
+            })?;
+        self.buf.extend_from_slice(buf);
+        self.total = total;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Where a backup's artifact bytes go.
+enum Sink {
+    /// An OPFS file of its own.
+    Handle(HandleWriter),
+    /// Memory, drained by the worker after every step (IndexedDB fallback).
+    Memory(MemoryWriter),
+}
+
+impl Sink {
+    fn written(&self) -> u64 {
+        match self {
+            Self::Handle(h) => h.offset,
+            Self::Memory(m) => m.total,
+        }
+    }
+}
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Handle(h) => h.write(buf),
+            Self::Memory(m) => m.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Handle(h) => h.flush(),
+            Self::Memory(m) => m.flush(),
+        }
+    }
+}
+
 fn budget(max_bytes: u32) -> StepBudget {
     StepBudget {
         // At least one record per step; zero means the core default.
@@ -172,11 +244,12 @@ fn budget(max_bytes: u32) -> StepBudget {
 // Backup
 // ---------------------------------------------------------------------------
 
-/// An encrypted backup in progress, writing into one OPFS file.
+/// An encrypted backup in progress, writing into one OPFS file, or (the
+/// IndexedDB fallback) into memory that the worker drains every step.
 #[wasm_bindgen]
 pub struct BackupJob {
     job: Option<SecureBackupJob>,
-    out: HandleWriter,
+    out: Sink,
 }
 
 pub(crate) fn begin_backup(
@@ -205,10 +278,44 @@ pub(crate) fn begin_backup(
     drop(key);
     Ok(BackupJob {
         job: Some(job),
-        out: HandleWriter {
+        out: Sink::Handle(HandleWriter {
             opfs: OpfsBackend::from_handle(out),
             offset: 0,
-        },
+        }),
+    })
+}
+
+/// A backup of an IndexedDB-fallback (in-memory) database into memory. The
+/// artifact is capped at `max_artifact_bytes`; past it the step fails and the
+/// job ends.
+pub(crate) fn begin_backup_to_memory(
+    db: &Database,
+    passphrase: Option<String>,
+    raw_key: Option<Vec<u8>>,
+    iterations: Option<u32>,
+    max_artifact_bytes: f64,
+) -> Result<BackupJob, JsValue> {
+    if !(max_artifact_bytes.is_finite() && max_artifact_bytes >= 1.0) {
+        return Err(JsValue::from_str(
+            "maxArtifactBytes must be a positive number",
+        ));
+    }
+    let key = OwnedKey::new(passphrase, raw_key)?;
+    let options = BackupOptions {
+        iterations: iterations.unwrap_or(BackupOptions::default().iterations),
+    };
+    let job = taladb_core::backup::secure::begin_secure_backup(db, key.as_key(), &options)
+        .map_err(js_err)?;
+    drop(key);
+    Ok(BackupJob {
+        job: Some(job),
+        out: Sink::Memory(MemoryWriter {
+            buf: Vec::new(),
+            // Finite and at least 1 by the check above; saturates at u64::MAX.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            max: max_artifact_bytes as u64,
+            total: 0,
+        }),
     })
 }
 
@@ -236,7 +343,7 @@ impl BackupJob {
             Ok(SecureBackupStep::Pending(p)) => Ok(json!({
                 "state": "pending",
                 "progress": progress_json(p),
-                "artifactBytes": self.out.offset,
+                "artifactBytes": self.out.written(),
                 "holdsTransaction": job.holds_transaction(),
             })
             .to_string()),
@@ -256,6 +363,17 @@ impl BackupJob {
                 self.job = None;
                 Err(js_err(e))
             }
+        }
+    }
+
+    /// The artifact bytes written since the last call, for an in-memory
+    /// backup (IndexedDB fallback); empty for an OPFS one. Call after every
+    /// step, the finishing one included, and keep the pieces in order.
+    #[wasm_bindgen(js_name = takeOutput)]
+    pub fn take_output(&mut self) -> Vec<u8> {
+        match &mut self.out {
+            Sink::Memory(m) => std::mem::take(&mut m.buf),
+            Sink::Handle(_) => Vec::new(),
         }
     }
 
@@ -394,6 +512,8 @@ pub fn inspect_backup_header(header: &[u8]) -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub struct RestoreJob {
     job: Option<SecureRestoreJob>,
+    /// An in-memory restore's manifest, once finished.
+    manifest: Option<String>,
 }
 
 #[wasm_bindgen]
@@ -446,7 +566,65 @@ impl RestoreJob {
         .map_err(js_err)?;
         let job = SecureRestoreJob::into_fresh_backend(Box::new(raw), salt, key.as_key(), &options)
             .map_err(js_err)?;
-        Ok(Self { job: Some(job) })
+        Ok(Self {
+            job: Some(job),
+            manifest: None,
+        })
+    }
+
+    /// A restore into a fresh in-memory database, for the IndexedDB fallback.
+    /// There is no encrypted destination: the fallback cannot encrypt at
+    /// rest, so an encrypted source restores only with
+    /// `allow_plaintext_destination`. `max_bytes` lowers the payload ceiling;
+    /// the worker passes the fallback's 32 MiB snapshot limit.
+    #[wasm_bindgen(js_name = inMemory)]
+    pub fn in_memory(
+        passphrase: Option<String>,
+        raw_key: Option<Vec<u8>>,
+        allow_plaintext_destination: bool,
+        max_iterations: Option<u32>,
+        max_bytes: Option<f64>,
+    ) -> Result<Self, JsValue> {
+        let key = OwnedKey::new(passphrase, raw_key)?;
+        let mut options = SecureRestoreOptions {
+            kdf: kdf_limits(max_iterations),
+            allow_plaintext_destination,
+            ..SecureRestoreOptions::default()
+        };
+        options.restore.limits = tdbs_limits(max_bytes)?;
+        let raw = RedbBackend::open_in_memory().map_err(js_err)?;
+        let job = SecureRestoreJob::into_fresh_backend(Box::new(raw), None, key.as_key(), &options)
+            .map_err(js_err)?;
+        Ok(Self {
+            job: Some(job),
+            manifest: None,
+        })
+    }
+
+    /// End of the artifact for an in-memory restore: authenticate the final
+    /// chunk and the trailer, validate and migrate (as [`finish`](Self::finish)
+    /// does), then return the restored database as one `TDBS` snapshot of at
+    /// most `max_bytes`, the IndexedDB fallback's persisted form. The manifest
+    /// is then available from [`manifest`](Self::manifest).
+    #[wasm_bindgen(js_name = finishToSnapshot)]
+    pub fn finish_to_snapshot(&mut self, max_bytes: u32) -> Result<Vec<u8>, JsValue> {
+        let job = self
+            .job
+            .take()
+            .ok_or_else(|| JsValue::from_str("restore job has already ended"))?;
+        let (manifest, restored) = job.finish().map_err(js_err)?;
+        let Restored::Database(db) = restored;
+        let snapshot = db
+            .export_snapshot_with_limit(max_bytes as usize)
+            .map_err(js_err)?;
+        drop(db);
+        self.manifest = Some(json!({ "manifest": manifest_json(&manifest) }).to_string());
+        Ok(snapshot)
+    }
+
+    /// The finished in-memory restore's manifest JSON (as `finish` returns).
+    pub fn manifest(&self) -> Option<String> {
+        self.manifest.clone()
     }
 
     /// Feed the next bytes of the artifact (any split). Returns the artifact

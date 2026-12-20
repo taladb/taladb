@@ -1,15 +1,17 @@
 ---
 title: Encrypted backup and restore (provisional)
-description: Back up a TalaDB database in a browser or a React Native app to an encrypted file, verify it, and restore it into a new database.
+description: Back up a TalaDB database in a browser, a React Native app or Node.js to an encrypted file, verify it, and restore it into a new database.
 ---
 
 # Encrypted backup and restore (provisional)
 
 ::: warning Provisional, not yet released
-Backup and restore are part of the v0.14.0 work and are not in a published release. Names and signatures may change before v0.14.0. They work in **browsers with OPFS** and in **React Native** (iOS and Android; see [React Native](#react-native)). Node.js rejects the calls with a clear error and does nothing.
+Backup and restore are part of the v0.14.0 work and are not in a published release. Names and signatures may change before v0.14.0. They work in **browsers with OPFS**, in **browsers without OPFS** within the IndexedDB fallback's 32 MiB limit (see [Browsers without OPFS](#browsers-without-opfs-indexeddb-fallback)), in **React Native** (iOS and Android; see [React Native](#react-native)) and in **Node.js** (see [Node.js](#node-js)).
 :::
 
 TalaDB backs up a database into one encrypted, authenticated file (`.tdbk`): documents with their exact ids, every index, full-text statistics, the original vector embeddings and HNSW graphs (built or in the middle of a build). A restore reproduces all of it. Nothing is re-embedded or rebuilt.
+
+The format is the same everywhere. A backup made in a browser restores in Node.js or on a phone, and the other way round. This was tested between Node.js, the Rust engine, Chrome, Chromium, Firefox and WebKit (OPFS and the IndexedDB fallback), the iOS simulator and the Android emulator. The restored database matched the original byte for byte in its stored content, and searches gave the same results. Backups made by Node.js were not restored on the simulator or emulator. Node.js writes them with the same engine code as the Rust backups that were.
 
 What a backup is not:
 
@@ -154,7 +156,7 @@ await TalaDBModule.initialize(restored.name, JSON.stringify({ passphrase: dbPass
 - **Where files live.** Backups are written to `.taladb-backups/` next to your databases: iOS `Application Support/.taladb-backups` (excluded from iCloud and device backup, protected until first unlock), Android `noBackupFilesDir/.taladb-backups` (app-internal storage). `directory` chooses another app-private directory. Shared storage and document-provider URIs are not supported: copy a file into app storage first.
 - **A native path is not a fetch body.** `artifact.path` is a file path. React Native's `fetch` cannot stream a file, and reading it into JavaScript would hold it all in memory. Upload with a native file upload instead.
 - **Off the UI and JavaScript threads.** Key derivation, encryption, file I/O and the restore run on a native job thread. The JavaScript thread only polls progress.
-- **The database stays usable** during a backup, which contains what was committed when it started. Closing the database (or reloading the app) ends a running backup; its partial file is removed.
+- **The database stays usable** during a backup, which contains what was committed when it started. Closing the database (or reloading the app) ends a running backup at its next step after the close; its partial file is removed. A backup that finishes while the close is still running completes normally.
 - **Restore creates a new database** named `restored-` plus 26 random characters, in the database directory, through a staging file that receives its final name in one step the operating system refuses if the name exists: a hard link on iOS, and on Android (which forbids apps to create hard links) `renameat2` with `RENAME_NOREPLACE`. Nothing is ever replaced.
 - **Device backup.** On iOS a restored database and its salt are excluded from iCloud and device backup from the moment their staging files are created, before any data is written, like every database `initialize` opens. If the exclusion cannot be set, the restore fails and removes its staging files. On Android, databases live in `noBackupFilesDir`, which is never backed up.
 - **Android 11 (API 30) or later** is required for backup and restore: older releases do not let apps use that no-replace rename safely, so TalaDB refuses there, before deriving a key or creating any file, rather than risk replacing a file. Verify and inspect work on every supported release, and the rest of TalaDB still supports API 24.
@@ -166,6 +168,86 @@ await TalaDBModule.initialize(restored.name, JSON.stringify({ passphrase: dbPass
 ### Cloud storage on React Native
 
 `taladb/backup` defines the `BackupTransport` contract; its reference presigned transport streams `Blob`s and web streams, which React Native's networking cannot do for files. On React Native, implement the contract with a native file upload in your app: a short module that uploads a file to a presigned URL with `If-None-Match: *` (NSURLSession `uploadTask(fromFile:)` on iOS, OkHttp `File.asRequestBody()` on Android) and downloads to a file, refusing redirects. Map a 412 to `already-exists`, and a connection that fails after the request was sent to `outcome-unknown`: the object may or may not be stored. TalaDB adds no networking dependency; never import `taladb/backup/node` in a React Native app.
+
+## Node.js
+
+On Node.js the same functions work on **files**. The native engine (`@taladb/node`) reads and writes every byte on a thread of its own per job, never on the event loop, and never in the libuv thread pool. That covers key derivation, encryption, reading the database, verification, restore and publication. Only paths, options and small results cross into JavaScript. Nothing is loaded into a `Buffer`, and nothing is base64-encoded.
+
+```ts
+import { openDB, restoreBackup, verifyBackup, inspectBackup, removeBackupFile } from 'taladb'
+
+const db = await openDB('./data/notes.db')
+
+// A backup is a file in a directory you choose (it must exist).
+const ac = new AbortController()
+const artifact = await db.backup({
+  passphrase,
+  directory: './backups',
+  onProgress: (p) => console.log(p.bytes),
+  signal: ac.signal,                 // ac.abort() cancels the backup
+})
+// artifact.kind === 'native-file'; artifact.path, artifact.size, artifact.backupId
+
+await inspectBackup(artifact)                   // the header only, NOT authenticated
+await verifyBackup(artifact, { passphrase })    // authenticates every byte, writes nothing
+
+// Restore into a new database in ./restores (also an existing directory).
+const restored = await restoreBackup(
+  { path: './backups/downloaded.tdbk' },
+  { passphrase, directory: './restores', destination: { passphrase: dbPassphrase } },
+)
+const copy = await openDB(restored.path, { passphrase: dbPassphrase })
+
+await removeBackupFile(artifact)   // only a TDBK file (or the start of one) is ever removed
+```
+
+- **Paths.** `directory` is required for `backup()` and `restoreBackup()`. A relative path is resolved against `process.cwd()` when the call starts, and a path containing `..` is refused. A source is `{ path }`: an artifact, or a file you downloaded. Blobs and streams are browser-only, so write a download to a file first.
+- **Files.** A backup is written as `<backup id>.tdbk.partial`, created exclusively (owner-only permissions on Linux and macOS; on Windows the file inherits the directory's access rules). Once the last chunk is written and synced, it gets its final name `<backup id>.tdbk`, which is refused if that name exists. A restore creates `restored-` plus 26 random characters through a staging file, and publishes it the same way. Neither ever replaces an existing file.
+- **Filesystems.** Publication uses a hard link. A filesystem without hard links (some network and FUSE mounts, FAT and exFAT) refuses the backup or restore before any data is read: TalaDB never falls back to a rename that could replace a file. `artifact.directorySynced` is `false` when the directory entry could not be synced, which is always the case on Windows. The artifact itself is synced either way.
+- **Progress and cancellation.** `onProgress` is polled every 100 ms. Aborting the `signal` stops the job at its next step (1 MiB of payload by default) and removes what it created. Key derivation (PBKDF2, about 0.3–1 s) cannot be interrupted: a cancel during it takes effect as soon as it ends, before any file exists.
+- **The database stays usable** during a backup, which contains what was committed when its snapshot was taken (right after key derivation). Closing the database ends a running backup at its first step after `close()` returns and removes its partial file. A backup that finishes while `close()` is still flushing the database completes normally.
+- **Concurrency.** At most 16 backup, verify and restore jobs run at once in a process. The 17th call fails at once, instead of being queued.
+- **Worker threads and exit.** Jobs work in worker threads too. If a worker ends while its jobs run, they are cancelled and remove what they created. If the process exits (`process.exit()`, a signal, a crash) while a job runs, the job simply stops: a `*.tdbk.partial` or restore staging file can remain (see [Recovery](#recovery)). Otherwise a running job keeps the process alive until it ends, like a pending `fs` call.
+- **Encrypted databases.** Backing up an encrypted database works as usual. A restore of its backup refuses an unencrypted destination unless you pass `allowPlaintextDestination: true`. `destination.passphrase` encrypts the new database under a fresh salt (`<name>.taladb-salt`, next to it). The database file and its salt are published one after the other, not as one atomic step: see [Recovery](#recovery).
+
+### Cloud storage on Node.js
+
+Upload the artifact file with `fs.openAsBlob` (Node.js 20 or later) and `createNodeHttpFetch` from `taladb/backup/node`. Node.js's built-in `fetch` keeps an uploaded body in memory until the connection closes. Download into a **new** file, and remove that file if the download fails:
+
+```ts
+import { createWriteStream, openAsBlob } from 'node:fs'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { createPresignedHttpTransport } from 'taladb/backup'
+import { createNodeHttpFetch } from 'taladb/backup/node'
+
+const transport = createPresignedHttpTransport({ /* your URL callbacks */ fetch: createNodeHttpFetch() })
+await transport.upload(key, await openAsBlob(artifact.path))
+
+const { body } = await transport.download(key, { expectedSize })
+const path = './restores/incoming.tdbk'
+try {
+  // 'wx': never overwrite an existing file.
+  await pipeline(Readable.fromWeb(body), createWriteStream(path, { flags: 'wx', mode: 0o600 }))
+} catch (e) {
+  await removeBackupFile({ path }).catch(() => {})   // removes only TDBK content
+  throw e
+}
+await verifyBackup({ path }, { passphrase })
+```
+
+Neither direction holds the artifact in memory: both stream from and to the file. A connection that drops, or a body shorter or longer than its declared size, fails the download. Verification is what proves the file is a complete backup made with your key. Only a local HTTP server and MinIO have been tested; real cloud providers and HTTPS endpoints have not.
+
+## Browsers without OPFS (IndexedDB fallback)
+
+A browser without OPFS sync access handles keeps each TalaDB database in memory, and stores it in IndexedDB as one snapshot of at most 32 MiB. Examples are cross-origin iframes, some private-browsing modes and older browsers. Backup and restore work there too, within the same limit:
+
+- `db.backup()` returns an artifact with `kind: 'memory'`. Its `file` holds the backup in memory (at most about 33 MiB) and is never stored by TalaDB. Upload it or download it right away. `remove()` only lets it be garbage-collected once you also drop `file`.
+- `restoreBackup()` restores into IndexedDB whenever this browser would open databases there, and returns `storage: 'indexeddb'`. `openDB(restored.name)` in the same browser finds the database either way. The new database becomes visible in one IndexedDB transaction, after the backup was authenticated, validated and migrated. If the tab closes or the browser is killed before that commit, nothing is published. The transaction refuses a name that exists, so nothing is replaced.
+- **Refused here:** a backup or restore over the limit (a `Blob` or `File` larger than 33 MiB is refused before any key derivation; a stream is refused as soon as its content passes the limit), and an encrypted destination (`destination.passphrase`): the fallback cannot encrypt a database at rest. An encrypted source restores only with `allowPlaintextDestination: true`.
+- **Memory and time.** The whole database is in memory already. A backup also holds the artifact. A restore holds the restored database and its snapshot until IndexedDB has stored it: expect roughly two to three times the database size at the peak. For a database near the limit (a 31 MB snapshot), backup took 0.7–0.9 s and restore 1.0–1.5 s in desktop Chrome, Firefox and WebKit. Peak memory inside the worker was not measured. Do not use the fallback for large databases.
+- **Snapshot versus durability.** A backup holds what was committed in memory when its snapshot was taken. With `durability: { flush_every_write: false }`, that can include writes not yet persisted to IndexedDB.
+- **Several tabs.** A tab that does not own the database backs up through the tab that does; each step's bytes reach it through a `BroadcastChannel`, so every other tab open on that database briefly receives a copy too. Back up from one tab at a time when several are open.
 
 ## Keys and recovery
 
@@ -210,6 +292,9 @@ These cases need a manual step, because TalaDB never deletes files by name patte
 - **`.taladb-restore/`** in OPFS holds only interrupted restores. When no restore is running in any tab of your origin, you can remove the whole directory.
 - **A `taladb_restored-….redb` your app never recorded** comes from a restore that was interrupted after its database was published. Open it with `openDB('restored-…')`, or remove it **together with** its `.salt` file. An encrypted one whose `.salt` is missing cannot be opened; its salt may still be in `.taladb-restore/`.
 - **`.taladb-backups/*.tdbk.partial`** is a backup whose tab closed mid-way (or, on React Native, whose app was killed). It is incomplete; remove it (`removeBackupFile` on React Native).
+- **IndexedDB fallback: a `restored-…` database your app never recorded** comes from a restore whose tab closed right after it was stored. Open it with `openDB('restored-…')`, or delete it from the IndexedDB database `taladb`, object store `snapshots`, key `restored-…`.
+- **Node.js: `<id>.tdbk.partial`** in a backup directory is a backup whose process ended mid-way. It is incomplete: remove it with `removeBackupFile`. If `<id>.tdbk` exists beside it, the backup completed and the partial name is only a second name for the same file: removing it changes nothing.
+- **Node.js: `restored-….restoring-…` files** in a restore directory are staging files of a restore whose process ended. When no restore is running, remove them. A `restored-…` database you never recorded, or an encrypted one whose salt is missing, is handled as described for React Native below. The file names and the steps are the same.
 - **React Native: `restored-….restoring-…` files** in the database directory are staging files of interrupted restores. When no restore is running, remove them.
 - **React Native: a `restored-…` database your app never recorded** comes from a restore interrupted after publication. Open it with `TalaDBModule.initialize('restored-…')`, or delete it **together with** its `.taladb-salt` file. An encrypted one whose `restored-….taladb-salt` is missing cannot be opened: its salt is the staging file `restored-….restoring-….taladb-salt`; give it the name `restored-….taladb-salt` to complete the restore, or delete both. On iOS, a restore that published the database but could not confirm its exclusion from device backup fails with the path of that database: open it (which applies the policy) or delete it.
 - **A `.taladb-backups/*.tdbk` your app never received** is a complete backup whose result was lost (for example, the owning tab closed just as it finished). Verify it like any artifact, or remove it.

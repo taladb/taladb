@@ -1849,6 +1849,7 @@ dependencies = [
  "serde_json",
  "taladb",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
