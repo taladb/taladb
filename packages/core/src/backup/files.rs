@@ -547,6 +547,8 @@ pub fn backup_to_directory(
     let directory_synced = sync_dir(directory).is_ok();
     job.tables_done
         .store(u64::from(info.tables), Ordering::Relaxed);
+    job.tables_total
+        .store(u64::from(info.tables), Ordering::Relaxed);
     job.entries_done.store(info.entries, Ordering::Relaxed);
     Ok(BackupFile {
         path: final_path,
