@@ -295,9 +295,21 @@ const db = await openDB('./myapp.db', {
 
 ## Backups
 
-The `@taladb/node` binding does not expose snapshot export — that lives in the
-Rust core and is surfaced only by `@taladb/web`. On Node, the database is a
-single file, so a backup is a file copy:
+An **encrypted backup** (`.tdbk`, provisional in v0.14.0) works while the
+database stays open and in use, runs entirely off the event loop, and restores
+on any platform TalaDB supports:
+
+```ts
+const artifact = await db.backup({ passphrase, directory: './backups' })
+await verifyBackup(artifact, { passphrase })
+const restored = await restoreBackup(artifact, { passphrase, directory: './restores' })
+const copy = await openDB(restored.path)
+```
+
+See [Encrypted backup and restore](./backup.md#node-js) for paths, progress,
+cancellation, encrypted databases, cloud storage and recovery.
+
+A **file copy** is still a valid backup of a closed database:
 
 ```ts
 import fs from 'node:fs/promises'
@@ -307,11 +319,9 @@ await fs.copyFile('./myapp.db', './backup.db')
 ```
 
 Copy it while the database is closed, or from a filesystem snapshot. Copying an
-open database can capture a torn write.
-
-For an encrypted database (opened with a `passphrase`), also copy its salt
-sidecar, `myapp.db.taladb-salt`. Without it the copy can never be decrypted,
-even with the right passphrase.
+open database can capture a torn write. For an encrypted database (opened with
+a `passphrase`), also copy its salt sidecar, `myapp.db.taladb-salt`. Without it
+the copy can never be decrypted, even with the right passphrase.
 
 ## Testing with an in-memory database
 
