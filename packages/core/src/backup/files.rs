@@ -268,6 +268,14 @@ impl FileJob {
     pub fn cancel(&self) {
         let token = {
             let mut state = lock(&self.cancel);
+            // Only the first cancel releases. A later one could release
+            // nothing more (a release that found the resources busy leaves
+            // them to the operation, which releases them as it stops), and
+            // starting one per call would let a caller that cancels in a loop
+            // keep the operation waiting in `Settled` for as long as it loops.
+            if state.cancelled {
+                return;
+            }
             state.cancelled = true;
             // Counted in the same critical section that finds the token, and
             // before the thread starts: an operation that ends meanwhile still
@@ -950,6 +958,49 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
             "the operation never returned after its release panicked"
         );
+    }
+
+    /// A caller that cancels in a loop until the job stops running must not
+    /// keep it running: only the first cancel starts a release, so the
+    /// operation's wait ends once that one has.
+    #[test]
+    fn repeated_cancels_do_not_keep_an_operation_waiting() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::{Duration, Instant};
+        let job = Arc::new(FileJob::new(Stage::Restore));
+        let flag = Arc::new(AtomicBool::new(false));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&releases);
+        let token = CancelToken::with_release(
+            &flag,
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+            }),
+        );
+        job.attach(token).unwrap();
+        let returned = Arc::new(AtomicBool::new(false));
+        let (canceller, stop) = (Arc::clone(&job), Arc::clone(&returned));
+        // Cancels until the operation returns, or for 5 s at most.
+        let looping = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while !stop.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+                canceller.cancel();
+            }
+        });
+        while !job.is_cancelled() {
+            std::thread::yield_now();
+        }
+        let t0 = Instant::now();
+        drop(Settled(&job)); // what the operation does last
+        let waited = t0.elapsed();
+        returned.store(true, Ordering::SeqCst);
+        looping.join().unwrap();
+        assert!(
+            waited < Duration::from_secs(2),
+            "the operation waited {waited:?} while cancels kept coming"
+        );
+        assert_eq!(releases.load(Ordering::SeqCst), 1, "one release per job");
     }
 
     #[test]
