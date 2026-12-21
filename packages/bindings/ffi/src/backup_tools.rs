@@ -1243,6 +1243,80 @@ mod ffi_tests {
         );
     }
 
+    /// M4C-D2 at the binding boundary: a restore cancelled while it reads
+    /// reports its result only once its staging is gone, so the directory
+    /// listed right after holds nothing (or, if it finished first, only the
+    /// published database). The cancel lands at a different point each
+    /// round: the race it guards against is timing-dependent (without the fix, three release runs
+    /// failed at rounds 27, 57 and 144), and the core test
+    /// `an_operation_returns_only_after_a_cancel_release_ends` pins it down
+    /// deterministically.
+    #[test]
+    fn a_cancelled_restore_reports_only_after_its_staging_is_gone() {
+        let _slots = exclusive_jobs();
+        let dir = tempfile::tempdir().unwrap();
+        let src = open(&dir.path().join("src.db"), None);
+        seed(src, 2000);
+        let art = call(
+            src,
+            "backupToFile",
+            &json!([{ "directory": dir.path(), "rawKeyHex": RAW }]),
+        )
+        .unwrap();
+        unsafe { taladb_close(src) };
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let size = art["size"].as_u64().unwrap();
+        let (mut cancelled, mut finished) = (0, 0);
+        // Each round is a durable restore: fewer in unoptimised builds.
+        let rounds: u64 = if cfg!(debug_assertions) { 40 } else { 150 };
+        for round in 0..rounds {
+            let id = format!("r{round}");
+            let args = json!([{ "source": art["path"], "directory": dest, "rawKeyHex": RAW,
+                                "allowPlaintextDestination": true, "jobId": id }]);
+            let job = start(std::ptr::null_mut(), "restoreBackup", &args).unwrap();
+            // Cancel once a different share of the input has been read.
+            let at = size * (round % 10) / 10;
+            loop {
+                let s = call(std::ptr::null_mut(), "toolJobStatus", &json!([id])).unwrap();
+                if s["state"] != "running" || s["bytes"].as_u64().unwrap_or(0) >= at {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            call(std::ptr::null_mut(), "toolJobCancel", &json!([id])).unwrap();
+            let listed = match wait(job) {
+                Err(e) => {
+                    assert!(e.contains("cancelled"), "round {round}: {e}");
+                    cancelled += 1;
+                    let left = files(&dest);
+                    assert!(
+                        left.is_empty(),
+                        "round {round}: {left:?} after the cancel was reported"
+                    );
+                    left
+                }
+                Ok(r) => {
+                    finished += 1;
+                    let left = files(&dest);
+                    assert_eq!(
+                        left,
+                        vec![r["name"].as_str().unwrap().to_owned()],
+                        "round {round}"
+                    );
+                    left
+                }
+            };
+            for f in listed {
+                std::fs::remove_file(dest.join(f)).unwrap();
+            }
+        }
+        assert!(
+            cancelled > 0,
+            "no round was cancelled ({finished} finished)"
+        );
+    }
+
     #[test]
     fn closing_the_database_ends_a_running_backup_without_an_artifact() {
         let _slots = exclusive_jobs();
