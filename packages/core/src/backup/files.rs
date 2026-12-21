@@ -190,6 +190,16 @@ impl Releases {
     }
 }
 
+/// Ends one counted release when dropped, so a release that panics still
+/// ends and the operation waiting in [`Settled`] still returns.
+struct EndRelease(Arc<Releases>);
+
+impl Drop for EndRelease {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 /// Held for the whole of an operation, and dropped last: the operation
 /// returns (and its binding reports a result) only once every release a
 /// cancel started has finished. A release never waits for the operation's
@@ -270,16 +280,19 @@ impl FileJob {
         if let Some(t) = token {
             let spare = t.clone();
             let releases = Arc::clone(&self.releases);
+            // The guard is made inside the thread: when no thread starts, the
+            // closure is dropped without ending the release, which then runs
+            // here and ends only once it has.
             if std::thread::Builder::new()
                 .name("taladb-cancel".into())
                 .spawn(move || {
+                    let _end = EndRelease(releases);
                     spare.cancel();
-                    releases.end();
                 })
                 .is_err()
             {
+                let _end = EndRelease(Arc::clone(&self.releases));
                 t.cancel();
-                self.releases.end();
             }
         }
     }
@@ -910,6 +923,33 @@ mod tests {
             "returned before the release ended"
         );
         drop(Settled(&job)); // nothing running: returns at once
+    }
+
+    /// A release that panics on its thread still ends: the operation
+    /// returns instead of waiting for it forever (which would also keep the
+    /// binding's job slot).
+    #[test]
+    fn an_operation_returns_when_a_cancel_release_panics() {
+        use std::sync::atomic::AtomicBool;
+        let job = Arc::new(FileJob::new(Stage::Restore));
+        let flag = Arc::new(AtomicBool::new(false));
+        let token = CancelToken::with_release(
+            &flag,
+            Arc::new(|| panic!("injected release panic (expected in this test)")),
+        );
+        job.attach(token).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let op = Arc::clone(&job);
+        std::thread::spawn(move || {
+            let settled = Settled(&op);
+            op.cancel();
+            drop(settled);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            "the operation never returned after its release panicked"
+        );
     }
 
     #[test]
