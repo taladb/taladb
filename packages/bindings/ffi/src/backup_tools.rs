@@ -30,7 +30,9 @@
 //!   chunk written and the file is synced does it give it the finished name
 //!   `<backup id>.tdbk` (a hard link, or a no-replace rename on Android;
 //!   refused, never replaced, if that name exists). A
-//!   failed or cancelled backup removes its own partial file.
+//!   failed or cancelled backup removes its own partial file. A backup or
+//!   restore that cannot remove its own temporary files fails with an error
+//!   naming them (`files::CLEANUP_FAILED_MARKER`), never a plain cancellation.
 //! - A restore creates a new database `restored-<26 base32 chars>` (128
 //!   random bits) in the given directory through the core's staging and
 //!   no-replace publication (a hard link, or on Android a no-replace rename),
@@ -1315,6 +1317,96 @@ mod ffi_tests {
             cancelled > 0,
             "no round was cancelled ({finished} finished)"
         );
+    }
+
+    /// RB-M4CF-02 through the C ABI: a cancelled restore to an encrypted
+    /// destination whose staging cannot be removed (its directory turns
+    /// read-only mid-restore) fails with an error that names the staging
+    /// files, never a plain cancellation; the job's slot is freed and the
+    /// next job runs. POSIX only; root ignores directory permissions.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_restore_whose_staging_stays_reports_it_and_frees_its_slot() {
+        use std::os::unix::fs::PermissionsExt;
+        let set = |d: &Path, m: u32| {
+            std::fs::set_permissions(d, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let _slots = exclusive_jobs();
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("probe");
+        std::fs::create_dir(&probe).unwrap();
+        set(&probe, 0o500);
+        let root = std::fs::File::create(probe.join("x")).is_ok();
+        set(&probe, 0o700);
+        if root {
+            eprintln!("skipped: read-only directories do not hold for this user");
+            return;
+        }
+        let src = open(&dir.path().join("src.db"), None);
+        seed(src, 3000);
+        let art = call(
+            src,
+            "backupToFile",
+            &json!([{ "directory": dir.path(), "rawKeyHex": RAW }]),
+        )
+        .unwrap();
+        unsafe { taladb_close(src) };
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let args = json!([{ "source": art["path"], "directory": dest, "rawKeyHex": RAW,
+                            "destination": { "passphrase": "new pass" }, "jobId": "left1" }]);
+        let job = start(std::ptr::null_mut(), "restoreBackup", &args).unwrap();
+        // The staging database and its salt both exist.
+        let t0 = std::time::Instant::now();
+        loop {
+            let s = call(std::ptr::null_mut(), "toolJobStatus", &json!(["left1"])).unwrap();
+            assert_eq!(
+                s["state"], "running",
+                "the restore ended before it was cancelled"
+            );
+            // Not just two names: the probe link is a second, short-lived one.
+            let names = files(&dest);
+            if names.len() == 2 && names.iter().any(|n| n.ends_with(".taladb-salt")) {
+                break;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "staging never appeared"
+            );
+            std::thread::yield_now();
+        }
+        set(&dest, 0o500);
+        for _ in 0..3 {
+            call(std::ptr::null_mut(), "toolJobCancel", &json!(["left1"])).unwrap();
+        }
+        let e = wait(job).unwrap_err();
+        set(&dest, 0o700);
+        let left = files(&dest);
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(
+            e.contains("backup job was cancelled, but it could not remove its temporary files"),
+            "{e}"
+        );
+        for f in &left {
+            assert!(f.contains(".restoring-"), "{left:?}");
+            assert!(e.contains(&dest.join(f).display().to_string()), "{e}");
+        }
+        assert!(!e.contains("new pass"), "{e}");
+        // The slot is free: the same id runs again, and finishes.
+        let s = call(std::ptr::null_mut(), "toolJobStatus", &json!(["left1"])).unwrap();
+        assert_ne!(s["state"], "running");
+        for f in left {
+            std::fs::remove_file(dest.join(f)).unwrap();
+        }
+        let again = start(std::ptr::null_mut(), "restoreBackup", &args).unwrap();
+        let r = wait(again).unwrap();
+        assert_eq!(
+            files(&dest).len(),
+            2,
+            "database and salt: {:?}",
+            files(&dest)
+        );
+        assert!(r["name"].as_str().unwrap().starts_with("restored-"));
     }
 
     #[test]

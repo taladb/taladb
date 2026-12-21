@@ -294,6 +294,49 @@ test('concurrent jobs run in parallel up to the limit, and the next is refused, 
   }
 });
 
+// RB-M4CF-02: staging a cancelled restore cannot remove (its directory turns
+// read-only mid-restore) is reported, by name, and the job's slot is freed.
+test('a cancelled restore that cannot remove its staging rejects naming it and frees its slot', { skip: (isWindows || process.getuid?.() === 0) && 'POSIX directory permissions' }, async () => {
+  const dir = tempDir();
+  const out = join(dir, 'restore');
+  mkdirSync(out);
+  try {
+    const db = makeDb(dir, 20000);
+    const art = await db.startBackup({ directory: dir, rawKey: KEY }).result;
+    db.close();
+    const before = backupJobsInFlight();
+    const { job, result } = startRestoreBackup({ source: art.path, directory: out, rawKey: KEY, allowPlaintextDestination: true });
+    const settled = result.then(() => null, (e) => e);
+    const t0 = Date.now();
+    // Past the staging probe once redb has written to the staging file.
+    const staged = () => readdirSync(out).filter((f) => f.includes('.restoring-')).some((f) => (statSync(join(out, f), { throwIfNoEntry: false })?.size ?? 0) > 0);
+    while (!staged()) {
+      assert.ok(Date.now() - t0 < 30000, 'staging never appeared');
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    chmodSync(out, 0o500);
+    job.cancel();
+    job.cancel();
+    const e = await settled;
+    // Inspected immediately: the answer is final when the result settles.
+    const left = readdirSync(out);
+    chmodSync(out, 0o700);
+    assert.ok(e instanceof Error, 'the restore was cancelled');
+    assert.match(e.message, /^Storage: .*backup job was cancelled, but it could not remove its temporary files/);
+    assert.equal(left.length, 1, `${left}`);
+    assert.ok(left[0].includes('.restoring-'));
+    assert.ok(e.message.includes(join(out, left[0])), e.message);
+    assert.equal(backupJobsInFlight(), before, 'the slot is free');
+    rmSync(join(out, left[0]));
+    // And the next job runs.
+    const again = await startRestoreBackup({ source: art.path, directory: out, rawKey: KEY, allowPlaintextDestination: true }).result;
+    assert.deepEqual(readdirSync(out), [again.name]);
+  } finally {
+    chmodSync(out, 0o700);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('a result settles even when the job object is unreachable', async () => {
   const dir = tempDir();
   try {
