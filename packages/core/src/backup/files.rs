@@ -190,6 +190,16 @@ impl Releases {
     }
 }
 
+/// Ends one counted release when dropped, so a release that panics still
+/// ends and the operation waiting in [`Settled`] still returns.
+struct EndRelease(Arc<Releases>);
+
+impl Drop for EndRelease {
+    fn drop(&mut self) {
+        self.0.end();
+    }
+}
+
 /// Held for the whole of an operation, and dropped last: the operation
 /// returns (and its binding reports a result) only once every release a
 /// cancel started has finished. A release never waits for the operation's
@@ -258,6 +268,14 @@ impl FileJob {
     pub fn cancel(&self) {
         let token = {
             let mut state = lock(&self.cancel);
+            // Only the first cancel releases. A later one could release
+            // nothing more (a release that found the resources busy leaves
+            // them to the operation, which releases them as it stops), and
+            // starting one per call would let a caller that cancels in a loop
+            // keep the operation waiting in `Settled` for as long as it loops.
+            if state.cancelled {
+                return;
+            }
             state.cancelled = true;
             // Counted in the same critical section that finds the token, and
             // before the thread starts: an operation that ends meanwhile still
@@ -270,16 +288,19 @@ impl FileJob {
         if let Some(t) = token {
             let spare = t.clone();
             let releases = Arc::clone(&self.releases);
+            // The guard is made inside the thread: when no thread starts, the
+            // closure is dropped without ending the release, which then runs
+            // here and ends only once it has.
             if std::thread::Builder::new()
                 .name("taladb-cancel".into())
                 .spawn(move || {
+                    let _end = EndRelease(releases);
                     spare.cancel();
-                    releases.end();
                 })
                 .is_err()
             {
+                let _end = EndRelease(Arc::clone(&self.releases));
                 t.cancel();
-                self.releases.end();
             }
         }
     }
@@ -910,6 +931,76 @@ mod tests {
             "returned before the release ended"
         );
         drop(Settled(&job)); // nothing running: returns at once
+    }
+
+    /// A release that panics on its thread still ends: the operation
+    /// returns instead of waiting for it forever (which would also keep the
+    /// binding's job slot).
+    #[test]
+    fn an_operation_returns_when_a_cancel_release_panics() {
+        use std::sync::atomic::AtomicBool;
+        let job = Arc::new(FileJob::new(Stage::Restore));
+        let flag = Arc::new(AtomicBool::new(false));
+        let token = CancelToken::with_release(
+            &flag,
+            Arc::new(|| panic!("injected release panic (expected in this test)")),
+        );
+        job.attach(token).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let op = Arc::clone(&job);
+        std::thread::spawn(move || {
+            let settled = Settled(&op);
+            op.cancel();
+            drop(settled);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            "the operation never returned after its release panicked"
+        );
+    }
+
+    /// A caller that cancels in a loop until the job stops running must not
+    /// keep it running: only the first cancel starts a release, so the
+    /// operation's wait ends once that one has.
+    #[test]
+    fn repeated_cancels_do_not_keep_an_operation_waiting() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::{Duration, Instant};
+        let job = Arc::new(FileJob::new(Stage::Restore));
+        let flag = Arc::new(AtomicBool::new(false));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&releases);
+        let token = CancelToken::with_release(
+            &flag,
+            Arc::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+            }),
+        );
+        job.attach(token).unwrap();
+        let returned = Arc::new(AtomicBool::new(false));
+        let (canceller, stop) = (Arc::clone(&job), Arc::clone(&returned));
+        // Cancels until the operation returns, or for 5 s at most.
+        let looping = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while !stop.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(5) {
+                canceller.cancel();
+            }
+        });
+        while !job.is_cancelled() {
+            std::thread::yield_now();
+        }
+        let t0 = Instant::now();
+        drop(Settled(&job)); // what the operation does last
+        let waited = t0.elapsed();
+        returned.store(true, Ordering::SeqCst);
+        looping.join().unwrap();
+        assert!(
+            waited < Duration::from_secs(2),
+            "the operation waited {waited:?} while cancels kept coming"
+        );
+        assert_eq!(releases.load(Ordering::SeqCst), 1, "one release per job");
     }
 
     #[test]
