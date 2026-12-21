@@ -36,7 +36,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use zeroize::Zeroizing;
 
@@ -153,6 +153,54 @@ pub struct FileJob {
     tables_total: AtomicU64,
     entries_done: AtomicU64,
     cancel: Mutex<CancelState>,
+    /// Token releases still running on a `taladb-cancel` thread. Each
+    /// operation waits for them before it returns ([`Settled`]), so a result
+    /// is never reported while a cancelled restore's staging is still being
+    /// removed.
+    releases: Arc<Releases>,
+}
+
+/// A count of running releases and a condition to wait for none. Lock
+/// order: `running` is taken inside [`FileJob`]'s `cancel` lock, never the
+/// reverse.
+#[derive(Default)]
+struct Releases {
+    running: Mutex<usize>,
+    none: Condvar,
+}
+
+impl Releases {
+    fn begin(&self) {
+        *lock(&self.running) += 1;
+    }
+
+    fn end(&self) {
+        let mut n = lock(&self.running);
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.none.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        let mut n = lock(&self.running);
+        while *n > 0 {
+            n = self.none.wait(n).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Held for the whole of an operation, and dropped last: the operation
+/// returns (and its binding reports a result) only once every release a
+/// cancel started has finished. A release never waits for the operation's
+/// thread (it only takes what that thread does not hold), so this cannot
+/// deadlock.
+struct Settled<'a>(&'a FileJob);
+
+impl Drop for Settled<'_> {
+    fn drop(&mut self) {
+        self.0.releases.wait();
+    }
 }
 
 /// A snapshot of a [`FileJob`]'s counters.
@@ -186,6 +234,7 @@ impl FileJob {
             tables_total: AtomicU64::new(0),
             entries_done: AtomicU64::new(0),
             cancel: Mutex::new(CancelState::default()),
+            releases: Arc::default(),
         }
     }
 
@@ -210,16 +259,27 @@ impl FileJob {
         let token = {
             let mut state = lock(&self.cancel);
             state.cancelled = true;
+            // Counted in the same critical section that finds the token, and
+            // before the thread starts: an operation that ends meanwhile still
+            // waits for this release.
+            if state.token.is_some() {
+                self.releases.begin();
+            }
             state.token.clone()
         };
         if let Some(t) = token {
             let spare = t.clone();
+            let releases = Arc::clone(&self.releases);
             if std::thread::Builder::new()
                 .name("taladb-cancel".into())
-                .spawn(move || spare.cancel())
+                .spawn(move || {
+                    spare.cancel();
+                    releases.end();
+                })
                 .is_err()
             {
                 t.cancel();
+                self.releases.end();
             }
         }
     }
@@ -489,6 +549,7 @@ pub fn backup_to_directory(
     budget: StepBudget,
     job: &FileJob,
 ) -> Result<BackupFile, FileError> {
+    let _settled = Settled(job);
     require_publication("backup")?;
     require_directory(directory)?;
     // Key derivation (PBKDF2 for a passphrase) runs here, on this thread,
@@ -588,6 +649,7 @@ pub fn verify_file(
     options: &VerifyOptions,
     job: &FileJob,
 ) -> Result<VerifiedBackup, FileError> {
+    let _settled = Settled(job);
     let (mut input, total) = open_source(source)?;
     job.total_bytes.store(total, Ordering::Relaxed);
     let mut verifier = SecureVerifier::new(key, options)?;
@@ -661,6 +723,7 @@ pub fn restore_file(
     options: &SecureRestoreOptions,
     job: &FileJob,
 ) -> Result<RestoredFile, FileError> {
+    let _settled = Settled(job);
     require_publication("restore")?;
     require_directory(directory)?;
     let (mut input, total) = open_source(source)?;
@@ -817,6 +880,36 @@ mod tests {
         // The late token ran: the verifier is cancelled.
         assert!(verifier.push(b"TDBK").is_err());
         assert!(job.progress().cancel_requested);
+    }
+
+    /// A cancel releases the engine job's resources (a restore's staging) on
+    /// a thread of its own. The operation must not return before that
+    /// release ends, or its caller sees the result while staging files
+    /// still exist.
+    #[test]
+    fn an_operation_returns_only_after_a_cancel_release_ends() {
+        use std::sync::atomic::AtomicBool;
+        let job = FileJob::new(Stage::Restore);
+        let flag = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&released);
+        let token = CancelToken::with_release(
+            &flag,
+            Arc::new(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                done.store(true, Ordering::SeqCst);
+            }),
+        );
+        job.attach(token).unwrap();
+        let settled = Settled(&job);
+        job.cancel(); // returns at once; the release runs on its own thread
+        assert!(!released.load(Ordering::SeqCst));
+        drop(settled); // what every operation does last
+        assert!(
+            released.load(Ordering::SeqCst),
+            "returned before the release ended"
+        );
+        drop(Settled(&job)); // nothing running: returns at once
     }
 
     #[test]
