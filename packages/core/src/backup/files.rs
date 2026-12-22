@@ -1379,8 +1379,31 @@ mod tests {
         assert!(e.to_string().len() > CLEANUP_FAILED_MARKER.len() + 40);
     }
 
-    /// The same for a cancel arriving mid-stream (possibly released on the
-    /// `taladb-cancel` thread), with repeated cancels: the error is the
+    /// Runs `restore`, cancelling `job` `times` times when the restore first
+    /// writes to its staging database. The cancel comes from the restore's own
+    /// thread (each still releases on `taladb-cancel`), with most of the
+    /// artifact unread: from another thread it could arrive too late, after
+    /// publication.
+    fn cancelled_mid_restore<T>(
+        job: &Arc<FileJob>,
+        times: usize,
+        restore: impl FnOnce() -> T,
+    ) -> T {
+        let canceller = Arc::clone(job);
+        crate::backup::tests::with_hook(
+            move |p| {
+                if p == crate::backup::restore::FaultPoint::BeginWrite {
+                    for _ in 0..times {
+                        canceller.cancel();
+                    }
+                }
+                Ok(())
+            },
+            restore,
+        )
+    }
+
+    /// The same for a cancel arriving mid-stream, with repeated cancels: the error is the
     /// cancellation's, extended, never a plain cancellation.
     #[cfg(unix)]
     #[test]
@@ -1395,19 +1418,10 @@ mod tests {
         let mut options = SecureRestoreOptions::default();
         options.restore.prepare_staging_file = Some(lock_staging_dir);
         let job = Arc::new(FileJob::new(Stage::Restore));
-        let (canceller, watched) = (Arc::clone(&job), dest.path().to_path_buf());
-        let cancels = std::thread::spawn(move || {
-            let t0 = std::time::Instant::now();
-            while entries(&watched).is_empty() {
-                assert!(t0.elapsed().as_secs() < 30, "staging never appeared");
-                std::thread::yield_now();
-            }
-            for _ in 0..3 {
-                canceller.cancel();
-            }
-        });
-        let e = restore_file(&path, dest.path(), BackupKey::Raw(&key), &options, &job).unwrap_err();
-        cancels.join().unwrap();
+        let e = cancelled_mid_restore(&job, 3, || {
+            restore_file(&path, dest.path(), BackupKey::Raw(&key), &options, &job)
+        })
+        .unwrap_err();
         set_mode(dest.path(), 0o700);
         let left = entries(dest.path());
         assert_eq!(left.len(), 1, "{left:?}");
@@ -1428,28 +1442,89 @@ mod tests {
         let path = artifact(src.path(), 20_000, &key);
         let dest = tempfile::tempdir().unwrap();
         let job = Arc::new(FileJob::new(Stage::Restore));
-        let (canceller, watched) = (Arc::clone(&job), dest.path().to_path_buf());
-        let cancels = std::thread::spawn(move || {
-            let t0 = std::time::Instant::now();
-            while entries(&watched).is_empty() {
-                assert!(t0.elapsed().as_secs() < 30, "staging never appeared");
-                std::thread::yield_now();
-            }
-            canceller.cancel();
-        });
-        let e = restore_file(
-            &path,
-            dest.path(),
-            BackupKey::Raw(&key),
-            &SecureRestoreOptions::default(),
-            &job,
-        )
+        let options = SecureRestoreOptions::default();
+        let e = cancelled_mid_restore(&job, 1, || {
+            restore_file(&path, dest.path(), BackupKey::Raw(&key), &options, &job)
+        })
         .unwrap_err();
-        cancels.join().unwrap();
         let m = e.to_string();
         assert!(m.contains(CANCELLED_MESSAGE), "{m}");
         assert!(!m.contains(CLEANUP_FAILED_MARKER), "{m}");
         assert!(entries(dest.path()).is_empty());
+    }
+
+    /// A storage backend that, on the first read after a backup wrote its
+    /// first bytes, makes the backup's directory read-only and cancels the
+    /// job. It does both on the backup's own thread, with most of the database
+    /// unread: from another thread, the backup could reach publication between
+    /// the two (seen on a CI emulator).
+    #[cfg(unix)]
+    struct CancelMidRead {
+        inner: crate::engine::RedbBackend,
+        job: Arc<FileJob>,
+        out: PathBuf,
+    }
+
+    #[cfg(unix)]
+    struct CancelMidReadTxn {
+        inner: Box<dyn crate::engine::ReadTxn + Send>,
+        job: Arc<FileJob>,
+        out: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl crate::engine::StorageBackend for CancelMidRead {
+        fn begin_write(&self) -> Result<Box<dyn crate::engine::WriteTxn + '_>, TalaDbError> {
+            self.inner.begin_write()
+        }
+        fn begin_read(&self) -> Result<Box<dyn crate::engine::ReadTxn + '_>, TalaDbError> {
+            self.inner.begin_read()
+        }
+        fn begin_owned_read(&self) -> Result<Box<dyn crate::engine::ReadTxn + Send>, TalaDbError> {
+            Ok(Box::new(CancelMidReadTxn {
+                inner: self.inner.begin_owned_read()?,
+                job: Arc::clone(&self.job),
+                out: self.out.clone(),
+            }))
+        }
+    }
+
+    #[cfg(unix)]
+    impl crate::engine::ReadTxn for CancelMidReadTxn {
+        fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, TalaDbError> {
+            self.inner.get(table, key)
+        }
+        fn range(
+            &self,
+            table: &str,
+            start: std::ops::Bound<&[u8]>,
+            end: std::ops::Bound<&[u8]>,
+        ) -> Result<crate::engine::KvPairs, TalaDbError> {
+            self.inner.range(table, start, end)
+        }
+        fn scan_all(&self, table: &str) -> Result<crate::engine::KvPairs, TalaDbError> {
+            self.inner.scan_all(table)
+        }
+        fn list_tables(&self) -> Result<Vec<String>, TalaDbError> {
+            self.inner.list_tables()
+        }
+        fn count_entries(&self, table: &str) -> Result<u64, TalaDbError> {
+            self.inner.count_entries(table)
+        }
+        fn scan(
+            &self,
+            table: &str,
+            start: std::ops::Bound<&[u8]>,
+            end: std::ops::Bound<&[u8]>,
+            f: crate::engine::ScanFn<'_>,
+        ) -> Result<(), TalaDbError> {
+            if self.job.progress().bytes > 0 && !self.job.is_cancelled() {
+                set_mode(&self.out, 0o500);
+                self.job.cancel();
+                self.job.cancel();
+            }
+            self.inner.scan(table, start, end, f)
+        }
     }
 
     /// A cancelled backup whose partial file cannot be removed says so.
@@ -1460,21 +1535,15 @@ mod tests {
             return;
         }
         let src = tempfile::tempdir().unwrap();
-        let db = filled_db(src.path(), 5_000);
+        drop(filled_db(src.path(), 5_000));
         let out = tempfile::tempdir().unwrap();
         let job = Arc::new(FileJob::new(Stage::Backup));
-        let (canceller, watched) = (Arc::clone(&job), out.path().to_path_buf());
-        let cancels = std::thread::spawn(move || {
-            let t0 = std::time::Instant::now();
-            // Past the location probe, writing chunks.
-            while entries(&watched).is_empty() || canceller.progress().bytes == 0 {
-                assert!(t0.elapsed().as_secs() < 30, "partial never appeared");
-                std::thread::yield_now();
-            }
-            set_mode(&watched, 0o500);
-            canceller.cancel();
-            canceller.cancel();
-        });
+        let db = Database::open_with_backend(Box::new(CancelMidRead {
+            inner: crate::engine::RedbBackend::open(&src.path().join("src.redb")).unwrap(),
+            job: Arc::clone(&job),
+            out: out.path().to_path_buf(),
+        }))
+        .unwrap();
         let e = backup_to_directory(
             &db,
             out.path(),
@@ -1487,7 +1556,6 @@ mod tests {
             &job,
         )
         .unwrap_err();
-        cancels.join().unwrap();
         set_mode(out.path(), 0o700);
         let left = entries(out.path());
         assert_eq!(left.len(), 1, "{left:?}");

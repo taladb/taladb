@@ -129,7 +129,8 @@ describe.skipIf(!nativeAvailable)('Node.js backup (native engine)', { timeout: 6
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'an abort whose partial file cannot be removed rejects with that error, naming it',
     async () => {
-      const db = await seeded(20_000);
+      // Large enough that the abort lands long before the backup publishes.
+      const db = await seeded(60_000);
       const out = mkdtempSync(join(tmpdir(), 'taladb-m5a-left-'));
       const ac = new AbortController();
       const pending = db.backup({ key: new Uint8Array(32).fill(3), stepBytes: 1024, directory: out, signal: ac.signal });
