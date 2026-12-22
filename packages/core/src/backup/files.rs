@@ -47,6 +47,7 @@ use zeroize::Zeroizing;
 
 use super::container::{BackupKey, MAGIC};
 use super::no_replace;
+use super::publish::CreatedNames;
 use super::secure::{
     self, BackupManifest, BackupOptions, SecureBackupStep, SecureRestoreJob, SecureRestoreOptions,
     SecureVerifier, UnverifiedHeader, VerifiedBackup, VerifyOptions,
@@ -848,39 +849,26 @@ pub fn restore_file(
     options: &SecureRestoreOptions,
     job: &FileJob,
 ) -> Result<RestoredFile, FileError> {
-    // Set once staging may exist: the job's generated name.
-    let mut started = None;
+    // The record of every name the restore creates, once it can create any.
+    let mut created = None;
     let result = {
         let _settled = Settled(job);
-        restore_inner(source, directory, key, options, job, &mut started)
+        restore_inner(source, directory, key, options, job, &mut created)
     };
     check_cleanup(
         result,
-        || started.map_or_else(|| Ok(Vec::new()), |name| staging_left(directory, &name)),
-        "A restore's staging file can hold the restored data, unencrypted unless the \
-         restore had a destination passphrase.",
+        || match created {
+            // Published: its names are the caller's database now (the error
+            // says so), and staging names are second names for it.
+            Some(c) if c.published() => Ok(Vec::new()),
+            Some(c) => c.remaining(),
+            None => Ok(Vec::new()),
+        },
+        "A restore's staging files can hold the restored data, unencrypted unless the \
+         restore had a destination passphrase; a `restored-…` name among them is a \
+         database whose publication could not be undone (it has no salt and cannot be \
+         opened).",
     )
-}
-
-/// The staging names of the restore to `<directory>/<name>` that still
-/// exist: `<name>.restoring-<suffix>` and its salt. `name` carries 128 random
-/// bits and was generated for this job alone, so every such entry is the
-/// job's (its published database, `<name>` itself, is never matched).
-fn staging_left(directory: &Path, name: &str) -> Result<Vec<PathBuf>, io::Error> {
-    let prefix = format!("{name}.restoring-");
-    let mut left = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.starts_with(&prefix))
-        {
-            left.push(entry.path());
-        }
-    }
-    left.sort();
-    Ok(left)
 }
 
 fn restore_inner(
@@ -889,7 +877,7 @@ fn restore_inner(
     key: BackupKey<'_>,
     options: &SecureRestoreOptions,
     job: &FileJob,
-    started: &mut Option<String>,
+    created: &mut Option<Arc<CreatedNames>>,
 ) -> Result<RestoredFile, FileError> {
     require_publication("restore")?;
     require_directory(directory)?;
@@ -900,8 +888,8 @@ fn restore_inner(
     // Refuses at once if the name or its salt exists; publication refuses
     // again, atomically.
     let mut restore = SecureRestoreJob::to_path(&dest, key, options)?;
-    // Staging is created later, on a push; from here it may exist.
-    *started = Some(name.clone());
+    // Staging is created later, on a push, and recorded as it is.
+    *created = Some(restore.created_names());
     job.attach(restore.cancel_token())?;
     let mut buf = Zeroizing::new(vec![0u8; READ_BLOCK]);
     let mut read = 0u64;
@@ -1342,10 +1330,13 @@ mod tests {
         assert!(m.contains(says), "{m}");
         assert!(m.contains(CLEANUP_FAILED_MARKER), "{m}");
         assert!(!files.is_empty());
+        // Whole list items: one path can be a prefix of another (a
+        // destination and its staging name).
         for f in files {
+            let f = f.display().to_string();
             assert!(
-                m.contains(&f.display().to_string()),
-                "{m} does not name {f:?}"
+                m.contains(&format!("{f}, ")) || m.contains(&format!("{f})")),
+                "{m} does not name {f}"
             );
         }
     }
@@ -1535,5 +1526,125 @@ mod tests {
         )
         .unwrap_err();
         assert!(!e.to_string().contains(CLEANUP_FAILED_MARKER));
+    }
+
+    /// Review R1: a directory that can be written but not listed (mode
+    /// 0300) does not turn a removed staging file into a reported one.
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_staging_file_is_not_reported_in_an_unlistable_directory() {
+        if !read_only_dirs_hold() {
+            return;
+        }
+        let key = [5u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 20_000, &key);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.len() - 40;
+        bytes[at] ^= 0x55;
+        std::fs::write(&path, &bytes).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        set_mode(dest.path(), 0o300);
+        let e = restore_file(
+            &path,
+            dest.path(),
+            BackupKey::Raw(&key),
+            &SecureRestoreOptions::default(),
+            &FileJob::new(Stage::Restore),
+        )
+        .unwrap_err();
+        set_mode(dest.path(), 0o700);
+        assert!(!e.to_string().contains(CLEANUP_FAILED_MARKER), "{e}");
+        assert!(entries(dest.path()).is_empty());
+    }
+
+    /// Review R3: publication fails after the database got its name (the
+    /// salt link fails) and the rollback cannot remove that name: the
+    /// destination name is reported with the staging names.
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_that_cannot_remove_the_linked_database_reports_it() {
+        use crate::backup::restore::FaultPoint;
+        if !read_only_dirs_hold() {
+            return;
+        }
+        let key = [6u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 50, &key);
+        let dest = tempfile::tempdir().unwrap();
+        let locked = dest.path().to_path_buf();
+        let mut options = SecureRestoreOptions::default();
+        options.restore.destination_passphrase = Some("new pass".to_owned().into());
+        let e = crate::backup::tests::with_hook(
+            move |p| {
+                if p == FaultPoint::LinkSalt {
+                    set_mode(&locked, 0o500);
+                    return Err(io::Error::other("injected salt link failure"));
+                }
+                Ok(())
+            },
+            || {
+                restore_file(
+                    &path,
+                    dest.path(),
+                    BackupKey::Raw(&key),
+                    &options,
+                    &FileJob::new(Stage::Restore),
+                )
+            },
+        )
+        .unwrap_err();
+        set_mode(dest.path(), 0o700);
+        let left = entries(dest.path());
+        assert_eq!(left.len(), 3, "{left:?}");
+        let linked: Vec<_> = left.iter().filter(|n| !n.contains(".restoring-")).collect();
+        assert_eq!(linked.len(), 1, "{left:?}");
+        assert!(linked[0].starts_with("restored-"));
+        let files: Vec<PathBuf> = left.iter().map(|n| dest.path().join(n)).collect();
+        assert_cleanup_error(&e, "injected salt link failure", &files);
+        assert!(!e.to_string().contains("new pass"));
+    }
+
+    /// Review R2: a restore that published and then failed (its directory
+    /// sync), and could not remove its staging names, keeps its own error:
+    /// the database is the caller's and the staging names are second names
+    /// for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_published_restore_keeps_its_own_error() {
+        use crate::backup::restore::FaultPoint;
+        let key = [7u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 50, &key);
+        let dest = tempfile::tempdir().unwrap();
+        let e = crate::backup::tests::with_hook(
+            |p| match p {
+                FaultPoint::SyncDir => Err(io::Error::other("injected sync failure")),
+                FaultPoint::RemoveStaging => Err(io::Error::other("injected removal failure")),
+                _ => Ok(()),
+            },
+            || {
+                restore_file(
+                    &path,
+                    dest.path(),
+                    BackupKey::Raw(&key),
+                    &SecureRestoreOptions {
+                        allow_plaintext_destination: true,
+                        ..SecureRestoreOptions::default()
+                    },
+                    &FileJob::new(Stage::Restore),
+                )
+            },
+        )
+        .unwrap_err();
+        let m = e.to_string();
+        assert!(m.contains("published the database"), "{m}");
+        assert!(!m.contains(CLEANUP_FAILED_MARKER), "{m}");
+        let left = entries(dest.path());
+        assert!(
+            left.iter()
+                .any(|n| n.starts_with("restored-") && !n.contains(".restoring-")),
+            "{left:?}"
+        );
     }
 }

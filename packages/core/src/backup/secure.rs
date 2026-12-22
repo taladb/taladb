@@ -1064,6 +1064,9 @@ struct RestoreConsumer {
     /// The inner job's token, for this job's own token to reach.
     inner_token: Arc<Mutex<Option<CancelToken>>>,
     cancel: Arc<AtomicBool>,
+    /// Every name a restore to a path creates (RB-M4CF-02).
+    #[cfg(not(target_arch = "wasm32"))]
+    created: Arc<super::publish::CreatedNames>,
 }
 
 impl TdbsConsumer for RestoreConsumer {
@@ -1085,7 +1088,9 @@ impl TdbsConsumer for RestoreConsumer {
         // manifest's chunk have all authenticated, and versions are known.
         let mut job = match dest {
             #[cfg(not(target_arch = "wasm32"))]
-            Destination::Path(p) => RestoreJob::to_path(&p, &self.options)?,
+            Destination::Path(p) => {
+                RestoreJob::to_path_recorded(&p, &self.options, Some(Arc::clone(&self.created)))?
+            }
             Destination::Backend(b) => RestoreJob::into_backend(b, &self.options)?,
         };
         job.expect_schema(m.storage_schema);
@@ -1123,6 +1128,8 @@ pub struct SecureRestoreJob {
     decoder: Decoder<RestoreConsumer>,
     cancel: Arc<AtomicBool>,
     inner_token: Arc<Mutex<Option<CancelToken>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    created: Arc<super::publish::CreatedNames>,
     failed: bool,
 }
 
@@ -1134,6 +1141,8 @@ impl SecureRestoreJob {
     ) -> Result<Self, TalaDbError> {
         let cancel = Arc::new(AtomicBool::new(false));
         let inner_token = Arc::new(Mutex::new(None));
+        #[cfg(not(target_arch = "wasm32"))]
+        let created = Arc::new(super::publish::CreatedNames::default());
         let consumer = RestoreConsumer {
             dest: Some(dest),
             options: options.restore.clone(),
@@ -1141,13 +1150,24 @@ impl SecureRestoreJob {
             job: None,
             inner_token: Arc::clone(&inner_token),
             cancel: Arc::clone(&cancel),
+            #[cfg(not(target_arch = "wasm32"))]
+            created: Arc::clone(&created),
         };
         Ok(Self {
             decoder: Decoder::new(key, options.kdf, consumer)?,
             cancel,
             inner_token,
+            #[cfg(not(target_arch = "wasm32"))]
+            created,
             failed: false,
         })
+    }
+
+    /// The names this restore to a path creates, for checking once it has
+    /// ended (see [`super::publish::CreatedNames`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn created_names(&self) -> Arc<super::publish::CreatedNames> {
+        Arc::clone(&self.created)
     }
 
     /// Restore into a new database file at `dest`. Refuses at once if `dest`

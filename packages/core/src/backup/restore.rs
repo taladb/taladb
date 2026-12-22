@@ -149,6 +149,17 @@ impl RestoreJob {
     /// salt sidecar exists.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn to_path(dest: &std::path::Path, options: &RestoreOptions) -> Result<Self, TalaDbError> {
+        Self::to_path_recorded(dest, options, None)
+    }
+
+    /// [`to_path`](Self::to_path), recording every name it creates in
+    /// `record` (see [`super::publish::CreatedNames`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn to_path_recorded(
+        dest: &std::path::Path,
+        options: &RestoreOptions,
+        record: Option<Arc<super::publish::CreatedNames>>,
+    ) -> Result<Self, TalaDbError> {
         use super::publish::Staging;
         use crate::engine::RedbBackend;
 
@@ -169,6 +180,7 @@ impl RestoreJob {
             dest,
             salt.as_ref().map(<[u8; 16]>::as_slice),
             options.prepare_staging_file,
+            record,
         )?;
         let cache = options
             .staging_cache_bytes
