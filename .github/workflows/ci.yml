@@ -824,6 +824,8 @@ jobs:
       # job; the script also drops credential-like lines before this step.
       - name: Upload Android diagnostics
         if: always()
+        # An artifact-service outage must not turn the job's result red.
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: android-emulator-diagnostics-${{ github.run_attempt }}

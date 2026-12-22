@@ -162,10 +162,17 @@ diag_failure() {
       done < "$t" > "$t.all-threads.txt" 2>&1 || true
     done
   fi
-  # Back to the shell user the tests run as.
+  # Back to the shell user the tests run as. Checked: a later run as root
+  # would skip its permission tests (they detect root).
   adb unroot </dev/null >/dev/null 2>&1 || true
   sleep 2
   timeout 60 adb wait-for-device </dev/null || true
+  local uid
+  uid="$(adb shell id -u </dev/null 2>/dev/null | tr -d '\r')"
+  if [ "$uid" != 2000 ]; then
+    echo "adb is still uid '$uid' after unroot: later runs are not as the shell user" > "$dir/unroot-failed.txt"
+    echo "::warning::adb unroot failed (uid '$uid'); runs after $name are not as the shell user"
+  fi
 }
 
 # Drop lines that look like credentials before anything is uploaded. Test
@@ -278,7 +285,7 @@ while read -r name path; do
   adb push "$path" "$DEV/$name" >/dev/null </dev/null
   adb shell chmod 755 "$DEV/$name" </dev/null
   # For symbolization, under the name the device runs it by.
-  cp "$path" "$WORK/sym/$name"
+  cp "$path" "$WORK/sym/$name" || true
   if [ -n "$DIAG" ]; then
     {
       echo "$name host_path=$path"
