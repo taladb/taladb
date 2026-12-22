@@ -23,6 +23,11 @@
 //!   random bits) in the given directory through
 //!   [`SecureRestoreJob::to_path`]: staging, authentication and validation,
 //!   then no-replace publication. There is no check-then-rename fallback.
+//! - An operation that fails or is cancelled reports a temporary file it
+//!   could not remove (or could not confirm it removed) instead of its plain
+//!   error: a `Storage` error whose message holds [`CLEANUP_FAILED_MARKER`]
+//!   and names the files. It is checked only after the operation's engine
+//!   job is gone and every cancel release has ended, so the answer is final.
 //! - Backup and restore refuse at once, before key derivation or any file,
 //!   where the platform cannot publish ([`no_replace::check_supported`]).
 //! - [`remove_artifact`] deletes only a regular file named `*.tdbk` or
@@ -42,6 +47,7 @@ use zeroize::Zeroizing;
 
 use super::container::{BackupKey, MAGIC};
 use super::no_replace;
+use super::publish::CreatedNames;
 use super::secure::{
     self, BackupManifest, BackupOptions, SecureBackupStep, SecureRestoreJob, SecureRestoreOptions,
     SecureVerifier, UnverifiedHeader, VerifiedBackup, VerifyOptions,
@@ -111,6 +117,56 @@ fn io_err(what: &str, e: &io::Error) -> FileError {
 
 /// The message of a job cancelled by [`FileJob::cancel`].
 pub const CANCELLED_MESSAGE: &str = "backup job was cancelled";
+
+/// Part of the message of an operation that failed (or was cancelled) and
+/// then could not remove, or could not confirm it removed, its own temporary
+/// files: a backup's `.tdbk.partial` file, or a restore's `.restoring-`
+/// staging files. Such an error is a [`TalaDbError::Storage`] error (code
+/// `Storage`), whatever the original failure was, and its message names the
+/// files. A restore's staging file can hold the restored data, unencrypted
+/// when the restore has no destination passphrase. Bindings look for this
+/// text to report the error instead of a plain cancellation.
+pub const CLEANUP_FAILED_MARKER: &str = "could not remove its temporary files";
+
+/// The error for an operation that failed with `original` and left `left`
+/// behind (or could not tell, `left` = `Err`). `what` says what the files
+/// may hold. Names files only: never key material or content.
+fn cleanup_failed(
+    original: &FileError,
+    left: Result<Vec<PathBuf>, io::Error>,
+    what: &str,
+) -> FileError {
+    let files = match left {
+        Ok(paths) => paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Err(e) => format!("unknown: they could not be listed ({e})"),
+    };
+    FileError::Engine(TalaDbError::Storage(format!(
+        "{original}, but it {CLEANUP_FAILED_MARKER} ({files}). {what} Delete them; \
+         no published file was affected"
+    )))
+}
+
+/// Report what an operation that ended with `result` left behind. Called
+/// once the operation's engine job is dropped and every release a cancel
+/// started has ended ([`Settled`]), so nothing is still removing them: a
+/// name that exists now stays.
+fn check_cleanup<T>(
+    result: Result<T, FileError>,
+    left: impl FnOnce() -> Result<Vec<PathBuf>, io::Error>,
+    what: &str,
+) -> Result<T, FileError> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) => match left() {
+            Ok(paths) if paths.is_empty() => Err(e),
+            other => Err(cleanup_failed(&e, other, what)),
+        },
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Job state: progress and cancellation
@@ -561,7 +617,9 @@ pub struct BackupFile {
 /// Refused before anything is created where the platform cannot publish or
 /// `directory` is not a directory; an engine error (key, limits, database
 /// closed); an I/O error; [`CANCELLED_MESSAGE`] after [`FileJob::cancel`].
-/// On every error the partial file is removed.
+/// On every error the partial file is removed; when that fails (or cannot be
+/// confirmed), the error is a `Storage` error naming the file (see
+/// [`CLEANUP_FAILED_MARKER`]).
 pub fn backup_to_directory(
     db: &Database,
     directory: &Path,
@@ -570,7 +628,40 @@ pub fn backup_to_directory(
     budget: StepBudget,
     job: &FileJob,
 ) -> Result<BackupFile, FileError> {
-    let _settled = Settled(job);
+    // Set once the partial file exists: (its path, its identity).
+    let mut created = None;
+    let result = {
+        let _settled = Settled(job);
+        backup_inner(db, directory, key, options, budget, job, &mut created)
+    };
+    check_cleanup(
+        result,
+        || match created {
+            None => Ok(Vec::new()),
+            Some((path, id)) => match std::fs::symlink_metadata(&path) {
+                // Another file under the name is not the job's: its own was
+                // removed (or renamed away) and only that one counts.
+                Ok(m) if m.file_type().is_file() && id.is_none_or(|id| file_id(&m) == id) => {
+                    Ok(vec![path])
+                }
+                Ok(_) => Ok(Vec::new()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(e) => Err(e),
+            },
+        },
+        "It is an incomplete, encrypted backup artifact.",
+    )
+}
+
+fn backup_inner(
+    db: &Database,
+    directory: &Path,
+    key: BackupKey<'_>,
+    options: &BackupOptions,
+    budget: StepBudget,
+    job: &FileJob,
+    created: &mut Option<(PathBuf, Option<FileId>)>,
+) -> Result<BackupFile, FileError> {
     require_publication("backup")?;
     require_directory(directory)?;
     // Key derivation (PBKDF2 for a passphrase) runs here, on this thread,
@@ -582,11 +673,23 @@ pub fn backup_to_directory(
     let partial_path = directory.join(format!("{id}.tdbk.partial"));
     let final_path = directory.join(format!("{id}.tdbk"));
     let mut file = create_new(&partial_path).map_err(|e| io_err("output", &e))?;
-    let partial = OwnedName {
-        id: file_id(&file.metadata().map_err(|e| io_err("output", &e))?),
-        path: partial_path,
-        keep: false,
+    // Recorded before anything else can fail, without an identity until it
+    // is known: any regular file under the name then counts as the job's.
+    *created = Some((partial_path.clone(), None));
+    let partial = match file.metadata() {
+        Ok(m) => OwnedName {
+            id: file_id(&m),
+            path: partial_path,
+            keep: false,
+        },
+        Err(e) => {
+            // Created a moment ago; nothing else knows the name.
+            drop(file);
+            let _ = std::fs::remove_file(&partial_path);
+            return Err(io_err("output", &e));
+        }
     };
+    *created = Some((partial.path.clone(), Some(partial.id)));
     // Refuse a location that cannot publish without risking a replacement
     // now, before the snapshot is read, not after the whole backup.
     no_replace::probe(&partial.path).map_err(|e| {
@@ -735,8 +838,10 @@ pub struct RestoredFile {
 /// # Errors
 /// Refused before anything is created where the platform cannot publish;
 /// an engine error (wrong key, tampering, truncation, limits, refused
-/// destination); an I/O error; [`CANCELLED_MESSAGE`]. On every error the
-/// job's own staging files are removed and nothing is published.
+/// destination); an I/O error; [`CANCELLED_MESSAGE`]. On every error nothing
+/// is published and the job's own staging files are removed; when that fails
+/// (or cannot be confirmed), the error is a `Storage` error naming them (see
+/// [`CLEANUP_FAILED_MARKER`]).
 pub fn restore_file(
     source: &Path,
     directory: &Path,
@@ -744,7 +849,36 @@ pub fn restore_file(
     options: &SecureRestoreOptions,
     job: &FileJob,
 ) -> Result<RestoredFile, FileError> {
-    let _settled = Settled(job);
+    // The record of every name the restore creates, once it can create any.
+    let mut created = None;
+    let result = {
+        let _settled = Settled(job);
+        restore_inner(source, directory, key, options, job, &mut created)
+    };
+    check_cleanup(
+        result,
+        || match created {
+            // Published: its names are the caller's database now (the error
+            // says so), and staging names are second names for it.
+            Some(c) if c.published() => Ok(Vec::new()),
+            Some(c) => c.remaining(),
+            None => Ok(Vec::new()),
+        },
+        "A restore's staging files can hold the restored data, unencrypted unless the \
+         restore had a destination passphrase; a `restored-…` name among them is a \
+         database whose publication could not be undone (it has no salt and cannot be \
+         opened).",
+    )
+}
+
+fn restore_inner(
+    source: &Path,
+    directory: &Path,
+    key: BackupKey<'_>,
+    options: &SecureRestoreOptions,
+    job: &FileJob,
+    created: &mut Option<Arc<CreatedNames>>,
+) -> Result<RestoredFile, FileError> {
     require_publication("restore")?;
     require_directory(directory)?;
     let (mut input, total) = open_source(source)?;
@@ -754,6 +888,8 @@ pub fn restore_file(
     // Refuses at once if the name or its salt exists; publication refuses
     // again, atomically.
     let mut restore = SecureRestoreJob::to_path(&dest, key, options)?;
+    // Staging is created later, on a push, and recorded as it is.
+    *created = Some(restore.created_names());
     job.attach(restore.cancel_token())?;
     let mut buf = Zeroizing::new(vec![0u8; READ_BLOCK]);
     let mut read = 0u64;
@@ -1106,5 +1242,481 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.to_string(), CANCELLED_MESSAGE);
         assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // RB-M4CF-02: a temporary file that cannot be removed is reported.
+    // -----------------------------------------------------------------------
+
+    /// A database with `n` documents of about 100 bytes each.
+    fn filled_db(dir: &Path, n: i64) -> Database {
+        let db = Database::open(&dir.join("src.redb")).unwrap();
+        let col = db.collection("c").unwrap();
+        let text = "x".repeat(100);
+        // One transaction: a durable commit per document is slow in debug.
+        col.insert_many(
+            (0..n)
+                .map(|i| {
+                    vec![
+                        ("i".into(), crate::Value::Int(i)),
+                        ("t".into(), crate::Value::Str(text.clone())),
+                    ]
+                })
+                .collect(),
+        )
+        .unwrap();
+        db
+    }
+
+    fn artifact(dir: &Path, n: i64, key: &[u8; 32]) -> PathBuf {
+        let db = filled_db(dir, n);
+        backup_to_directory(
+            &db,
+            dir,
+            BackupKey::Raw(key),
+            &BackupOptions::default(),
+            StepBudget::default(),
+            &FileJob::new(Stage::Backup),
+        )
+        .unwrap()
+        .path
+    }
+
+    fn entries(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[cfg(unix)]
+    fn set_mode(dir: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Makes the staging file's directory read-only as soon as the file is
+    /// created, so that removing it later fails (`EACCES`). Writing to the
+    /// open file still works.
+    #[cfg(unix)]
+    fn lock_staging_dir(path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500))
+    }
+
+    /// Whether a read-only directory really refuses changes here (not when
+    /// the tests run as root).
+    #[cfg(unix)]
+    fn read_only_dirs_hold() -> bool {
+        let dir = tempfile::tempdir().unwrap();
+        set_mode(dir.path(), 0o500);
+        let refused = File::create(dir.path().join("probe")).is_err();
+        set_mode(dir.path(), 0o700);
+        if !refused {
+            eprintln!("skipped: read-only directories do not hold for this user (root?)");
+        }
+        refused
+    }
+
+    fn assert_cleanup_error(e: &FileError, says: &str, files: &[PathBuf]) {
+        let FileError::Engine(engine) = e else {
+            panic!("expected an engine Storage error, got {e}");
+        };
+        assert_eq!(engine.code(), "Storage", "{e}");
+        let m = e.to_string();
+        assert!(m.contains(says), "{m}");
+        assert!(m.contains(CLEANUP_FAILED_MARKER), "{m}");
+        assert!(!files.is_empty());
+        // Whole list items: one path can be a prefix of another (a
+        // destination and its staging name).
+        for f in files {
+            let f = f.display().to_string();
+            assert!(
+                m.contains(&format!("{f}, ")) || m.contains(&format!("{f})")),
+                "{m} does not name {f}"
+            );
+        }
+    }
+
+    /// A restore that fails after its staging exists (a tampered final
+    /// chunk), and whose staging cannot be removed, says so and names it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_restore_reports_staging_it_could_not_remove() {
+        if !read_only_dirs_hold() {
+            return;
+        }
+        let key = [5u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        // Several chunks: the first (the manifest) authenticates and staging
+        // is created before the tampered last one fails.
+        let path = artifact(src.path(), 20_000, &key);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.len() - 40;
+        bytes[at] ^= 0x55;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let dest = tempfile::tempdir().unwrap();
+        let mut options = SecureRestoreOptions::default();
+        options.restore.prepare_staging_file = Some(lock_staging_dir);
+        let e = restore_file(
+            &path,
+            dest.path(),
+            BackupKey::Raw(&key),
+            &options,
+            &FileJob::new(Stage::Restore),
+        )
+        .unwrap_err();
+        set_mode(dest.path(), 0o700);
+        let left = entries(dest.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].contains(".restoring-"), "{left:?}");
+        assert_cleanup_error(&e, "", &[dest.path().join(&left[0])]);
+        // The original failure is kept in the message.
+        assert!(e.to_string().len() > CLEANUP_FAILED_MARKER.len() + 40);
+    }
+
+    /// Runs `restore`, cancelling `job` `times` times when the restore first
+    /// writes to its staging database. The cancel comes from the restore's own
+    /// thread (each still releases on `taladb-cancel`), with most of the
+    /// artifact unread: from another thread it could arrive too late, after
+    /// publication.
+    fn cancelled_mid_restore<T>(
+        job: &Arc<FileJob>,
+        times: usize,
+        restore: impl FnOnce() -> T,
+    ) -> T {
+        let canceller = Arc::clone(job);
+        crate::backup::tests::with_hook(
+            move |p| {
+                if p == crate::backup::restore::FaultPoint::BeginWrite {
+                    for _ in 0..times {
+                        canceller.cancel();
+                    }
+                }
+                Ok(())
+            },
+            restore,
+        )
+    }
+
+    /// The same for a cancel arriving mid-stream, with repeated cancels: the error is the
+    /// cancellation's, extended, never a plain cancellation.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_restore_reports_staging_it_could_not_remove() {
+        if !read_only_dirs_hold() {
+            return;
+        }
+        let key = [6u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 20_000, &key);
+        let dest = tempfile::tempdir().unwrap();
+        let mut options = SecureRestoreOptions::default();
+        options.restore.prepare_staging_file = Some(lock_staging_dir);
+        let job = Arc::new(FileJob::new(Stage::Restore));
+        let e = cancelled_mid_restore(&job, 3, || {
+            restore_file(&path, dest.path(), BackupKey::Raw(&key), &options, &job)
+        })
+        .unwrap_err();
+        set_mode(dest.path(), 0o700);
+        let left = entries(dest.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].contains(".restoring-"), "{left:?}");
+        assert_cleanup_error(
+            &e,
+            &format!("{CANCELLED_MESSAGE}, but it {CLEANUP_FAILED_MARKER}"),
+            &[dest.path().join(&left[0])],
+        );
+    }
+
+    /// A cancelled restore whose staging is removed keeps the plain
+    /// cancellation error, and leaves nothing.
+    #[test]
+    fn a_cancelled_restore_with_removed_staging_reports_a_plain_cancel() {
+        let key = [8u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 20_000, &key);
+        let dest = tempfile::tempdir().unwrap();
+        let job = Arc::new(FileJob::new(Stage::Restore));
+        let options = SecureRestoreOptions::default();
+        let e = cancelled_mid_restore(&job, 1, || {
+            restore_file(&path, dest.path(), BackupKey::Raw(&key), &options, &job)
+        })
+        .unwrap_err();
+        let m = e.to_string();
+        assert!(m.contains(CANCELLED_MESSAGE), "{m}");
+        assert!(!m.contains(CLEANUP_FAILED_MARKER), "{m}");
+        assert!(entries(dest.path()).is_empty());
+    }
+
+    /// A storage backend that, on the first read after a backup wrote its
+    /// first bytes, makes the backup's directory read-only and cancels the
+    /// job. It does both on the backup's own thread, with most of the database
+    /// unread: from another thread, the backup could reach publication between
+    /// the two (seen on a CI emulator).
+    #[cfg(unix)]
+    struct CancelMidRead {
+        inner: crate::engine::RedbBackend,
+        job: Arc<FileJob>,
+        out: PathBuf,
+    }
+
+    #[cfg(unix)]
+    struct CancelMidReadTxn {
+        inner: Box<dyn crate::engine::ReadTxn + Send>,
+        job: Arc<FileJob>,
+        out: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl crate::engine::StorageBackend for CancelMidRead {
+        fn begin_write(&self) -> Result<Box<dyn crate::engine::WriteTxn + '_>, TalaDbError> {
+            self.inner.begin_write()
+        }
+        fn begin_read(&self) -> Result<Box<dyn crate::engine::ReadTxn + '_>, TalaDbError> {
+            self.inner.begin_read()
+        }
+        fn begin_owned_read(&self) -> Result<Box<dyn crate::engine::ReadTxn + Send>, TalaDbError> {
+            Ok(Box::new(CancelMidReadTxn {
+                inner: self.inner.begin_owned_read()?,
+                job: Arc::clone(&self.job),
+                out: self.out.clone(),
+            }))
+        }
+    }
+
+    #[cfg(unix)]
+    impl crate::engine::ReadTxn for CancelMidReadTxn {
+        fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, TalaDbError> {
+            self.inner.get(table, key)
+        }
+        fn range(
+            &self,
+            table: &str,
+            start: std::ops::Bound<&[u8]>,
+            end: std::ops::Bound<&[u8]>,
+        ) -> Result<crate::engine::KvPairs, TalaDbError> {
+            self.inner.range(table, start, end)
+        }
+        fn scan_all(&self, table: &str) -> Result<crate::engine::KvPairs, TalaDbError> {
+            self.inner.scan_all(table)
+        }
+        fn list_tables(&self) -> Result<Vec<String>, TalaDbError> {
+            self.inner.list_tables()
+        }
+        fn count_entries(&self, table: &str) -> Result<u64, TalaDbError> {
+            self.inner.count_entries(table)
+        }
+        fn scan(
+            &self,
+            table: &str,
+            start: std::ops::Bound<&[u8]>,
+            end: std::ops::Bound<&[u8]>,
+            f: crate::engine::ScanFn<'_>,
+        ) -> Result<(), TalaDbError> {
+            if self.job.progress().bytes > 0 && !self.job.is_cancelled() {
+                set_mode(&self.out, 0o500);
+                self.job.cancel();
+                self.job.cancel();
+            }
+            self.inner.scan(table, start, end, f)
+        }
+    }
+
+    /// A cancelled backup whose partial file cannot be removed says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_backup_reports_a_partial_file_it_could_not_remove() {
+        if !read_only_dirs_hold() {
+            return;
+        }
+        let src = tempfile::tempdir().unwrap();
+        drop(filled_db(src.path(), 5_000));
+        let out = tempfile::tempdir().unwrap();
+        let job = Arc::new(FileJob::new(Stage::Backup));
+        let db = Database::open_with_backend(Box::new(CancelMidRead {
+            inner: crate::engine::RedbBackend::open(&src.path().join("src.redb")).unwrap(),
+            job: Arc::clone(&job),
+            out: out.path().to_path_buf(),
+        }))
+        .unwrap();
+        let e = backup_to_directory(
+            &db,
+            out.path(),
+            BackupKey::Raw(&[4u8; 32]),
+            &BackupOptions::default(),
+            StepBudget {
+                max_bytes: 1024,
+                max_records: 8,
+            },
+            &job,
+        )
+        .unwrap_err();
+        set_mode(out.path(), 0o700);
+        let left = entries(out.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].ends_with(".tdbk.partial"), "{left:?}");
+        assert_cleanup_error(
+            &e,
+            &format!("{CANCELLED_MESSAGE}, but it {CLEANUP_FAILED_MARKER}"),
+            &[out.path().join(&left[0])],
+        );
+        // Still removable once the directory allows it, through the API.
+        assert!(remove_artifact(&out.path().join(&left[0])).unwrap());
+    }
+
+    /// A refusal before anything is created is reported unchanged.
+    #[test]
+    fn a_refusal_before_any_file_is_unchanged() {
+        let src = tempfile::tempdir().unwrap();
+        let db = filled_db(src.path(), 1);
+        let not_dir = src.path().join("src.redb");
+        let e = backup_to_directory(
+            &db,
+            &not_dir,
+            BackupKey::Raw(&[4u8; 32]),
+            &BackupOptions::default(),
+            StepBudget::default(),
+            &FileJob::new(Stage::Backup),
+        )
+        .unwrap_err();
+        assert!(!e.to_string().contains(CLEANUP_FAILED_MARKER));
+        let e = restore_file(
+            &src.path().join("missing.tdbk"),
+            src.path(),
+            BackupKey::Raw(&[4u8; 32]),
+            &SecureRestoreOptions::default(),
+            &FileJob::new(Stage::Restore),
+        )
+        .unwrap_err();
+        assert!(!e.to_string().contains(CLEANUP_FAILED_MARKER));
+    }
+
+    /// Review R1: a directory that can be written but not listed (mode
+    /// 0300) does not turn a removed staging file into a reported one.
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_staging_file_is_not_reported_in_an_unlistable_directory() {
+        if !read_only_dirs_hold() {
+            return;
+        }
+        let key = [5u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 20_000, &key);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.len() - 40;
+        bytes[at] ^= 0x55;
+        std::fs::write(&path, &bytes).unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        set_mode(dest.path(), 0o300);
+        let e = restore_file(
+            &path,
+            dest.path(),
+            BackupKey::Raw(&key),
+            &SecureRestoreOptions::default(),
+            &FileJob::new(Stage::Restore),
+        )
+        .unwrap_err();
+        set_mode(dest.path(), 0o700);
+        assert!(!e.to_string().contains(CLEANUP_FAILED_MARKER), "{e}");
+        assert!(entries(dest.path()).is_empty());
+    }
+
+    /// Review R3: publication fails after the database got its name (the
+    /// salt link fails) and the rollback cannot remove that name: the
+    /// destination name is reported with the staging names.
+    #[cfg(unix)]
+    #[test]
+    fn a_rollback_that_cannot_remove_the_linked_database_reports_it() {
+        use crate::backup::restore::FaultPoint;
+        if !read_only_dirs_hold() {
+            return;
+        }
+        let key = [6u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 50, &key);
+        let dest = tempfile::tempdir().unwrap();
+        let locked = dest.path().to_path_buf();
+        let mut options = SecureRestoreOptions::default();
+        options.restore.destination_passphrase = Some("new pass".to_owned().into());
+        let e = crate::backup::tests::with_hook(
+            move |p| {
+                if p == FaultPoint::LinkSalt {
+                    set_mode(&locked, 0o500);
+                    return Err(io::Error::other("injected salt link failure"));
+                }
+                Ok(())
+            },
+            || {
+                restore_file(
+                    &path,
+                    dest.path(),
+                    BackupKey::Raw(&key),
+                    &options,
+                    &FileJob::new(Stage::Restore),
+                )
+            },
+        )
+        .unwrap_err();
+        set_mode(dest.path(), 0o700);
+        let left = entries(dest.path());
+        // The destination name, the staging salt, and (where publication is a
+        // hard link) the staging database name. On Android publication is a
+        // no-replace rename, so the staging database name is already gone.
+        let expected = if cfg!(target_os = "android") { 2 } else { 3 };
+        assert_eq!(left.len(), expected, "{left:?}");
+        let linked: Vec<_> = left.iter().filter(|n| !n.contains(".restoring-")).collect();
+        assert_eq!(linked.len(), 1, "{left:?}");
+        assert!(linked[0].starts_with("restored-"));
+        let files: Vec<PathBuf> = left.iter().map(|n| dest.path().join(n)).collect();
+        assert_cleanup_error(&e, "injected salt link failure", &files);
+        assert!(!e.to_string().contains("new pass"));
+    }
+
+    /// Review R2: a restore that published and then failed (its directory
+    /// sync), and could not remove its staging names, keeps its own error:
+    /// the database is the caller's and the staging names are second names
+    /// for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_published_restore_keeps_its_own_error() {
+        use crate::backup::restore::FaultPoint;
+        let key = [7u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 50, &key);
+        let dest = tempfile::tempdir().unwrap();
+        let e = crate::backup::tests::with_hook(
+            |p| match p {
+                FaultPoint::SyncDir => Err(io::Error::other("injected sync failure")),
+                FaultPoint::RemoveStaging => Err(io::Error::other("injected removal failure")),
+                _ => Ok(()),
+            },
+            || {
+                restore_file(
+                    &path,
+                    dest.path(),
+                    BackupKey::Raw(&key),
+                    &SecureRestoreOptions {
+                        allow_plaintext_destination: true,
+                        ..SecureRestoreOptions::default()
+                    },
+                    &FileJob::new(Stage::Restore),
+                )
+            },
+        )
+        .unwrap_err();
+        let m = e.to_string();
+        assert!(m.contains("published the database"), "{m}");
+        assert!(!m.contains(CLEANUP_FAILED_MARKER), "{m}");
+        let left = entries(dest.path());
+        assert!(
+            left.iter()
+                .any(|n| n.starts_with("restored-") && !n.contains(".restoring-")),
+            "{left:?}"
+        );
     }
 }

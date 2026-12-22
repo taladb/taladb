@@ -66,8 +66,8 @@ export declare class BackupJob {
   /**
    * Request cancellation. The job stops at its next step (key derivation
    * cannot be interrupted; a cancel during it applies when it ends) and
-   * removes what it created; its result then rejects. Idempotent; does
-   * nothing once the job has ended.
+   * removes what it created; its result then rejects (naming any file it
+   * could not remove). Idempotent; does nothing once the job has ended.
    */
   cancel(): void
 }

@@ -4,7 +4,7 @@
 // built. Lifecycle and path cases live in the binding's own tests
 // (packages/bindings/node/tests/backup.test.mjs).
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createWriteStream, existsSync, mkdtempSync, openAsBlob, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, createWriteStream, existsSync, mkdtempSync, openAsBlob, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -123,6 +123,48 @@ describe.skipIf(!nativeAvailable)('Node.js backup (native engine)', { timeout: 6
     await expect(verifyBackup({ path: join(dir, 'x.tdbk') }, { passphrase: PASS, signal: already.signal })).rejects.toThrow(/abort/i);
     await db.close();
   });
+
+  // RB-M4CF-02. Removing the partial file fails because its directory turns
+  // read-only mid-job (POSIX only; root ignores directory permissions).
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'an abort whose partial file cannot be removed rejects with that error, naming it',
+    async () => {
+      // Large enough that the abort lands long before the backup publishes.
+      const db = await seeded(60_000);
+      const out = mkdtempSync(join(tmpdir(), 'taladb-m5a-left-'));
+      const ac = new AbortController();
+      const pending = db.backup({ key: new Uint8Array(32).fill(3), stepBytes: 1024, directory: out, signal: ac.signal });
+      const outcome = pending.then(() => null, (e: Error) => e);
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const t0 = Date.now();
+          const tick = () => {
+            // Past the location probe once the partial file has content.
+            const partial = readdirSync(out).find(f => f.endsWith('.tdbk.partial'));
+            if (partial && statSync(join(out, partial), { throwIfNoEntry: false })?.size) return resolve();
+            if (Date.now() - t0 > 30_000) return reject(new Error('the partial file never appeared'));
+            setTimeout(tick, 1);
+          };
+          tick();
+        });
+        chmodSync(out, 0o500);
+        ac.abort(new Error('stop now'));
+        const e = await outcome;
+        expect(e).toBeInstanceOf(Error);
+        expect(e!.message).not.toBe('stop now');
+        expect(e!.message).toMatch(/^Storage: .*backup job was cancelled, but it could not remove its temporary files \(.*\.tdbk\.partial\)/);
+        chmodSync(out, 0o700);
+        const left = readdirSync(out);
+        expect(left).toHaveLength(1);
+        expect(e!.message).toContain(join(out, left[0]));
+        await expect(removeBackupFile({ path: join(out, left[0]) })).resolves.toBe(true);
+      } finally {
+        chmodSync(out, 0o700);
+        rmSync(out, { recursive: true, force: true });
+        await db.close();
+      }
+    },
+  );
 
   describe('transport: the documented Node recipe against a local object server', () => {
     let srv: ObjectServer;

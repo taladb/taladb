@@ -116,6 +116,49 @@ it('reports progress from job status and turns an abort into a native cancel', a
   expect(tools.call).toHaveBeenCalledWith('toolJobCancel', [expect.stringMatching(/^rn-/)]);
 });
 
+it('an abort whose job could not remove its temporary files rejects with that error, not an AbortError', async () => {
+  const left = 'storage error: backup job was cancelled, but it could not remove its temporary files (/data/app/files/restored-x.restoring-ab). A restore\'s staging file can hold the restored data.';
+  let reject!: (e: unknown) => void;
+  const tools = stubTools({
+    callAsync: (_op: string, args: any[]) => {
+      tools.status.set(args[0].jobId, { state: 'running', stage: 'restore', bytes: 10, totalBytes: 100 });
+      return new Promise((_, rj) => { reject = rj; });
+    },
+    call: (op: string, args: any[]) => {
+      if (op === 'toolJobStatus') return tools.status.get(args[0]) ?? { state: 'unknown' };
+      if (op === 'toolJobCancel') { tools.status.delete(args[0]); reject(left); return true; }
+    },
+  });
+  const ac = new AbortController();
+  const running = restoreBackup({ path: '/a.tdbk' }, { key: KEY, signal: ac.signal });
+  await vi.waitFor(() => expect(tools.callAsync).toHaveBeenCalled(), { timeout: 2000 });
+  ac.abort();
+  const e = await running.then(() => null, (x: Error) => x);
+  expect(e).toBeInstanceOf(Error);
+  expect(e!.name).not.toBe('AbortError');
+  expect(e!.message).toBe(left);
+});
+
+it('after an abort, only a Storage error with the marker is passed through', async () => {
+  let reject!: (e: unknown) => void;
+  const tools = stubTools({
+    callAsync: (_op: string, args: any[]) => {
+      tools.status.set(args[0].jobId, { state: 'running', stage: 'restore', bytes: 10, totalBytes: 100 });
+      return new Promise((_, rj) => { reject = rj; });
+    },
+    call: (op: string, args: any[]) => {
+      if (op === 'toolJobStatus') return tools.status.get(args[0]) ?? { state: 'unknown' };
+      // Not a Storage error: a message that merely quotes the words.
+      if (op === 'toolJobCancel') { tools.status.delete(args[0]); reject('backup source /x/could not remove its temporary files/a.tdbk: not found'); return true; }
+    },
+  });
+  const ac = new AbortController();
+  const running = restoreBackup({ path: '/a.tdbk' }, { key: KEY, signal: ac.signal });
+  await vi.waitFor(() => expect(tools.callAsync).toHaveBeenCalled(), { timeout: 2000 });
+  ac.abort();
+  await expect(running).rejects.toThrow('aborted');
+});
+
 it('native errors arrive as Error objects, and a missing tools entry says what to do', async () => {
   stubTools({ callAsync: () => Promise.reject('backup authentication failed: wrong key') });
   await expect(verifyBackup({ path: '/a.tdbk' }, { key: KEY })).rejects.toThrow('wrong key');

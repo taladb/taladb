@@ -187,6 +187,64 @@ impl Owned {
     }
 }
 
+/// Every name a restore created (staging files, and destination links not
+/// yet published), each with the identity of the file it created there, and
+/// whether it published. Shared with the caller of the restore, who checks it
+/// once the restore has ended and every cancel release has finished: a name
+/// still holding its file then stays (RB-M4CF-02). Only read; nothing here
+/// removes anything.
+#[derive(Debug, Default)]
+pub(crate) struct CreatedNames {
+    state: std::sync::Mutex<(Vec<Owned>, bool)>,
+}
+
+impl CreatedNames {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Vec<Owned>, bool)> {
+        // A Vec push and a flag: a panic elsewhere cannot leave it torn.
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn add(&self, path: &Path, id: FileId) {
+        self.lock().0.push(Owned {
+            path: path.to_path_buf(),
+            id,
+        });
+    }
+
+    fn set_published(&self) {
+        self.lock().1 = true;
+    }
+
+    /// Whether the destination was published: its names are then the
+    /// caller's database, and the staging names second names for it.
+    pub(crate) fn published(&self) -> bool {
+        self.lock().1
+    }
+
+    /// The names that still hold the file the restore created there. A name
+    /// that now holds another file is not the restore's and is left out.
+    ///
+    /// # Errors
+    /// When a name cannot be checked (not "not found"): whether it remains is
+    /// then unknown.
+    pub(crate) fn remaining(&self) -> io::Result<Vec<PathBuf>> {
+        let names: Vec<(PathBuf, FileId)> =
+            self.lock().0.iter().map(|o| (o.path.clone(), o.id)).collect();
+        let mut left = Vec::new();
+        for (path, id) in names {
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.file_type().is_file() && file_id(&m) == id => left.push(path),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(left)
+    }
+}
+
 /// Where a staging set stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PublishState {
@@ -208,6 +266,8 @@ pub(crate) struct Staging {
     linked_db: Option<Owned>,
     linked_salt: Option<Owned>,
     state: PublishState,
+    /// Where the names this set creates are recorded, if anyone asked.
+    record: Option<std::sync::Arc<CreatedNames>>,
     /// Tests only: behave like a killed process, removing nothing.
     #[cfg(test)]
     abandoned: bool,
@@ -225,6 +285,7 @@ impl Staging {
         dest: &Path,
         salt: Option<&[u8]>,
         prepare: Option<super::restore::PrepareStagingFile>,
+        record: Option<std::sync::Arc<CreatedNames>>,
     ) -> Result<(Self, File), TalaDbError> {
         refuse_existing(dest)?;
         // A platform that cannot publish at all (Android below API 30) is
@@ -251,7 +312,12 @@ impl Staging {
             .map(|m| file_id(&m))
             .map_err(|e| io_error("staging", &e));
         let db_id = match db_id {
-            Ok(id) => id,
+            Ok(id) => {
+                if let Some(r) = &record {
+                    r.add(&db_path, id);
+                }
+                id
+            }
             Err(e) => {
                 // Created by us a moment ago and nothing else knows the name.
                 let _ = std::fs::remove_file(&db_path);
@@ -289,6 +355,7 @@ impl Staging {
             linked_db: None,
             linked_salt: None,
             state: PublishState::Staged,
+            record,
             #[cfg(test)]
             abandoned: false,
         };
@@ -305,6 +372,9 @@ impl Staging {
             let written = (|| -> io::Result<FileId> {
                 let mut f = create_new(&salt_path)?;
                 let id = file_id(&f.metadata()?);
+                if let Some(r) = &staging.record {
+                    r.add(&salt_path, id);
+                }
                 staging.salt = Some(Owned {
                     path: salt_path.clone(),
                     id,
@@ -359,6 +429,9 @@ impl Staging {
 
         fault_io(FaultPoint::LinkDatabase).map_err(|e| io_error("publication", &e))?;
         link(&self.db.path, &self.dest)?;
+        if let Some(r) = &self.record {
+            r.add(&self.dest, self.db.id);
+        }
         self.linked_db = Some(Owned {
             path: self.dest.clone(),
             id: self.db.id,
@@ -376,6 +449,9 @@ impl Staging {
             sync_dir(&self.dir).map_err(|e| io_error("publication", &e))?;
             fault_io(FaultPoint::LinkSalt).map_err(|e| io_error("publication", &e))?;
             link(&salt.path, &self.dest_salt)?;
+            if let Some(r) = &self.record {
+                r.add(&self.dest_salt, salt.id);
+            }
             self.linked_salt = Some(Owned {
                 path: self.dest_salt.clone(),
                 id: salt.id,
@@ -387,6 +463,9 @@ impl Staging {
         // written to it. A failed directory sync is reported, with the
         // database in place.
         self.state = PublishState::Published;
+        if let Some(r) = &self.record {
+            r.set_published();
+        }
         let synced = fault_io(FaultPoint::SyncDir).and_then(|()| sync_dir(&self.dir));
 
         // The staging names are now second names for the published files;

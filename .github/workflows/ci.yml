@@ -807,7 +807,31 @@ jobs:
             NDK_DIR="$SDK/ndk/$NDK_VERSION"
           fi
           echo "Using NDK: $NDK_DIR"
-          ANDROID_NDK_HOME="$NDK_DIR" packages/bindings/react-native/scripts/android-emulator-smoke.sh x86_64
+          # RB-M4CF-03: build/device identity and run parameters always; after
+          # a failed run also logcat, tombstones and symbolized stacks. The
+          # script's exit status is the tests' own: nothing is retried.
+          DIAG_DIR="$RUNNER_TEMP/android-diagnostics" ANDROID_NDK_HOME="$NDK_DIR" \
+            packages/bindings/react-native/scripts/android-emulator-smoke.sh x86_64
+
+      - name: Collect the emulator log
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/android-diagnostics"
+          cp "$RUNNER_TEMP/emulator.log" "$RUNNER_TEMP/android-diagnostics/emulator.log" 2>/dev/null || true
+
+      # Uploaded on success too (small): a passing run's identity is the
+      # baseline a failing one is compared with. No secrets are used by this
+      # job; the script also drops credential-like lines before this step.
+      - name: Upload Android diagnostics
+        if: always()
+        # An artifact-service outage must not turn the job's result red.
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/android-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
 
   # ---------------------------------------------------------------------------
   # Build — WASM (wasm-pack)

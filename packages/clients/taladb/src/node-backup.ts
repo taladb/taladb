@@ -76,6 +76,25 @@ function abortError(signal: AbortSignal): Error {
   return e;
 }
 
+/**
+ * The text of the native error for a job that failed or was cancelled and
+ * could not remove (or could not confirm it removed) its own temporary
+ * files. Matches `CLEANUP_FAILED_MARKER` in the Rust core.
+ */
+const CLEANUP_FAILED_MARKER = 'could not remove its temporary files';
+
+/**
+ * Whether `e` reports temporary files left behind. Such an error is thrown
+ * as it is, even after an abort: an `AbortError` would hide files that can
+ * hold restored data.
+ */
+function leftFiles(e: Error): boolean {
+  // A Storage engine error (`Storage: storage error: …` from Node.js, the
+  // bare message from React Native) carrying the marker, not just any
+  // message that happens to contain the words (a path, say).
+  return /^(Storage: )?storage error: /.test(e.message) && e.message.includes(CLEANUP_FAILED_MARKER);
+}
+
 function asError(e: unknown): Error {
   return e instanceof Error ? e : new Error(String(e));
 }
@@ -160,7 +179,9 @@ const POLL_MS = 100;
 /**
  * Run one native job: report progress by polling its status and turn an
  * abort into a native cancel. The job stops at its next step (key derivation
- * cannot be interrupted) and removes what it created.
+ * cannot be interrupted) and removes what it created. If it cannot remove
+ * them, the result rejects with that error (naming the files), not an
+ * `AbortError`.
  */
 async function runJob<T>(
   options: { signal?: AbortSignal; onProgress?: (p: BackupProgress) => void },
@@ -193,8 +214,9 @@ async function runJob<T>(
   try {
     return finish(await result);
   } catch (e) {
-    if (signal?.aborted) throw abortError(signal);
-    throw asError(e);
+    const error = asError(e);
+    if (signal?.aborted && !leftFiles(error)) throw abortError(signal);
+    throw error;
   } finally {
     done = true;
     if (timer !== undefined) clearTimeout(timer);
