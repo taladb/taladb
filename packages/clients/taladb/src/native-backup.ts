@@ -122,22 +122,18 @@ function abortError(signal: AbortSignal): Error {
 }
 
 /**
- * The text of the native error for a job that failed or was cancelled and
- * could not remove (or could not confirm it removed) its own temporary
- * files. Matches `CLEANUP_FAILED_MARKER` in the Rust core.
+ * Whether `e` is the engine's own cancellation error: the job stopped because
+ * it was cancelled, published nothing and removed what it created. Only that
+ * becomes an `AbortError`. Every other error is the job's real outcome, and an
+ * abort does not replace it: temporary files it could not remove, a restore
+ * that published its database and then failed, or a failure that came before
+ * the abort. The whole message is compared, so a path or another error that
+ * contains the words does not match. Matches `CANCELLED_MESSAGE` in the Rust
+ * core, alone or behind the prefixes of an engine error (`InvalidOperation: `
+ * from Node.js only).
  */
-const CLEANUP_FAILED_MARKER = 'could not remove its temporary files';
-
-/**
- * Whether `e` reports temporary files left behind. Such an error is thrown
- * as it is, even after an abort: an `AbortError` would hide files that can
- * hold restored data.
- */
-function leftFiles(e: Error): boolean {
-  // A Storage engine error (`Storage: storage error: …` from Node.js, the
-  // bare message from React Native) carrying the marker, not just any
-  // message that happens to contain the words (a path, say).
-  return /^(Storage: )?storage error: /.test(e.message) && e.message.includes(CLEANUP_FAILED_MARKER);
+function wasCancelled(e: Error): boolean {
+  return /^(InvalidOperation: )?(invalid operation: )?backup job was cancelled$/.test(e.message);
 }
 
 /** The native layer rejects with a string; give callers an Error. */
@@ -231,8 +227,9 @@ const POLL_MS = 100;
 /**
  * Run one native job: start it, report progress by polling its status, and
  * turn an abort into a native cancel. The cancel is honoured within one step;
- * the job then removes everything it created. If it cannot remove them, the
- * result rejects with that error (naming the files), not an `AbortError`.
+ * the job then removes everything it created, and the result rejects with an
+ * `AbortError`. A job that ended any other way keeps its own result or error
+ * (see `wasCancelled`), however late or often the signal is aborted.
  */
 async function runJob<T>(
   t: ToolsHost,
@@ -269,7 +266,7 @@ async function runJob<T>(
     return await running;
   } catch (e) {
     const error = asError(e);
-    if (signal?.aborted && !leftFiles(error)) throw abortError(signal);
+    if (signal?.aborted && wasCancelled(error)) throw abortError(signal);
     throw error;
   } finally {
     done = true;
