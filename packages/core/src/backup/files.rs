@@ -1596,7 +1596,11 @@ mod tests {
         .unwrap_err();
         set_mode(dest.path(), 0o700);
         let left = entries(dest.path());
-        assert_eq!(left.len(), 3, "{left:?}");
+        // The destination name, the staging salt, and (where publication is a
+        // hard link) the staging database name. On Android publication is a
+        // no-replace rename, so the staging database name is already gone.
+        let expected = if cfg!(target_os = "android") { 2 } else { 3 };
+        assert_eq!(left.len(), expected, "{left:?}");
         let linked: Vec<_> = left.iter().filter(|n| !n.contains(".restoring-")).collect();
         assert_eq!(linked.len(), 1, "{left:?}");
         assert!(linked[0].starts_with("restored-"));
