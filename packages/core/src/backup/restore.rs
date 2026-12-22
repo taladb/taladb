@@ -146,14 +146,15 @@ impl RestoreJob {
     }
 
     /// Restore into a new database file at `dest`. Refuses if `dest` or its
-    /// salt sidecar exists.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// salt sidecar exists. (The crate itself restores through
+    /// `to_path_recorded`; this entry point is for tests and benchmarks.)
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "backup-internals")))]
     pub fn to_path(dest: &std::path::Path, options: &RestoreOptions) -> Result<Self, TalaDbError> {
         Self::to_path_recorded(dest, options, None)
     }
 
-    /// [`to_path`](Self::to_path), recording every name it creates in
-    /// `record` (see [`super::publish::CreatedNames`]).
+    /// Restore into a new database file at `dest`, recording every name it
+    /// creates in `record` (see [`super::publish::CreatedNames`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn to_path_recorded(
         dest: &std::path::Path,
