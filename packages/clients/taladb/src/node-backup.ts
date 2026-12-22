@@ -89,7 +89,10 @@ const CLEANUP_FAILED_MARKER = 'could not remove its temporary files';
  * hold restored data.
  */
 function leftFiles(e: Error): boolean {
-  return e.message.includes(CLEANUP_FAILED_MARKER);
+  // A Storage engine error (`Storage: storage error: …` from Node.js, the
+  // bare message from React Native) carrying the marker, not just any
+  // message that happens to contain the words (a path, say).
+  return /^(Storage: )?storage error: /.test(e.message) && e.message.includes(CLEANUP_FAILED_MARKER);
 }
 
 function asError(e: unknown): Error {
