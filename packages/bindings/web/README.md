@@ -16,17 +16,18 @@ Browser WASM bindings for TalaDB — persistent local-first storage via WASM + O
 
 ## Browser support
 
-| Browser | OPFS (persistent) | In-memory fallback |
-|---------|-------------------|-------------------|
-| Chrome 109+ | ✅ | ✅ |
-| Edge 109+ | ✅ | ✅ |
-| Safari 16.4+ | ✅ | ✅ |
-| Firefox 111+ | ✅ | ✅ |
-| Firefox 89–110 | — | ✅ |
+| Browser | Storage |
+|---------|---------|
+| Chrome, Edge 109+ | OPFS |
+| Safari 16.4+ | OPFS |
+| Firefox 114+ | OPFS |
+| Chrome, Edge 91–101 | IndexedDB snapshot (at most 32 MiB) |
 
-The module is built with WebAssembly SIMD, which does not instantiate on
-engines that lack it. That sets the floor at Safari 16.4, Chrome 91 and
-Firefox 89 regardless of storage backend.
+Other versions cannot open a database: Chrome 102–107 have an earlier,
+incompatible form of OPFS (108 is not supported either), and Firefox before 114 has no module workers. Older
+engines lack WebAssembly SIMD, which the module needs to load.
+
+On Android, encrypted backup and restore need Chrome 132 or later.
 
 ## Installation
 

@@ -22,8 +22,8 @@ core used on every other platform. Data is persisted to the
 | Feature | Chrome | Firefox | Safari |
 |---|---|---|---|
 | WASM + SIMD (required to load) | 91+ | 89+ | 16.4+ |
-| OPFS (fastest persistence) | 91+ | 111+ | 16.4+ |
-| IndexedDB fallback (persistence without OPFS) | 91+ | 89+ | 16.4+ |
+| OPFS (fastest persistence) | 109+ | 114+ | 16.4+ |
+| IndexedDB fallback (persistence without OPFS) | 91–101 | – | – |
 
 The module is built with WebAssembly SIMD (`+simd128`), which the vector
 scoring loops rely on — without it the browser runs them scalar and vector
@@ -31,6 +31,12 @@ search is roughly twice as slow. A WASM module using SIMD does not instantiate
 at all on an engine that lacks it, so SIMD support, not OPFS, sets the floor in
 every row above. Safari gained it in 16.4; Chrome in 91 and Firefox in 89, both
 of which predate their OPFS support.
+
+**Chrome 102–108 (and browsers built on them) cannot open a database.** Versions
+102–107 have an early form of the OPFS access handle whose methods are
+asynchronous, and 108 is not supported either. `openDB` fails with an error, and
+works again once the browser is updated. **Firefox 89–113 cannot either**:
+TalaDB runs in a module worker, which Firefox supports from 114.
 
 On browsers without OPFS, TalaDB automatically falls back to an
 IndexedDB-backed in-memory database. Data still persists across page reloads.
@@ -45,8 +51,60 @@ there but the browser refuses to store data in it, `openDB` fails with the
 browser's error instead of switching to IndexedDB, because a different backend
 would silently open a different (empty) database. We have seen this in WebKit
 sessions without persistent storage, such as an automated browser's temporary
-profile ("The operation failed for an unknown transient reason"); private
-browsing windows may behave the same way.
+profile ("The operation failed for an unknown transient reason") and in Firefox
+private windows ("Security error when calling GetDirectory").
+
+### When a browser gains OPFS
+
+TalaDB picks the backend each time it opens a database, and never moves data
+from one to the other. A database made in the IndexedDB fallback therefore
+**looks empty after the browser is updated to a version with OPFS** (for
+example, Chrome 101 to a current version): `openDB` creates a new, empty OPFS
+database with the same name. Nothing is lost. The old data stays in the
+IndexedDB database `taladb`, object store `snapshots`, under the database's name.
+
+- `(await db.storageInfo()).storage` says which backend is in use: `'opfs'` or
+  `'indexeddb'`. If your users may have used the fallback, record it, and check
+  for an old snapshot when it changes to `'opfs'`.
+- The simplest safe path is a backup made while the fallback is still in use
+  (`db.backup()`), restored with `restoreBackup()` after the update.
+- After the update, copy the documents out of the old snapshot, before your app
+  writes to the new database:
+
+```ts
+import init, { TalaDBWasm } from '@taladb/web'
+import { openDB } from 'taladb'
+
+const idb = await new Promise<IDBDatabase>((resolve, reject) => {
+  const req = indexedDB.open('taladb', 1)
+  // TalaDB's own layout. Without this, a browser that never used the fallback
+  // would get an empty database that the fallback cannot use later.
+  req.onupgradeneeded = () => req.result.createObjectStore('snapshots')
+  req.onsuccess = () => resolve(req.result)
+  req.onerror = () => reject(req.error)
+})
+const snapshot = await new Promise<Uint8Array | undefined>((resolve, reject) => {
+  const req = idb.transaction('snapshots').objectStore('snapshots').get('notes.db')
+  req.onsuccess = () => resolve(req.result)
+  req.onerror = () => reject(req.error)
+})
+idb.close()
+
+if (snapshot) {
+  await init()
+  const old = TalaDBWasm.openWithSnapshot(snapshot)
+  const db = await openDB('notes.db')
+  // Once per collection. Document ids are kept. Create your indexes again.
+  await db.collection('notes').insertMany(old.collection('notes').find(null))
+}
+```
+
+One `insertMany` accepts at most 32 MiB, so split a large collection into
+batches. `Bytes` values, which only a backup from another platform can contain,
+do not survive this copy: use a backup for those. Compare the document counts
+before you delete the old snapshot. The IndexedDB
+database `taladb` holds the snapshots of all your fallback databases, so delete
+only the one key, not the whole database.
 
 
 ## Storage cache
