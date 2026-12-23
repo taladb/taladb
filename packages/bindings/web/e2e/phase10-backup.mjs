@@ -334,25 +334,32 @@ export async function run(browser, r) {
       await a.remove(); await b.remove();
       const other = await openDB('bk-close.db');
       await other.collection('x').insertMany(Array.from({ length: 3000 }, (_, i) => ({ i, pad: 'y'.repeat(500) })));
-      // Close at the first progress report, with small steps so hundreds
+      // Close at the first progress report, with small steps so many
       // remain: a fixed delay raced the backup, which a fast machine finished
       // before the close arrived (first CI run).
       let closing = null;
       const p = window.__bk.rejection(other.backup({
         key: window.__bk.RAW_KEY,
-        stepBytes: 4096,
+        stepBytes: 65536,
         onProgress: () => { closing ??= other.close(); },
       }));
       const closeErr = await p;
       await closing;
       await new Promise((res) => setTimeout(res, 100));
-      return { cancelErr, afterCancel, twoDistinct, closeErr, afterClose: await partials(), srcUsable: await db.collection('docs').count() };
+      // A failure that the application ignores must not be swallowed.
+      const unhandled = new Promise((res) => {
+        const timer = setTimeout(() => res(null), 5_000);
+        window.addEventListener('unhandledrejection', (e) => { e.preventDefault(); clearTimeout(timer); res(String(e.reason?.message)); }, { once: true });
+      });
+      void db.backup({ key: new Uint8Array(3) });
+      return { unhandled: await unhandled, cancelErr, afterCancel, twoDistinct, closeErr, afterClose: await partials(), srcUsable: await db.collection('docs').count() };
     });
     r.ok(out.cancelErr !== null, `abort rejects (${out.cancelErr})`);
     r.eq(out.afterCancel, 0, 'no partial file after cancel');
     r.ok(out.twoDistinct, 'two simultaneous backups produce two distinct artifacts');
-    r.ok(out.closeErr !== null, `closing the database ends its backup (${(out.closeErr ?? '').slice(0, 80)})`);
+    r.ok(/database closed/.test(out.closeErr ?? ''), `closing the database ends its backup (${(out.closeErr ?? 'no error').slice(0, 80)})`);
     r.eq(out.afterClose, 0, 'no partial file after close');
+    r.ok(/32 bytes/.test(out.unhandled ?? ''), `an ignored failure is an unhandled rejection (${out.unhandled})`);
     r.eq(out.srcUsable, 180, 'the source stays usable');
   });
 
@@ -394,14 +401,12 @@ export async function run(browser, r) {
       const root = await navigator.storage.getDirectory();
       const results = {};
       // 1. A database already holds the generated name: refused, untouched.
-      const victim = await root.getFileHandle('taladb_restored-collision.redb', { create: true });
-      const w = await victim.createWritable(); await w.write(new Uint8Array([1, 2, 3, 4, 5])); await w.close();
+      await window.writeRootFile('taladb_restored-collision.redb', new Uint8Array([1, 2, 3, 4, 5]));
       const shaBefore = await window.__bk.fileSha('taladb_restored-collision.redb');
       results.collision = await window.__bk.rejection(window.__bk.rawRestore('?forceName=restored-collision', art.file, { rawKey: K }));
       results.collisionIntact = shaBefore === await window.__bk.fileSha('taladb_restored-collision.redb');
       // 2. Only a stray salt holds the name: refused too (never adopt it).
-      const salt = await root.getFileHandle('taladb_restored-saltonly.redb.salt', { create: true });
-      const sw = await salt.createWritable(); await sw.write(new Uint8Array(16)); await sw.close();
+      await window.writeRootFile('taladb_restored-saltonly.redb.salt', new Uint8Array(16));
       results.saltOnly = await window.__bk.rejection(window.__bk.rawRestore('?forceName=restored-saltonly', art.file, { rawKey: K }));
       // 3. Another context holds the lock for the name: refused.
       let release;
@@ -443,6 +448,75 @@ export async function run(browser, r) {
       r.ok(out[fault].err !== null, `${fault}: restore fails (${(out[fault].err ?? '').slice(0, 60)})`);
       r.eq(out[fault].published, 0, `${fault}: nothing published`);
     }
+  });
+
+  // RB-M5AF-01: a job that cannot remove its own OPFS files says so, instead of
+  // reporting a clean cancellation or only its first error.
+  await r.test('a cancelled or failed job that cannot remove its temporary files names them', async (r) => {
+    const art = await page.evaluate(async () => {
+      const a = await window.src.backup({ key: window.__bk.RAW_KEY });
+      return { name: a.name, bytes: [...new Uint8Array(await a.file.arrayBuffer())] };
+    });
+    const faulty = await newTab(browser, { label: 'B-cleanup', query: '?workerFault=cleanup' });
+    await install(faulty);
+    const out = await faulty.evaluate(async ({ bytes, name }) => {
+      const { openDB, restoreBackup } = window.taladb;
+      const K = window.__bk.RAW_KEY;
+      const blob = new Blob([new Uint8Array(bytes)]);
+      const files = async (re) => (await window.__bk.tree()).filter(([p]) => re.test(p)).map(([p]) => p);
+      const temporary = /^\.taladb-restore\/.*db\.redb$|\.tdbk\.partial$/;
+      const failure = async (work) => {
+        const pre = new Set(await files(temporary));
+        const published = (await files(/^taladb_restored-/)).length;
+        let error = null;
+        try { await work(); } catch (e) { error = { name: e.name, message: String(e.message) }; }
+        return { error, left: (await files(temporary)).filter((p) => !pre.has(p)), published: (await files(/^taladb_restored-/)).length - published };
+      };
+      const results = {};
+      results.restoreAbort = await failure(() => {
+        const c = new AbortController();
+        return restoreBackup(blob, { key: K, signal: c.signal, onProgress: () => c.abort() });
+      });
+      const damaged = await window.__bk.mutate(blob, blob.size - 40);
+      results.restoreDamaged = await failure(() => restoreBackup(damaged, { key: K }));
+      const db = await openDB('bk-cleanup');
+      await db.collection('c').insertMany(Array.from({ length: 300 }, (_, i) => ({ i, pad: 'z'.repeat(400) })));
+      results.backupAbort = await failure(() => {
+        const c = new AbortController();
+        return db.backup({ key: K, stepBytes: 65536, signal: c.signal, onProgress: () => c.abort() });
+      });
+      // The database closes while its backup runs, with and without an abort.
+      for (const abort of [true, false]) {
+        const other = await openDB('bk-cleanup-close');
+        if (abort) await other.collection('c').insertMany(Array.from({ length: 300 }, (_, i) => ({ i, pad: 'z'.repeat(400) })));
+        let closed = null;
+        results[abort ? 'backupAbortClose' : 'backupClose'] = await failure(() => {
+          const c = new AbortController();
+          return other.backup({ key: K, stepBytes: 65536, signal: c.signal, onProgress: () => { if (abort) c.abort(); closed ??= other.close(); } });
+        });
+        await closed;
+      }
+      await db.close();
+      // This context has no fault: clean up by hand, as the guide says.
+      const root = await navigator.storage.getDirectory();
+      const backups = await root.getDirectoryHandle('.taladb-backups');
+      for (const job of ['backupAbort', 'backupAbortClose', 'backupClose']) {
+        for (const p of results[job].left) await backups.removeEntry(p.split('/').pop());
+      }
+      await backups.removeEntry(name);
+      await root.removeEntry('.taladb-restore', { recursive: true });
+      return results;
+    }, art);
+    for (const [job, res] of Object.entries(out)) {
+      r.eq(res.left.length, 1, `${job}: the fault left one temporary file`);
+      r.eq(res.published, 0, `${job}: nothing published`);
+      const named = (res.left[0] ?? '?').replace(/\/db\.redb$/, '');
+      r.ok(res.error?.message.includes('could not remove its temporary files') && res.error.message.includes(named),
+        `${job}: the error names what it left (${(res.error?.message ?? 'none').slice(0, 90)})`);
+      r.ok(res.error?.name !== 'AbortError', `${job}: not reported as a clean cancellation`);
+    }
+    r.ok(/authenticat|damaged|wrong key|tamper/i.test(out.restoreDamaged.error?.message ?? ''), 'the original failure is still reported');
+    await faulty.close();
   });
 
   await r.test('concurrent restores get distinct identities; reopen after restore', async (r) => {

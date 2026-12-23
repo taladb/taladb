@@ -2,13 +2,16 @@
 // `browser` whose pages are real browser tabs opened by the OS, offering
 // just what the phase modules use (evaluate, close). For browsers that no
 // automation library drives, such as Safari. Results must be JSON.
+// `openWith` is the command that opens a URL: the default opens a tab in
+// `app`; a phone's browser takes e.g. `xcrun simctl openurl <device>` or
+// `adb shell am start -a android.intent.action.VIEW -d`.
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { request } from 'node:http';
 import { ORIGIN } from './lib.mjs';
 
 let tabs = 0;
-export function bridgeBrowser({ app = 'Safari' } = {}) {
+export function bridgeBrowser({ app = 'Safari', openWith = ['open', '-g', '-a', app] } = {}) {
   return {
     async newPage() {
       // Unguessable: the bridge evaluates whatever is posted for a tab id, and
@@ -29,8 +32,11 @@ export function bridgeBrowser({ app = 'Safari' } = {}) {
       });
       const page = {
         on() {},
-        async goto() {
-          execFile('open', ['-a', app, `${ORIGIN}/bridge/page.html?tab=${tab}`]);
+        async goto(url = '') {
+          // Keep the page's own query (`?workerFault=…`).
+          const query = new URL(url, ORIGIN).search.replace('?', '&');
+          const [cmd, ...args] = openWith;
+          execFile(cmd, [...args, `${ORIGIN}/bridge/page.html?tab=${tab}${query}`]);
           await post('wait-hello', {});
         },
         async waitForFunction() {},
