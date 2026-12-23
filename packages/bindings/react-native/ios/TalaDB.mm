@@ -21,6 +21,11 @@
  *     the CallInvoker then comes from `getTurboModule:`'s params). It only
  *     does so for modules that implement `getTurboModule:`, so that is
  *     implemented here with the Codegen spec.
+ *   - RN 0.73–0.74 with the New Architecture: the module comes from
+ *     `getTurboModule:` too, but there are no JSI bindings, so the runtime
+ *     comes from the current bridge as below (in 0.74 bridgeless mode, its
+ *     proxy). The opt-in bridgeless mode of 0.73 has no current bridge, so
+ *     calls are rejected there.
  *   - Legacy bridge (RN < 0.82 with the New Architecture disabled):
  *     `RCTCxxBridge` exposes `runtime` and `jsCallInvoker`.
  *
@@ -37,10 +42,12 @@
 #if defined(RCT_NEW_ARCH_ENABLED) && __has_include(<ReactCommon/RCTTurboModuleWithJSIBindings.h>)
 #define TALADB_USE_JSI_BINDINGS 1
 #import <ReactCommon/RCTTurboModuleWithJSIBindings.h>
-#import <TalaDB/TalaDB.h> // Codegen: NativeTalaDBSpecJSI
 #else
 #define TALADB_USE_JSI_BINDINGS 0
 #import <React/RCTBridge+Private.h>
+#endif
+#ifdef RCT_NEW_ARCH_ENABLED
+#import <TalaDB/TalaDB.h> // Codegen: NativeTalaDBSpecJSI
 #endif
 
 #include "../cpp/TalaDBHostObject.h"
@@ -76,15 +83,21 @@ using namespace facebook::jsi;
 
 RCT_EXPORT_MODULE(TalaDB)
 
-#if TALADB_USE_JSI_BINDINGS
+#ifdef RCT_NEW_ARCH_ENABLED
+// Every TurboModule manager needs this one: without it (RN 0.73–0.74 too) the
+// module is not found.
 - (std::shared_ptr<facebook::react::TurboModule>)getTurboModule:
     (const facebook::react::ObjCTurboModule::InitParams &)params {
+#if TALADB_USE_JSI_BINDINGS
     // The manager's JS CallInvoker. RN 0.75–0.76 never pass it to the
     // one-argument installer below, so keep it from here.
     _callInvoker = params.jsInvoker;
+#endif
     return std::make_shared<facebook::react::NativeTalaDBSpecJSI>(params);
 }
+#endif
 
+#if TALADB_USE_JSI_BINDINGS
 // RN 0.77+: preferred by the manager when implemented (0.82+ only call this).
 - (void)installJSIBindingsWithRuntime:(facebook::jsi::Runtime &)runtime
                           callInvoker:(const std::shared_ptr<facebook::react::CallInvoker> &)callInvoker {
@@ -118,7 +131,12 @@ RCT_EXPORT_MODULE(TalaDB)
     if (!bridge || !bridge.runtime) {
         return NO;
     }
-    bridge.jsCallInvoker->invokeAsync([bridge, work = std::move(work)]() {
+    // Null once a reload has started to tear the bridge down.
+    auto invoker = bridge.jsCallInvoker;
+    if (!invoker) {
+        return NO;
+    }
+    invoker->invokeAsync([bridge, work = std::move(work)]() {
         work(*(Runtime *)bridge.runtime);
     });
     return YES;
