@@ -198,7 +198,13 @@ impl CancelToken {
     }
 
     pub fn cancel(&self) {
-        self.flag.store(true, Ordering::SeqCst);
+        self.request();
         (self.release)();
+    }
+
+    /// Only the request, without the release (which can take a while): the
+    /// job knows from here on that it was cancelled.
+    pub(crate) fn request(&self) {
+        self.flag.store(true, Ordering::SeqCst);
     }
 }

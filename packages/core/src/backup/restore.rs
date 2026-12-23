@@ -304,8 +304,9 @@ impl RestoreJob {
 
     /// One step of a `TDBS` stream that is followed by more data (the
     /// authenticated container's trailer): loads up to the stream's end and
-    /// returns how many bytes of `fragment` that took. Errors end the job
-    /// like [`push`](Self::push).
+    /// returns how many bytes of `fragment` that took. An error ends the job,
+    /// but its resources stay until it is dropped: the caller first decides
+    /// whether a cancel came before the failure, and closing them takes time.
     pub(crate) fn push_partial(&mut self, fragment: &[u8]) -> Result<usize, TalaDbError> {
         let result = self.check_live().and_then(|()| self.load(fragment, true));
         match result {
@@ -315,7 +316,7 @@ impl RestoreJob {
             }
             Ok(used) => Ok(used),
             Err(e) => {
-                self.abort();
+                self.failed = true;
                 Err(e)
             }
         }
@@ -362,11 +363,21 @@ impl RestoreJob {
     /// publication. A cancel during validation or migration is honoured
     /// before publication; one that arrives after publication has begun
     /// does not undo it.
+    #[cfg(any(test, feature = "backup-internals"))]
     pub fn finish(mut self) -> Result<Restored, TalaDbError> {
-        let result = self.check_live().and_then(|()| self.finish_inner());
+        let result = self.complete();
         if result.is_err() {
             self.abort();
         }
+        result
+    }
+
+    /// Complete the restore, as `finish` documents, except that after an error
+    /// the resources stay until the job is dropped (see
+    /// [`push_partial`](Self::push_partial)).
+    pub(crate) fn complete(&mut self) -> Result<Restored, TalaDbError> {
+        let result = self.check_live().and_then(|()| self.finish_inner());
+        self.failed |= result.is_err();
         result
     }
 
@@ -452,6 +463,8 @@ fn encrypted(
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultPoint {
+    #[cfg(test)]
+    ReadSource,
     CreateStaging,
     LinkProbe,
     WriteSalt,

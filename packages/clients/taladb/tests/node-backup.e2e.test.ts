@@ -4,7 +4,7 @@
 // built. Lifecycle and path cases live in the binding's own tests
 // (packages/bindings/node/tests/backup.test.mjs).
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, createWriteStream, existsSync, mkdtempSync, openAsBlob, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openAsBlob, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -18,6 +18,7 @@ import {
   type BackupProgress,
   type NativeBackupArtifact,
 } from '../src/index';
+import { runNodeRestore, runNodeVerify, type NodeBackupModule } from '../src/node-backup';
 import { createPresignedHttpTransport, BackupTransportError } from '../src/backup/index';
 import { createNodeHttpFetch } from '../src/backup/node';
 import { startObjectServer, type ObjectServer } from './helpers/backup-object-server';
@@ -122,6 +123,89 @@ describe.skipIf(!nativeAvailable)('Node.js backup (native engine)', { timeout: 6
     already.abort();
     await expect(verifyBackup({ path: join(dir, 'x.tdbk') }, { passphrase: PASS, signal: already.signal })).rejects.toThrow(/abort/i);
     await db.close();
+  });
+
+  it('an abort during key derivation is an abort, also when the database then closes or the key is wrong', async () => {
+    const db = await seeded(20);
+    const native = (await import('@taladb/node')) as unknown as NodeBackupModule;
+    // Derives its key for hundreds of milliseconds, and the calls below start
+    // the native job at once: the abort lands during the derivation.
+    const art = (await db.backup({ passphrase: PASS, iterations: 2_000_000, directory: dir })) as NativeBackupArtifact;
+    const before = readdirSync(dir).sort();
+    const reason = new Error('stop now');
+    for (const start of [
+      (signal: AbortSignal) => runNodeVerify(native, art, { passphrase: 'wrong', signal }),
+      (signal: AbortSignal) => runNodeRestore(native, art, { passphrase: 'wrong', directory: dir, signal }),
+    ]) {
+      const ac = new AbortController();
+      const pending = start(ac.signal);
+      ac.abort(reason);
+      await expect(pending).rejects.toBe(reason);
+    }
+    const ac = new AbortController();
+    const pending = db.backup({ passphrase: PASS, iterations: 2_000_000, directory: dir, signal: ac.signal });
+    const outcome = pending.then(() => null, (e: Error) => e);
+    ac.abort(reason);
+    await db.close();
+    expect(await outcome).toBe(reason);
+    expect(readdirSync(dir).sort()).toEqual(before);
+  });
+
+  // RB-M5A-02: the client's outcome is the engine's, whenever the abort
+  // lands: at once (the engine cancels, unless it failed first: a wrong raw key
+  // takes microseconds), while the engine's result is being delivered (too late
+  // to change it), or at a random moment. For a restore that succeeds, one with
+  // a wrong key and one whose last chunk is damaged.
+  it('an abort never replaces the outcome the engine reported', async () => {
+    const native = (await import('@taladb/node')) as unknown as NodeBackupModule;
+    const db = await seeded(200);
+    const key = new Uint8Array(32).fill(9);
+    const art = (await db.backup({ key, directory: dir })) as NativeBackupArtifact;
+    await db.close();
+    const damaged = join(dir, 'damaged.tdbk');
+    const bytes = readFileSync(art.path);
+    bytes[bytes.length - 40] ^= 0x55;
+    writeFileSync(damaged, bytes);
+    const out = join(dir, 'out');
+    mkdirSync(out);
+    const sources = {
+      good: { path: art.path, key },
+      'wrong key': { path: art.path, key: new Uint8Array(32) },
+      damaged: { path: damaged, key },
+    };
+    for (const [kind, source] of Object.entries(sources)) {
+      for (const when of ['at once', 'delivery', 'random', 'random', 'random', 'random']) {
+        const round = `${kind}, ${when}`;
+        const ac = new AbortController();
+        let raw: { error?: string } | undefined;
+        const module: NodeBackupModule = {
+          startRestoreBackup: (o) => {
+            const started = native.startRestoreBackup!(o);
+            // Registered before the client's own handler, so it runs first.
+            const settled = (r: { error?: string }) => {
+              raw = r;
+              if (when === 'delivery') ac.abort();
+            };
+            started.result.then(() => settled({}), (e: Error) => settled({ error: e.message }));
+            return started;
+          },
+        };
+        const pending = runNodeRestore(module, { path: source.path }, { key: source.key, directory: out, signal: ac.signal })
+          .then(() => null, (e: Error) => e);
+        if (when === 'at once') ac.abort();
+        const timer = when === 'random' ? setTimeout(() => ac.abort(), Math.random() * 20) : undefined;
+        const error = await pending;
+        clearTimeout(timer);
+        const cancelled = /^(InvalidOperation: invalid operation: )?backup job was cancelled$/.test(raw?.error ?? '');
+        if (when === 'delivery') expect([cancelled, raw?.error === undefined], round).toEqual([false, kind === 'good']);
+        if (cancelled) expect(error?.name, round).toBe('AbortError');
+        else expect(error?.message, round).toBe(raw?.error);
+        // Published: one database. Otherwise nothing at all.
+        const left = readdirSync(out);
+        expect(left, round).toHaveLength(error ? 0 : 1);
+        for (const f of left) rmSync(join(out, f));
+      }
+    }
   });
 
   // RB-M4CF-02. Removing the partial file fails because its directory turns

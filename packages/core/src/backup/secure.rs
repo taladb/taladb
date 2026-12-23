@@ -921,13 +921,10 @@ impl SecureBackupJob {
         if self.ended {
             return Err(cancelled_or_ended_backup(&self.inner));
         }
-        let result = self.run(out, budget);
+        // Releases the read transaction if the error came before or after the
+        // inner job's own step (which releases on error).
+        let result = self.run(out, budget).map_err(|e| self.inner.fail(e));
         if !matches!(result, Ok(SecureBackupStep::Pending(_))) {
-            if result.is_err() {
-                // Release the read transaction if the error came before or
-                // after the inner job's own step (which releases on error).
-                self.inner.cancel();
-            }
             self.end();
         }
         result
@@ -1007,7 +1004,7 @@ impl SecureBackupJob {
 
 fn cancelled_or_ended_backup(inner: &BackupJob) -> TalaDbError {
     if inner.interrupted() {
-        cancelled_error()
+        inner.interrupted_error()
     } else {
         TalaDbError::InvalidOperation("backup job has already ended".into())
     }
@@ -1295,17 +1292,31 @@ impl SecureRestoreJob {
         *lock(&self.inner_token) = None;
     }
 
+    /// End the job with `e`. If it was cancelled by now and published nothing,
+    /// the cancellation is the outcome instead, whatever failed. That is
+    /// decided before the release: closing the staging database can take
+    /// hundreds of milliseconds, and a cancel during it came too late to be
+    /// why the job ended.
+    fn fail(&mut self, e: TalaDbError) -> TalaDbError {
+        #[cfg(not(target_arch = "wasm32"))]
+        let published = self.created.published();
+        #[cfg(target_arch = "wasm32")]
+        let published = false;
+        let cancelled = self.cancel.load(Ordering::SeqCst) && !published;
+        self.abort();
+        if cancelled { cancelled_error() } else { e }
+    }
+
     pub fn push(&mut self, fragment: &[u8]) -> Result<(), TalaDbError> {
         if self.failed || self.cancel.load(Ordering::SeqCst) {
             self.abort();
             return Err(cancelled_or_ended(&self.cancel));
         }
-        let r = self.decoder.push(fragment, &self.cancel);
-        if r.is_err() || self.cancel.load(Ordering::SeqCst) {
-            self.abort();
-            return r.and(Err(cancelled_error()));
+        match self.decoder.push(fragment, &self.cancel) {
+            Ok(()) if self.cancel.load(Ordering::SeqCst) => Err(self.fail(cancelled_error())),
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.fail(e)),
         }
-        Ok(())
     }
 
     /// End of input. Authenticates the final chunk and checks the trailer;
@@ -1315,11 +1326,7 @@ impl SecureRestoreJob {
             self.abort();
             return Err(cancelled_or_ended(&self.cancel));
         }
-        let result = self.finish_inner();
-        if result.is_err() {
-            self.abort();
-        }
-        result
+        self.finish_inner().map_err(|e| self.fail(e))
     }
 
     fn finish_inner(&mut self) -> Result<(BackupManifest, Restored), TalaDbError> {
@@ -1331,12 +1338,12 @@ impl SecureRestoreJob {
             .decoder
             .consumer
             .job
-            .take()
+            .as_mut()
             .ok_or_else(|| Refusal::MalformedPayload.error())?;
         // The inner token stays registered: a cancel during validation or
         // migration must still reach the inner job, which honours it before
         // publication.
-        let restored = job.finish()?;
+        let restored = job.complete()?;
         Ok((manifest, restored))
     }
 }

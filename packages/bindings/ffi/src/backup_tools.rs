@@ -1289,7 +1289,13 @@ mod ffi_tests {
             call(std::ptr::null_mut(), "toolJobCancel", &json!([id])).unwrap();
             let listed = match wait(job) {
                 Err(e) => {
-                    assert!(e.contains("cancelled"), "round {round}: {e}");
+                    // The two texts the React Native client turns into an
+                    // `AbortError`, and no other.
+                    let plain = taladb_core::backup::files::CANCELLED_MESSAGE;
+                    assert!(
+                        e == plain || e == format!("invalid operation: {plain}"),
+                        "round {round}: {e}"
+                    );
                     cancelled += 1;
                     let left = files(&dest);
                     assert!(

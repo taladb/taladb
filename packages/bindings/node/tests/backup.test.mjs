@@ -173,6 +173,9 @@ test('progress is reported while a backup runs', async () => {
   }
 });
 
+// The two texts the TypeScript client turns into an AbortError, and no other.
+const CANCELLED = { message: /^(InvalidOperation: invalid operation: )?backup job was cancelled$/ };
+
 test('cancel before the first step, during the snapshot and during key derivation leaves no file', async () => {
   const dir = tempDir();
   const out = tempDir();
@@ -182,7 +185,7 @@ test('cancel before the first step, during the snapshot and during key derivatio
     {
       const { job, result } = db.startBackup({ directory: out, rawKey: KEY });
       job.cancel();
-      await assert.rejects(result, /cancelled/);
+      await assert.rejects(result, CANCELLED);
     }
     // After the first progress.
     {
@@ -190,7 +193,7 @@ test('cancel before the first step, during the snapshot and during key derivatio
       while (job.status().bytes === 0) await new Promise(r => setTimeout(r, 1));
       const t = performance.now();
       job.cancel();
-      await assert.rejects(result, /cancelled/);
+      await assert.rejects(result, CANCELLED);
       assert.ok(performance.now() - t < 1000, 'cancel takes effect within a step');
     }
     // During PBKDF2: takes effect when it ends, before any file exists.
@@ -198,7 +201,7 @@ test('cancel before the first step, during the snapshot and during key derivatio
       const { job, result } = db.startBackup({ directory: out, passphrase: PASS, iterations: 2_000_000 });
       job.cancel();
       assert.equal(job.status().cancelRequested, true);
-      await assert.rejects(result, /cancelled/);
+      await assert.rejects(result, CANCELLED);
     }
     // Verify and restore.
     const art = await db.startBackup({ directory: dir, rawKey: KEY }).result;
@@ -207,7 +210,7 @@ test('cancel before the first step, during the snapshot and during key derivatio
       startRestoreBackup({ source: art.path, directory: out, rawKey: KEY }),
     ]) {
       started.job.cancel();
-      await assert.rejects(started.result, /cancelled/);
+      await assert.rejects(started.result, CANCELLED);
     }
     assert.deepEqual(readdirSync(out), [], 'nothing was created in the output directory');
     // The source is untouched and still usable.
@@ -234,7 +237,9 @@ test('closing the database during a backup ends it and keeps the database intact
     const s = job.status();
     assert.ok(s.tablesTotal === 0 || s.tablesDone < s.tablesTotal,
       `precondition: the backup was still running when close() returned (${JSON.stringify(s)})`);
-    await assert.rejects(result, /closed|cancel/i);
+    // The text depends on where the close finds the job, but it is always about
+    // the close: nobody cancelled.
+    await assert.rejects(result, (e) => /closed/i.test(e.message) && !/cancelled/.test(e.message));
     assert.deepEqual(readdirSync(out), [], 'the partial artifact was removed');
     const again = TalaDbNode.open(join(dir, 'src.redb'), null, null);
     assert.equal(again.collection('docs').count(null), 30000);

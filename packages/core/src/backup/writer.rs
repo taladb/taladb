@@ -180,11 +180,21 @@ impl BackupJob {
         self.cancel.load(Ordering::SeqCst) || self.db_closed.load(Ordering::SeqCst)
     }
 
+    /// The error of a job that was [`interrupted`](Self::interrupted). A
+    /// closed database is not reported as a cancel nobody asked for.
+    pub(crate) fn interrupted_error(&self) -> TalaDbError {
+        if self.db_closed.load(Ordering::SeqCst) && !self.cancel.load(Ordering::SeqCst) {
+            closed_during_backup()
+        } else {
+            cancelled_error()
+        }
+    }
+
     /// The storage schema version recorded in the job's snapshot (0 when
     /// the database has no version record).
     pub(crate) fn schema_version(&self) -> Result<u32, TalaDbError> {
         let guard = lock(&self.txn);
-        let txn = guard.as_deref().ok_or_else(cancelled_error)?;
+        let txn = guard.as_deref().ok_or_else(|| self.interrupted_error())?;
         crate::migration::read_version(txn)
     }
 
@@ -219,38 +229,44 @@ impl BackupJob {
         if let Some(ended) = self.ended {
             return Err(ended_error(ended));
         }
-        if self.db_closed.load(Ordering::SeqCst) {
-            self.end(Ended::Closed);
-            return Err(closed_during_backup());
-        }
-        if self.cancel.load(Ordering::SeqCst) {
-            self.end(Ended::Cancelled);
-            return Err(cancelled_error());
+        if self.interrupted() {
+            let e = self.interrupted_error();
+            return Err(self.fail(e));
         }
         match self.run(out, budget) {
+            // Cancelled or closed during the step after its last check: the
+            // token could not release a held slot, so release here.
+            Ok(_) if self.interrupted() => {
+                let e = self.interrupted_error();
+                Err(self.fail(e))
+            }
             Ok(step) => {
                 if matches!(step, BackupStep::Finished(_)) {
                     self.end(Ended::Finished);
-                } else if self.cancel.load(Ordering::SeqCst) {
-                    // Cancelled during the step after its last check: the
-                    // token could not release a held slot, so release here.
-                    self.end(Ended::Cancelled);
-                } else if self.db_closed.load(Ordering::SeqCst) {
-                    self.end(Ended::Closed);
                 }
                 Ok(step)
             }
-            Err(e) => {
-                let how = if self.cancel.load(Ordering::SeqCst) {
-                    Ended::Cancelled
-                } else if self.db_closed.load(Ordering::SeqCst) {
-                    Ended::Closed
-                } else {
-                    Ended::Failed
-                };
-                self.end(how);
-                Err(e)
-            }
+            Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    /// End the job with `e`. If it was cancelled by now, the cancellation is
+    /// the outcome instead, whatever failed. That is decided before the
+    /// transaction is released: after a close, the release frees the
+    /// database's cache, and a cancel during it came too late to be why the
+    /// job ended. Once decided, a later call changes nothing.
+    pub(crate) fn fail(&mut self, e: TalaDbError) -> TalaDbError {
+        let how = match self.ended {
+            Some(how) if how != Ended::Finished => how,
+            _ if self.cancel.load(Ordering::SeqCst) => Ended::Cancelled,
+            _ if self.db_closed.load(Ordering::SeqCst) => Ended::Closed,
+            _ => Ended::Failed,
+        };
+        self.end(how);
+        if how == Ended::Cancelled {
+            cancelled_error()
+        } else {
+            e
         }
     }
 
@@ -261,11 +277,7 @@ impl BackupJob {
         let guard = lock(&slot);
         let Some(txn) = guard.as_deref() else {
             // Released by a token or by close between steps.
-            return Err(if self.db_closed.load(Ordering::SeqCst) {
-                closed_during_backup()
-            } else {
-                cancelled_error()
-            });
+            return Err(self.interrupted_error());
         };
         let mut used = Used::default();
         loop {

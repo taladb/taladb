@@ -41,7 +41,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use zeroize::Zeroizing;
 
@@ -49,8 +49,9 @@ use super::container::{BackupKey, MAGIC};
 use super::no_replace;
 use super::publish::CreatedNames;
 use super::secure::{
-    self, BackupManifest, BackupOptions, SecureBackupStep, SecureRestoreJob, SecureRestoreOptions,
-    SecureVerifier, UnverifiedHeader, VerifiedBackup, VerifyOptions,
+    self, BackupManifest, BackupOptions, SecureBackupInfo, SecureBackupJob, SecureBackupStep,
+    SecureRestoreJob, SecureRestoreOptions, SecureVerifier, UnverifiedHeader, VerifiedBackup,
+    VerifyOptions,
 };
 use super::{BackupProgress, CancelToken, Restored, StepBudget};
 use crate::Database;
@@ -115,7 +116,10 @@ fn io_err(what: &str, e: &io::Error) -> FileError {
     FileError::File(format!("backup {what}: {e}"))
 }
 
-/// The message of a job cancelled by [`FileJob::cancel`].
+/// The message of a job cancelled by [`FileJob::cancel`]: it was cancelled
+/// before it ended, published nothing and left nothing behind. The TypeScript
+/// clients turn exactly this error into an `AbortError` and pass every other
+/// one on.
 pub const CANCELLED_MESSAGE: &str = "backup job was cancelled";
 
 /// Part of the message of an operation that failed (or was cancelled) and
@@ -124,8 +128,7 @@ pub const CANCELLED_MESSAGE: &str = "backup job was cancelled";
 /// staging files. Such an error is a [`TalaDbError::Storage`] error (code
 /// `Storage`), whatever the original failure was, and its message names the
 /// files. A restore's staging file can hold the restored data, unencrypted
-/// when the restore has no destination passphrase. Bindings look for this
-/// text to report the error instead of a plain cancellation.
+/// when the restore has no destination passphrase.
 pub const CLEANUP_FAILED_MARKER: &str = "could not remove its temporary files";
 
 /// The error for an operation that failed with `original` and left `left`
@@ -150,19 +153,31 @@ fn cleanup_failed(
     )))
 }
 
-/// Report what an operation that ended with `result` left behind. Called
-/// once the operation's engine job is dropped and every release a cancel
-/// started has ended ([`Settled`]), so nothing is still removing them: a
-/// name that exists now stays.
+/// The outcome of an operation that ended with `result`, and what it left
+/// behind. Called once the operation's engine job is dropped and every release
+/// a cancel started has ended ([`Settled`]), so nothing is still removing
+/// files: a name that exists now stays.
+///
+/// `cancelled` says that a cancel was requested before the operation failed
+/// and that it published nothing. With nothing left behind either, the
+/// cancellation is the outcome, whatever error the operation stopped with: a
+/// caller that cancels and then closes the database or deletes the directory
+/// makes the operation fail in many ways, and cancelled it. A cancel that comes
+/// later does not change an outcome.
 fn check_cleanup<T>(
     result: Result<T, FileError>,
+    cancelled: bool,
     left: impl FnOnce() -> Result<Vec<PathBuf>, io::Error>,
     what: &str,
 ) -> Result<T, FileError> {
     match result {
         Ok(v) => Ok(v),
         Err(e) => match left() {
-            Ok(paths) if paths.is_empty() => Err(e),
+            Ok(paths) if paths.is_empty() => Err(if cancelled {
+                CANCELLED_MESSAGE.into()
+            } else {
+                e
+            }),
             other => Err(cleanup_failed(&e, other, what)),
         },
     }
@@ -209,6 +224,8 @@ pub struct FileJob {
     tables_total: AtomicU64,
     entries_done: AtomicU64,
     cancel: Mutex<CancelState>,
+    /// See [`FileJob::stopped_by_cancel`].
+    stopped_by_cancel: OnceLock<bool>,
     /// Token releases still running on a `taladb-cancel` thread. Each
     /// operation waits for them before it returns ([`Settled`]), so a result
     /// is never reported while a cancelled restore's staging is still being
@@ -300,6 +317,7 @@ impl FileJob {
             tables_total: AtomicU64::new(0),
             entries_done: AtomicU64::new(0),
             cancel: Mutex::new(CancelState::default()),
+            stopped_by_cancel: OnceLock::new(),
             releases: Arc::default(),
         }
     }
@@ -310,6 +328,32 @@ impl FileJob {
 
     pub fn is_cancelled(&self) -> bool {
         lock(&self.cancel).cancelled
+    }
+
+    /// Whether a cancel was requested before the operation failed. Decided
+    /// once, by the first call.
+    fn stopped_by_cancel(&self) -> bool {
+        *self.stopped_by_cancel.get_or_init(|| self.is_cancelled())
+    }
+
+    /// Decide that for `result` now, if it failed. For a failure followed by a
+    /// clean-up that can take long: a cancel during it does not replace the
+    /// failure. The others are decided as the operation returns.
+    fn decided<T>(&self, result: Result<T, FileError>) -> Result<T, FileError> {
+        if result.is_err() {
+            self.stopped_by_cancel();
+        }
+        result
+    }
+
+    /// An error of a backup or restore engine job, which decides this itself:
+    /// it cleans up before it returns, and its error is the cancellation
+    /// exactly when a cancel came before the failure.
+    fn engine_error(&self, e: TalaDbError) -> TalaDbError {
+        self.stopped_by_cancel.get_or_init(
+            || matches!(&e, TalaDbError::InvalidOperation(m) if m == CANCELLED_MESSAGE),
+        );
+        e
     }
 
     /// Request cancellation. The operation stops at its next check; a
@@ -336,8 +380,11 @@ impl FileJob {
             // Counted in the same critical section that finds the token, and
             // before the thread starts: an operation that ends meanwhile still
             // waits for this release.
-            if state.token.is_some() {
+            if let Some(t) = &state.token {
                 self.releases.begin();
+                // The engine job knows of the cancel before this returns, not
+                // only once the release's thread runs.
+                t.request();
             }
             state.token.clone()
         };
@@ -630,12 +677,15 @@ pub fn backup_to_directory(
 ) -> Result<BackupFile, FileError> {
     // Set once the partial file exists: (its path, its identity).
     let mut created = None;
-    let result = {
+    let (result, cancelled) = {
         let _settled = Settled(job);
-        backup_inner(db, directory, key, options, budget, job, &mut created)
+        let result = backup_inner(db, directory, key, options, budget, job, &mut created);
+        // Every error of a backup comes before its publication.
+        (result, job.stopped_by_cancel())
     };
     check_cleanup(
         result,
+        cancelled,
         || match created {
             None => Ok(Vec::new()),
             Some((path, id)) => match std::fs::symlink_metadata(&path) {
@@ -651,6 +701,45 @@ pub fn backup_to_directory(
         },
         "It is an incomplete, encrypted backup artifact.",
     )
+}
+
+/// Write the whole artifact to `file` and sync it.
+fn write_artifact(
+    backup: &mut SecureBackupJob,
+    file: &mut File,
+    budget: StepBudget,
+    job: &FileJob,
+) -> Result<SecureBackupInfo, FileError> {
+    let mut out = CountingFile { file, job, n: 0 };
+    let info = loop {
+        if job.is_cancelled() {
+            backup.cancel();
+            return Err(CANCELLED_MESSAGE.into());
+        }
+        let step = backup.step(&mut out, budget);
+        match step.map_err(|e| job.engine_error(e))? {
+            SecureBackupStep::Pending(p) => job.store_progress(p),
+            SecureBackupStep::Finished(info) => break info,
+        }
+    };
+    out.file.sync_all().map_err(|e| io_err("output", &e))?;
+    Ok(info)
+}
+
+/// Give the finished file its final name, replacing nothing: a hard link (the
+/// partial name stays as a second name), or on Android a no-replace rename
+/// (the partial name is gone).
+fn publish_artifact(partial: &Path, dest: &Path) -> Result<(), FileError> {
+    no_replace::publish(partial, dest).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            FileError::File(format!(
+                "backup artifact {} already exists; nothing was replaced",
+                dest.display()
+            ))
+        } else {
+            io_err("publication", &e)
+        }
+    })
 }
 
 fn backup_inner(
@@ -703,39 +792,11 @@ fn backup_inner(
         }
     })?;
 
-    let info = {
-        let mut out = CountingFile {
-            file: &mut file,
-            job,
-            n: 0,
-        };
-        loop {
-            if job.is_cancelled() {
-                backup.cancel();
-                return Err(CANCELLED_MESSAGE.into());
-            }
-            match backup.step(&mut out, budget)? {
-                SecureBackupStep::Pending(p) => job.store_progress(p),
-                SecureBackupStep::Finished(info) => break info,
-            }
-        }
-    };
-    // RB-M2-04: published only after `Finished` and a successful sync.
-    file.sync_all().map_err(|e| io_err("output", &e))?;
+    // Each failure is decided before `file` is closed and `partial` removed.
+    let info = job.decided(write_artifact(&mut backup, &mut file, budget, job))?;
     drop(file);
-    // A hard link (the partial name stays as a second name and is removed
-    // below), or on Android a no-replace rename (the partial name is gone).
-    match no_replace::publish(&partial.path, &final_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return Err(format!(
-                "backup artifact {} already exists; nothing was replaced",
-                final_path.display()
-            )
-            .into());
-        }
-        Err(e) => return Err(io_err("publication", &e)),
-    }
+    // RB-M2-04: published only after `Finished` and a successful sync.
+    job.decided(publish_artifact(&partial.path, &final_path))?;
     // From here the artifact is complete under its final name. The partial
     // name is a second name for the same file; its removal cannot affect it.
     drop(partial);
@@ -773,7 +834,20 @@ pub fn verify_file(
     options: &VerifyOptions,
     job: &FileJob,
 ) -> Result<VerifiedBackup, FileError> {
-    let _settled = Settled(job);
+    let (result, cancelled) = {
+        let _settled = Settled(job);
+        let result = verify_inner(source, key, options, job);
+        (result, job.stopped_by_cancel())
+    };
+    check_cleanup(result, cancelled, || Ok(Vec::new()), "")
+}
+
+fn verify_inner(
+    source: &Path,
+    key: BackupKey<'_>,
+    options: &VerifyOptions,
+    job: &FileJob,
+) -> Result<VerifiedBackup, FileError> {
     let (mut input, total) = open_source(source)?;
     job.total_bytes.store(total, Ordering::Relaxed);
     let mut verifier = SecureVerifier::new(key, options)?;
@@ -838,10 +912,11 @@ pub struct RestoredFile {
 /// # Errors
 /// Refused before anything is created where the platform cannot publish;
 /// an engine error (wrong key, tampering, truncation, limits, refused
-/// destination); an I/O error; [`CANCELLED_MESSAGE`]. On every error nothing
-/// is published and the job's own staging files are removed; when that fails
+/// destination); an I/O error; [`CANCELLED_MESSAGE`]. Nothing is then
+/// published and the job's own staging files are removed; when that fails
 /// (or cannot be confirmed), the error is a `Storage` error naming them (see
-/// [`CLEANUP_FAILED_MARKER`]).
+/// [`CLEANUP_FAILED_MARKER`]). The one exception is a failure to sync the
+/// directory after publication: its error says that the database was published.
 pub fn restore_file(
     source: &Path,
     directory: &Path,
@@ -850,13 +925,16 @@ pub fn restore_file(
     job: &FileJob,
 ) -> Result<RestoredFile, FileError> {
     // The record of every name the restore creates, once it can create any.
-    let mut created = None;
-    let result = {
+    let mut created: Option<Arc<CreatedNames>> = None;
+    let (result, cancelled) = {
         let _settled = Settled(job);
-        restore_inner(source, directory, key, options, job, &mut created)
+        let result = restore_inner(source, directory, key, options, job, &mut created);
+        let published = created.as_ref().is_some_and(|c| c.published());
+        (result, job.stopped_by_cancel() && !published)
     };
     check_cleanup(
         result,
+        cancelled,
         || match created {
             // Published: its names are the caller's database now (the error
             // says so), and staging names are second names for it.
@@ -869,6 +947,30 @@ pub fn restore_file(
          database whose publication could not be undone (it has no salt and cannot be \
          opened).",
     )
+}
+
+/// Read the whole of `input` into `restore`.
+fn feed(restore: &mut SecureRestoreJob, input: &mut File, job: &FileJob) -> Result<(), FileError> {
+    let mut buf = Zeroizing::new(vec![0u8; READ_BLOCK]);
+    let mut read = 0u64;
+    loop {
+        if job.is_cancelled() {
+            restore.cancel();
+            return Err(CANCELLED_MESSAGE.into());
+        }
+        #[cfg(test)]
+        super::restore::fault_io(super::restore::FaultPoint::ReadSource)
+            .map_err(|e| io_err("source", &e))?;
+        let n = read_some(input, &mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        restore
+            .push(buf.get(..n).unwrap_or_default())
+            .map_err(|e| job.engine_error(e))?;
+        read = read.saturating_add(n as u64);
+        job.bytes.store(read, Ordering::Relaxed);
+    }
 }
 
 fn restore_inner(
@@ -891,22 +993,9 @@ fn restore_inner(
     // Staging is created later, on a push, and recorded as it is.
     *created = Some(restore.created_names());
     job.attach(restore.cancel_token())?;
-    let mut buf = Zeroizing::new(vec![0u8; READ_BLOCK]);
-    let mut read = 0u64;
-    loop {
-        if job.is_cancelled() {
-            restore.cancel();
-            return Err(CANCELLED_MESSAGE.into());
-        }
-        let n = read_some(&mut input, &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        restore.push(buf.get(..n).unwrap_or_default())?;
-        read = read.saturating_add(n as u64);
-        job.bytes.store(read, Ordering::Relaxed);
-    }
-    let (manifest, restored) = restore.finish()?;
+    // A failure is decided before `restore` is dropped.
+    job.decided(feed(&mut restore, &mut input, job))?;
+    let (manifest, restored) = restore.finish().map_err(|e| job.engine_error(e))?;
     let leftovers = match restored {
         Restored::Published { leftovers } => leftovers,
         Restored::Database(_) => Vec::new(),
@@ -1453,27 +1542,32 @@ mod tests {
         assert!(entries(dest.path()).is_empty());
     }
 
-    /// A storage backend that, on the first read after a backup wrote its
-    /// first bytes, makes the backup's directory read-only and cancels the
-    /// job. It does both on the backup's own thread, with most of the database
-    /// unread: from another thread, the backup could reach publication between
-    /// the two (seen on a CI emulator).
-    #[cfg(unix)]
-    struct CancelMidRead {
+    /// A storage backend that calls `act` before every table scan, on the
+    /// backup's own thread: what it does happens mid-backup. From another
+    /// thread, the backup could reach publication first (seen on a CI
+    /// emulator). An error it returns is the scan's.
+    struct MidRead {
         inner: crate::engine::RedbBackend,
-        job: Arc<FileJob>,
-        out: PathBuf,
+        act: Act,
+        /// Called as the read transaction is released.
+        released: Arc<dyn Fn() + Send + Sync>,
     }
 
-    #[cfg(unix)]
-    struct CancelMidReadTxn {
+    type Act = Arc<dyn Fn() -> Result<(), TalaDbError> + Send + Sync>;
+
+    struct MidReadTxn {
         inner: Box<dyn crate::engine::ReadTxn + Send>,
-        job: Arc<FileJob>,
-        out: PathBuf,
+        act: Act,
+        released: Arc<dyn Fn() + Send + Sync>,
     }
 
-    #[cfg(unix)]
-    impl crate::engine::StorageBackend for CancelMidRead {
+    impl Drop for MidReadTxn {
+        fn drop(&mut self) {
+            (self.released)();
+        }
+    }
+
+    impl crate::engine::StorageBackend for MidRead {
         fn begin_write(&self) -> Result<Box<dyn crate::engine::WriteTxn + '_>, TalaDbError> {
             self.inner.begin_write()
         }
@@ -1481,16 +1575,15 @@ mod tests {
             self.inner.begin_read()
         }
         fn begin_owned_read(&self) -> Result<Box<dyn crate::engine::ReadTxn + Send>, TalaDbError> {
-            Ok(Box::new(CancelMidReadTxn {
+            Ok(Box::new(MidReadTxn {
                 inner: self.inner.begin_owned_read()?,
-                job: Arc::clone(&self.job),
-                out: self.out.clone(),
+                act: Arc::clone(&self.act),
+                released: Arc::clone(&self.released),
             }))
         }
     }
 
-    #[cfg(unix)]
-    impl crate::engine::ReadTxn for CancelMidReadTxn {
+    impl crate::engine::ReadTxn for MidReadTxn {
         fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, TalaDbError> {
             self.inner.get(table, key)
         }
@@ -1518,11 +1611,7 @@ mod tests {
             end: std::ops::Bound<&[u8]>,
             f: crate::engine::ScanFn<'_>,
         ) -> Result<(), TalaDbError> {
-            if self.job.progress().bytes > 0 && !self.job.is_cancelled() {
-                set_mode(&self.out, 0o500);
-                self.job.cancel();
-                self.job.cancel();
-            }
+            (self.act)()?;
             self.inner.scan(table, start, end, f)
         }
     }
@@ -1538,10 +1627,20 @@ mod tests {
         drop(filled_db(src.path(), 5_000));
         let out = tempfile::tempdir().unwrap();
         let job = Arc::new(FileJob::new(Stage::Backup));
-        let db = Database::open_with_backend(Box::new(CancelMidRead {
+        let (canceller, dir) = (Arc::clone(&job), out.path().to_path_buf());
+        let db = Database::open_with_backend(Box::new(MidRead {
             inner: crate::engine::RedbBackend::open(&src.path().join("src.redb")).unwrap(),
-            job: Arc::clone(&job),
-            out: out.path().to_path_buf(),
+            act: Arc::new(move || {
+                // At the first read after the backup wrote its first bytes,
+                // with most of the database unread.
+                if canceller.progress().bytes > 0 && !canceller.is_cancelled() {
+                    set_mode(&dir, 0o500);
+                    canceller.cancel();
+                    canceller.cancel();
+                }
+                Ok(())
+            }),
+            released: Arc::new(|| {}),
         }))
         .unwrap();
         let e = backup_to_directory(
@@ -1718,5 +1817,263 @@ mod tests {
                 .any(|n| n.starts_with("restored-") && !n.contains(".restoring-")),
             "{left:?}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // RB-M5A-02: which error an operation reports when a cancel races it. The
+    // TypeScript clients turn only the exact cancellation texts into an
+    // `AbortError`.
+    // -----------------------------------------------------------------------
+
+    fn run_backup(db: &Database, out: &Path, job: &FileJob) -> Result<BackupFile, FileError> {
+        backup_to_directory(
+            db,
+            out,
+            BackupKey::Raw(&[3u8; 32]),
+            &BackupOptions::default(),
+            StepBudget::default(),
+            job,
+        )
+    }
+
+    /// A cancel, and then the teardown a caller does next (the database
+    /// closed, the directory or the source gone): the operation stops with
+    /// whatever fails first, and reports the cancellation. Without the cancel
+    /// it reports that failure.
+    #[test]
+    fn a_cancelled_operation_whose_surroundings_went_away_reports_the_cancel() {
+        let src = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let key = [3u8; 32];
+        let path = artifact(src.path(), 10, &key);
+        let open = Database::open_in_memory().unwrap();
+        let closed = Database::open_in_memory().unwrap();
+        closed.close().unwrap();
+        let missing = out.path().join("missing");
+        let verify = |p: &Path, key: &[u8; 32], job: &FileJob| {
+            verify_file(p, BackupKey::Raw(key), &VerifyOptions::default(), job).map(|_| ())
+        };
+        let restore = |p: &Path, dir: &Path, job: &FileJob| {
+            restore_file(
+                p,
+                dir,
+                BackupKey::Raw(&key),
+                &SecureRestoreOptions::default(),
+                job,
+            )
+            .map(|_| ())
+        };
+        type Run<'a> = &'a dyn Fn(&FileJob) -> Result<(), FileError>;
+        let cases: [(&str, Run<'_>, &str); 6] = [
+            (
+                "closed database",
+                &|j| run_backup(&closed, out.path(), j).map(|_| ()),
+                "closed",
+            ),
+            (
+                "backup directory",
+                &|j| run_backup(&open, &missing, j).map(|_| ()),
+                "backup directory",
+            ),
+            (
+                "verify source",
+                &|j| verify(&missing, &key, j),
+                "backup source",
+            ),
+            ("wrong key", &|j| verify(&path, &[4u8; 32], j), "key check"),
+            (
+                "restore source",
+                &|j| restore(&missing, out.path(), j),
+                "backup source",
+            ),
+            (
+                "restore directory",
+                &|j| restore(&path, &missing, j),
+                "backup directory",
+            ),
+        ];
+        for (what, run, own) in cases {
+            let cancelled = FileJob::new(Stage::Backup);
+            cancelled.cancel();
+            let e = run(&cancelled).unwrap_err().to_string();
+            assert_eq!(e, "backup job was cancelled", "{what}");
+            let job = FileJob::new(Stage::Backup);
+            let e = run(&job).unwrap_err().to_string();
+            assert!(e.contains(own) && !e.contains("cancelled"), "{what}: {e}");
+            // Too late: the outcome was returned.
+            job.cancel();
+        }
+        assert!(entries(out.path()).is_empty());
+    }
+
+    /// A cancel during the clean-up after a failure came too late: the caller
+    /// still learns that the backup is damaged, or what else went wrong.
+    #[test]
+    fn a_cancel_during_the_cleanup_keeps_the_failure() {
+        use crate::backup::restore::FaultPoint;
+        let key = [7u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        // Several chunks: the staging file exists when the last one, damaged
+        // below, is read.
+        let good = artifact(src.path(), 2000, &key);
+        let damaged = src.path().join("damaged.tdbk");
+        let mut bytes = std::fs::read(&good).unwrap();
+        let at = bytes.len() - 40;
+        bytes[at] ^= 0x55;
+        std::fs::write(&damaged, bytes).unwrap();
+        // (source, injected failure, error text)
+        let cases = [
+            (&damaged, None, "authentication"),
+            (
+                &good,
+                Some(FaultPoint::ReadSource),
+                "backup source: injected failure",
+            ),
+            (&good, Some(FaultPoint::Commit), "injected failure"),
+            (&good, Some(FaultPoint::Flush), "injected failure"),
+            (&good, Some(FaultPoint::LinkDatabase), "injected failure"),
+        ];
+        for (path, fails, text) in cases {
+            let dest = tempfile::tempdir().unwrap();
+            let job = Arc::new(FileJob::new(Stage::Restore));
+            let canceller = Arc::clone(&job);
+            let out = dest.path().to_path_buf();
+            let e = crate::backup::tests::with_hook(
+                move |p| {
+                    if p == FaultPoint::Cleanup {
+                        canceller.cancel();
+                    }
+                    // The first reads come before the staging file exists.
+                    if Some(p) == fails && !entries(&out).is_empty() {
+                        return Err(io::Error::other("injected failure"));
+                    }
+                    Ok(())
+                },
+                || {
+                    restore_file(
+                        path,
+                        dest.path(),
+                        BackupKey::Raw(&key),
+                        &SecureRestoreOptions::default(),
+                        &job,
+                    )
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(job.is_cancelled(), "{fails:?}: the cancel never ran");
+            assert!(e.contains(text), "{fails:?}: {e}");
+            assert!(entries(dest.path()).is_empty(), "{fails:?}");
+        }
+    }
+
+    /// The storage fails in the middle of a step, as when the database is
+    /// closed while a record is read. After a cancel that is a cancellation.
+    /// Without one, or with one that comes only as the job releases its read
+    /// transaction, it is the storage's error. Either way nothing is left.
+    #[test]
+    fn a_storage_failure_mid_step_is_a_cancellation_only_after_a_cancel() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Cancel {
+            Before,
+            Never,
+            DuringRelease,
+        }
+        let src = tempfile::tempdir().unwrap();
+        drop(filled_db(src.path(), 100));
+        for cancel in [Cancel::Before, Cancel::Never, Cancel::DuringRelease] {
+            let out = tempfile::tempdir().unwrap();
+            let job = Arc::new(FileJob::new(Stage::Backup));
+            let (reading, releasing) = (Arc::clone(&job), Arc::clone(&job));
+            let db = Database::open_with_backend(Box::new(MidRead {
+                inner: crate::engine::RedbBackend::open(&src.path().join("src.redb")).unwrap(),
+                act: Arc::new(move || {
+                    // Past the start: the header was written.
+                    if reading.progress().bytes == 0 {
+                        return Ok(());
+                    }
+                    if cancel == Cancel::Before {
+                        reading.cancel();
+                    }
+                    Err(TalaDbError::Storage("Database has been closed".into()))
+                }),
+                released: Arc::new(move || {
+                    if cancel == Cancel::DuringRelease && releasing.progress().bytes > 0 {
+                        releasing.cancel();
+                    }
+                }),
+            }))
+            .unwrap();
+            let e = run_backup(&db, out.path(), &job).unwrap_err().to_string();
+            assert_eq!(job.is_cancelled(), cancel != Cancel::Never);
+            if cancel == Cancel::Before {
+                assert_eq!(e, "backup job was cancelled");
+            } else {
+                assert_eq!(e, "storage error: Database has been closed", "{cancel:?}");
+            }
+            assert!(entries(out.path()).is_empty());
+        }
+    }
+
+    /// Cancels (three times) that arrive once publication has begun do not
+    /// undo it: the restore succeeds, and one that published and then failed
+    /// reports its own error. Only a publication that failed, and so
+    /// published nothing, ends as the cancellation. Both destinations, at every
+    /// publication step.
+    #[test]
+    fn cancels_during_publication_keep_its_outcome() {
+        use crate::backup::restore::FaultPoint;
+        let key = [7u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 50, &key);
+        // (cancel at, destination passphrase, publication fails, error text)
+        let cases = [
+            (FaultPoint::LinkDatabase, false, false, ""),
+            (FaultPoint::LinkSalt, true, false, ""),
+            (FaultPoint::SyncDir, false, false, ""),
+            (FaultPoint::RemoveStaging, false, false, ""),
+            (FaultPoint::LinkDatabase, false, true, CANCELLED_MESSAGE),
+            (FaultPoint::LinkSalt, true, true, CANCELLED_MESSAGE),
+            (FaultPoint::SyncDir, false, true, "published the database"),
+            (FaultPoint::SyncDir, true, true, "published the database"),
+        ];
+        for (at, encrypted, fails, text) in cases {
+            let dest = tempfile::tempdir().unwrap();
+            let mut options = SecureRestoreOptions::default();
+            options.restore.destination_passphrase =
+                encrypted.then(|| "new pass".to_owned().into());
+            let job = Arc::new(FileJob::new(Stage::Restore));
+            let canceller = Arc::clone(&job);
+            let result = crate::backup::tests::with_hook(
+                move |p| {
+                    if p == at {
+                        for _ in 0..3 {
+                            canceller.cancel();
+                        }
+                        if fails {
+                            return Err(io::Error::other("injected failure"));
+                        }
+                    }
+                    Ok(())
+                },
+                || restore_file(&path, dest.path(), BackupKey::Raw(&key), &options, &job),
+            );
+            assert!(job.is_cancelled(), "{at:?}: the cancel never ran");
+            let published = entries(dest.path())
+                .iter()
+                .any(|n| n.starts_with("restored-") && !n.contains(".restoring-"));
+            match result {
+                Ok(r) => {
+                    assert!(!fails, "{at:?}");
+                    assert!(r.path.exists());
+                }
+                Err(e) => {
+                    let m = e.to_string();
+                    assert!(fails && m.contains(text), "{at:?}: {m}");
+                    assert_eq!(m != CANCELLED_MESSAGE, published, "{at:?}: {m}");
+                    assert_eq!(published, at == FaultPoint::SyncDir, "{at:?}");
+                }
+            }
+        }
     }
 }

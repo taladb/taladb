@@ -403,17 +403,10 @@ impl Staging {
     /// replacing anything: database first, salt second, then the directory
     /// sync, then the staging names go.
     ///
-    /// On failure everything this job linked is rolled back and the staging
-    /// files are removed; the destination is left as the job found it.
+    /// After a failure, dropping the staging rolls back everything this job
+    /// linked and removes the staging files: the destination is left as the
+    /// job found it.
     pub(crate) fn publish(&mut self) -> Result<(), TalaDbError> {
-        let result = self.publish_inner();
-        if result.is_err() && self.state != PublishState::Published {
-            self.cleanup();
-        }
-        result
-    }
-
-    fn publish_inner(&mut self) -> Result<(), TalaDbError> {
         if !still_ours(&self.db.path, self.db.id) {
             return Err(TalaDbError::Storage(
                 "restore staging file was replaced or removed; nothing was published".into(),

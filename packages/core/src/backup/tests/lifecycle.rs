@@ -107,6 +107,35 @@ fn close_ends_a_running_backup() {
     assert!(begin_backup(&db).is_err());
 }
 
+/// A closed database is reported as closed, not as a cancel nobody asked for,
+/// by the encrypted job too. A cancel after that does not change it.
+#[test]
+fn a_close_is_not_reported_as_a_cancel() {
+    use crate::backup::container::BackupKey;
+    use crate::backup::secure::{BackupOptions, begin_secure_backup};
+    let closed = "invalid operation: the database was closed during the backup";
+    let db = small_db();
+    let mut plain = begin_backup(&db).expect("begin");
+    let options = BackupOptions::default();
+    let mut secure = begin_secure_backup(&db, BackupKey::Raw(&[1u8; 32]), &options).expect("begin");
+    db.close().expect("close");
+    let e = secure
+        .step(&mut Vec::new(), StepBudget::default())
+        .map(|_| ())
+        .expect_err("closed");
+    assert_eq!(e.to_string(), closed);
+    let e = secure
+        .step(&mut Vec::new(), StepBudget::default())
+        .map(|_| ())
+        .expect_err("closed");
+    assert_eq!(e.to_string(), closed, "a second step");
+    for _ in 0..2 {
+        let e = step_once(&mut plain).map(|_| ()).expect_err("closed");
+        assert_eq!(e.to_string(), closed);
+        plain.cancel_token().cancel();
+    }
+}
+
 /// A failed backup leaves the source usable, and a new backup succeeds.
 #[test]
 fn the_source_is_usable_after_a_failed_backup() {
