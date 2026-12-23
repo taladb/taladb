@@ -3,6 +3,7 @@
 // settle exactly when the test says, so each order is deterministic. The real
 // engine is covered by node-backup.e2e.test.ts and the Rust tests, which also
 // pin the two cancellation texts used here.
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runRestore, runVerify, type ToolWorker } from '../src/browser-backup';
 import { runNativeRestore } from '../src/native-backup';
@@ -67,6 +68,35 @@ function observe(p: Promise<unknown>) {
   const done = p.then((ok) => { seen.push({ ok }); }, (error: Error) => { seen.push({ error }); });
   return { seen, done };
 }
+
+describe('Node.js: a native error from another realm', () => {
+  // Jest runs the client in a `vm` context and loads the native module outside
+  // it, so the module's errors are not `instanceof` the client's `Error`.
+  const foreign = (m: string) => runInNewContext('new Error(m)', { m }) as Error;
+  const reason = new Error('stop now');
+
+  it.each([
+    ['a clean cancellation is an AbortError', 'backup job was cancelled', undefined, { name: 'AbortError' }],
+    ["a clean cancellation gives the signal's own reason", 'backup job was cancelled', reason, reason],
+    ['a cleanup failure is passed on as it is', 'Storage: storage error: backup job was cancelled, but it could not remove its temporary files (/d/x)', reason, null],
+    ['a wrong key is passed on as it is', 'Encryption: encryption error: backup key check failed', reason, null],
+  ] as const)('%s', async (_what, message, abortWith, expected) => {
+    const error = foreign(message);
+    expect(error instanceof Error).toBe(false);
+    let reject!: (e: unknown) => void;
+    const module: NodeBackupModule = {
+      startRestoreBackup: () => ({ job: { cancel() {}, status: () => { throw new Error('unused'); } }, result: new Promise((_, r) => { reject = r; }) }),
+    };
+    const ac = new AbortController();
+    const { seen, done } = observe(runNodeRestore(module, { path: '/a.tdbk' }, { key: KEY, directory: '/d', signal: ac.signal }));
+    ac.abort(abortWith);
+    reject(error);
+    await done;
+    expect(seen).toHaveLength(1);
+    if (abortWith === undefined) expect(seen[0].error).toMatchObject(expected!);
+    else expect(seen[0].error).toBe(expected ?? error);
+  });
+});
 
 describe.each([['Node.js', node], ['React Native', reactNative]] as const)('%s: an abort racing a backup job', (_name, make) => {
   it('rejects with an AbortError when the engine cancelled, in both of its forms', async () => {

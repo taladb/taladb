@@ -91,8 +91,13 @@ function wasCancelled(e: Error): boolean {
   return /^(InvalidOperation: )?(invalid operation: )?backup job was cancelled$/.test(e.message);
 }
 
+/**
+ * An error made in another realm (Jest runs the client in a `vm` context, the
+ * native module outside it) is not `instanceof` this one's `Error`.
+ */
 function asError(e: unknown): Error {
-  return e instanceof Error ? e : new Error(String(e));
+  if (e instanceof Error || Object.prototype.toString.call(e) === '[object Error]') return e as Error;
+  return new Error(String(e));
 }
 
 /**
