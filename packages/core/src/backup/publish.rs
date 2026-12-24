@@ -30,9 +30,9 @@
 //!
 //! **Ownership.** The job removes only names it created: the staging names,
 //! created with `create_new`, and the destination names, created by its own
-//! successful `hard_link`. On Unix each removal also checks that the name
-//! still refers to the file (device and inode) the job created, so a file a
-//! competing process put there is never removed. `std` exposes no stable
+//! successful `hard_link`. On Unix each removal first checks that the name
+//! still refers to the file (device and inode) the job created, and leaves a
+//! file a competing process put there alone. `std` exposes no stable
 //! file identity on Windows; there the job holds each staging file open from
 //! its exclusive creation until just before it removes the names, in a way
 //! that lets no process delete, rename or replace that name
@@ -42,7 +42,10 @@
 //! between the check (or closing the handle) and the removal, and on Windows
 //! between linking the destination and opening it. Another file put under the
 //! name in such a moment would be removed, or reported as the restored
-//! database. There is no scan for leftovers by name pattern or age.
+//! database. Nothing checks the destination again once it is linked (on
+//! Windows the open handle protects one with a salt until the job closes it),
+//! so a file that replaces it before the restore returns is reported as well.
+//! There is no scan for leftovers by name pattern or age.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -440,8 +443,10 @@ impl Staging {
     ///
     /// After a failure, dropping the staging rolls back everything this job
     /// linked and removes the staging files: the destination is left as the
-    /// job found it. (Except, on Windows, a database link that could not be
-    /// held: it stays, and the error names it.)
+    /// job found it. Exceptions: a link whose removal fails, which
+    /// [`CreatedNames::remaining`] reports; on Windows a database link that
+    /// could not be held, which stays and which this error names; and a failed
+    /// directory sync after publication, which leaves the database in place.
     pub(crate) fn publish(&mut self) -> Result<(), TalaDbError> {
         if !still_ours(&self.db.path, self.db.id) {
             return Err(TalaDbError::Storage(
@@ -471,8 +476,8 @@ impl Staging {
                 Err(e) => {
                     return Err(TalaDbError::Storage(format!(
                         "restore publication: the new database could not be opened under its \
-                         name ({e}). If {} exists and your application did not create it, \
-                         it has no salt and cannot be opened: delete it",
+                         name ({e}). {} may be left there without its salt, and then cannot \
+                         be opened. Delete it only if nothing else created that file",
                         self.dest.display()
                     )));
                 }

@@ -924,9 +924,9 @@ pub fn restore_file(
             None => Vec::new(),
         },
         "A restore's staging files can hold the restored data, unencrypted unless the \
-         restore had a destination passphrase; a `restored-…` name among them is a \
-         database whose publication could not be undone (it has no salt and cannot be \
-         opened).",
+         restore had a destination passphrase. A `restored-…` name without \
+         `.restoring-` is a database that could not be unpublished: it has no salt, so it \
+         cannot be opened (unless another program created that file: then keep it).",
     )
 }
 
