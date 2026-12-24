@@ -41,8 +41,8 @@
 //! under its own name, right after it is linked. Either way moments remain:
 //! between the check (or closing the handle) and the removal, and on Windows
 //! between linking the destination and opening it. Another file put under the
-//! name in such a moment would be removed. There is no scan for leftovers by
-//! name pattern or age.
+//! name in such a moment would be removed, or reported as the restored
+//! database. There is no scan for leftovers by name pattern or age.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -440,7 +440,8 @@ impl Staging {
     ///
     /// After a failure, dropping the staging rolls back everything this job
     /// linked and removes the staging files: the destination is left as the
-    /// job found it.
+    /// job found it. (Except, on Windows, a database link that could not be
+    /// held: it stays, and the error names it.)
     pub(crate) fn publish(&mut self) -> Result<(), TalaDbError> {
         if !still_ours(&self.db.path, self.db.id) {
             return Err(TalaDbError::Storage(
@@ -470,8 +471,8 @@ impl Staging {
                 Err(e) => {
                     return Err(TalaDbError::Storage(format!(
                         "restore publication: the new database could not be opened under its \
-                         name ({e}). If {} exists, it has no salt and cannot be opened; \
-                         delete it",
+                         name ({e}). If {} exists and your application did not create it, \
+                         it has no salt and cannot be opened: delete it",
                         self.dest.display()
                     )));
                 }
