@@ -1415,6 +1415,60 @@ mod ffi_tests {
         assert!(r["name"].as_str().unwrap().starts_with("restored-"));
     }
 
+    /// As above on Windows, where the staging file stays because another
+    /// program holds it open without sharing delete (a scanner, say).
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_cancelled_restore_whose_staging_stays_frees_its_slot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _slots = exclusive_jobs();
+        let dir = tempfile::tempdir().unwrap();
+        let src = open(&dir.path().join("src.db"), None);
+        seed(src, 3000);
+        let art = call(
+            src,
+            "backupToFile",
+            &json!([{ "directory": dir.path(), "rawKeyHex": RAW }]),
+        )
+        .unwrap();
+        unsafe { taladb_close(src) };
+        let dest = dir.path().join("dest");
+        std::fs::create_dir(&dest).unwrap();
+        let args = json!([{ "source": art["path"], "directory": dest, "rawKeyHex": RAW,
+                            "jobId": "left2" }]);
+        let job = start(std::ptr::null_mut(), "restoreBackup", &args).unwrap();
+        let t0 = std::time::Instant::now();
+        let (name, held) = loop {
+            // Not the probe's own short-lived files.
+            let staged = files(&dest).into_iter().find(|n| !n.contains(".probe"));
+            if let Some(name) = staged {
+                let mut read = std::fs::OpenOptions::new();
+                // FILE_SHARE_READ | FILE_SHARE_WRITE, without delete.
+                read.read(true).share_mode(0x1 | 0x2);
+                break (name.clone(), read.open(dest.join(name)).unwrap());
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "staging never appeared"
+            );
+            std::thread::yield_now();
+        };
+        call(std::ptr::null_mut(), "toolJobCancel", &json!(["left2"])).unwrap();
+        let e = wait(job).unwrap_err();
+        assert!(
+            e.contains("backup job was cancelled, but it could not remove its temporary files")
+                && e.contains(&name),
+            "{e}"
+        );
+        assert_eq!(files(&dest), [name.as_str()], "nothing was published");
+        // The slot is free: the same id runs again, and finishes.
+        drop(held);
+        std::fs::remove_file(dest.join(&name)).unwrap();
+        let again = start(std::ptr::null_mut(), "restoreBackup", &args).unwrap();
+        let r = wait(again).unwrap();
+        assert_eq!(files(&dest), [r["name"].as_str().unwrap()]);
+    }
+
     #[test]
     fn closing_the_database_ends_a_running_backup_without_an_artifact() {
         let _slots = exclusive_jobs();

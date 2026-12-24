@@ -1846,10 +1846,16 @@ mod tests {
         let real = artifact(dir.path(), 5, &[1u8; 32]);
         let link = dir.path().join("link.tdbk");
         if let Err(e) = std::os::windows::fs::symlink_file(&real, &link) {
+            // In CI a skip would read as a pass: cargo hides this output.
+            assert!(std::env::var_os("CI").is_none(), "no symbolic links: {e}");
             eprintln!("skipped: this user cannot create symbolic links ({e})");
             return;
         }
         assert!(remove_artifact(&link).is_err());
+        // Also when the link takes the name after the first check: it is
+        // opened itself, and is not a regular file.
+        let opened = no_replace::open_held(&link).unwrap().metadata().unwrap();
+        assert!(!opened.is_file());
         assert!(real.exists() && link.symlink_metadata().is_ok());
         assert!(remove_artifact(&real).unwrap());
     }
