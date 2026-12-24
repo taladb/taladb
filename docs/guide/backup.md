@@ -248,7 +248,7 @@ try {
 await verifyBackup({ path }, { passphrase })
 ```
 
-Neither direction holds the artifact in memory: both stream from and to the file. A connection that drops, or a body shorter or longer than its declared size, fails the download. Verification is what proves the file is a complete backup made with your key. If it fails, or if the server sent something that is not a backup, the file stays where it is, and the next download to the same name is refused: delete it yourself, or use a new name for each download. For what has been tested, see [Provider coverage](./backup-transport.md#provider-coverage).
+Neither direction holds the artifact in memory: both stream from and to the file. A connection that drops, or a body shorter or longer than its declared size, fails the download. Verification is what proves the file is a complete backup made with your key. If it fails, or if the server sent something that is not a backup, the file stays where it is, and the next download to the same name is refused: delete it yourself, or use a new name for each download. The same happens if the process stops during a download. Download into a directory that only your application, and programs you trust, can write to: if another program replaces the file during the download, the cleanup could remove that program's backup. For what has been tested, see [Provider coverage](./backup-transport.md#provider-coverage).
 
 ## Browsers without OPFS (IndexedDB fallback)
 

@@ -35,7 +35,7 @@ const backup = await db.backup({ passphrase: backupPassphrase })
 
 // 2. Upload it under a new, opaque name.
 const key = createBackupObjectKey({ prefix: `users/${userId}/`, backupId: backup.backupId })
-await transport.upload(key, backup.file)
+await transport.upload(key, backup.file) // in a browser; for Node.js and React Native see "Platforms"
 
 // 3. Later, on any device: list, then download into a file.
 const [latest] = await transport.list({ prefix: `users/${userId}/` })
@@ -64,11 +64,11 @@ Anyone who has a presigned URL can use it until it expires, without signing in. 
 
 - **Keep it short-lived.** Minutes, but long enough for a slow upload to *start*. The transport asks for a fresh URL on every attempt.
 - **Give it one key and one method.** Sign with an identity that can only read and write objects under your backup prefix, in one bucket. Do not let it delete or list.
-- **Sign `If-None-Match: *` for uploads**, and return it in `headers`. The transport sends that header in any case, but only a signature forces everyone else to. Without it, whoever holds the URL can leave the header out and replace a backup that is already there.
+- **Sign `If-None-Match: *` for uploads**, and return it in `headers`. The transport sends that header by default, but only a signature forces everyone else to. Without it, whoever holds the URL can leave the header out and replace a backup that is already there. This protects you only if the store honours the header for uploads (see [the table below](#never-overwriting-a-backup)). Google Cloud Storage documents it only for reads: there, also sign `x-goog-if-generation-match: 0`.
 - **Use HTTPS.** The transport refuses plain HTTP, except to a host you list in `insecureHttpHosts`. List only local test servers there.
 - **Keep it out of logs.** The transport never puts a URL in an error. Your own code, your backend's request log, a proxy, a crash reporter or a browser extension still can. If you must log a request, drop the query string: the signature is in it.
 
-Until it expires, a download URL that got out lets its holder download the encrypted file. An upload URL lets them store something else under that key, and replace what is there unless `If-None-Match: *` is signed or the bucket uses object versioning or object lock. Neither URL lets them read the backup, but whoever downloads the file can keep a copy and [guess at a weak passphrase](./backup.md#keys-and-recovery) for as long as they like.
+Until it expires, a download URL that got out lets its holder download the encrypted file. An upload URL lets them store something else under that key, and replace what is there unless the store enforces a create-only condition that you signed. If the bucket keeps old versions (object versioning), the replaced backup can still be recovered. Neither URL lets them read the backup, but whoever downloads the file can keep a copy and [guess at a weak passphrase](./backup.md#keys-and-recovery) for as long as they like.
 
 `list` must also go through your backend, because presigned URLs cannot list a bucket. Deleting old backups (retention) is your backend's job. The transport has no `delete`.
 
@@ -98,7 +98,7 @@ Node's built-in `fetch` (undici, in Node 22 and 24) keeps every byte of a stream
 import { createPresignedHttpTransport } from 'taladb/backup'
 import { createNodeHttpFetch } from 'taladb/backup/node'
 
-const transport = createPresignedHttpTransport({ /* callbacks */, fetch: createNodeHttpFetch() })
+const transport = createPresignedHttpTransport({ /* callbacks */ fetch: createNodeHttpFetch() })
 ```
 
 Write downloads to disk with `stream.pipeline(Readable.fromWeb(download.body), fs.createWriteStream(path, { flags: 'wx' }))`; `wx` refuses to overwrite an existing file. Avoid `Writable.toWeb(...)`: its queue counts chunks, not bytes, and it buffered most of a 1 GiB download when the disk was slower than the network. Browsers need none of this, with one caveat. In Chromium, a `Blob` upload and an OPFS `createWritable()` download both stayed flat at 1 GiB. In Firefox, uploads stayed flat, but a 1 GiB download into OPFS raised the browser's memory by roughly 0.7 to 1.3 GiB while it ran. A plain `fetch()` piped into the same file did the same without TalaDB involved, so it comes from Firefox's own fetch-to-file path. WebKit's memory was not measured. If large Firefox downloads matter to you, test them on your target devices.
@@ -131,7 +131,7 @@ A unique name does not by itself make an object immutable. By default the transp
 |---|---|
 | MinIO | Tested by TalaDB |
 | Amazon S3, Cloudflare R2 | Documented by the provider; not tested by TalaDB |
-| Others | Unknown. Google Cloud Storage documents its own `x-goog-if-generation-match: 0`, which your backend can return in `headers` beside `If-None-Match: *`. TalaDB has not tested it |
+| Others | Unknown. Google Cloud Storage documents `If-None-Match` only for reads, and its own `x-goog-if-generation-match: 0` for uploads, which your backend can return in `headers` beside `If-None-Match: *`. TalaDB has not tested it |
 
 `conditionalCreate: false` drops the header and passes your backend's headers through unchanged. **This weakens the guarantee:** a retry, or a key reused by mistake, can then replace an existing backup. Use it only for a provider that rejects the header, and prefer object versioning or object lock on that bucket. Object versioning or object lock is the hard guarantee in either mode.
 
@@ -153,7 +153,7 @@ A store can also refuse an upload (an expired URL, a taken key) before it has re
 
 1. Keep the local backup file.
 2. Download the object under that key into a new file. `not-found` means it was not stored: upload again. If that says `already-exists`, the first upload arrived late: repeat this step. Any other error, `forbidden` included (see [Limits](#limits)), settles nothing: try again later, or upload under a new key.
-3. Verify the download with your key. If the `backupId` that `verifyBackup` returns is the `backupId` of your local backup, the upload succeeded. If it is another id, or verification fails, the stored object is not a good copy of this backup: upload again under a new key.
+3. Verify the download with your key. If the `backupId` that `verifyBackup` returns is the `backupId` of your local backup, the upload succeeded. If it is another id, or verification fails, the stored object is not a good copy of this backup: upload again under a new key. `createBackupObjectKey` always gives the same key for the same `backupId`, so for a new key leave `backupId` out, or pass another unique id.
 
 Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `status` and the number of `attempts`. For uploads they also have `upload`: `'not-stored'` or `'unknown'`. Error messages never contain URLs, query strings, header values or response bodies, so they are safe to log. Argument mistakes (a path string as the source, a malformed key) are `TypeError`s. An error thrown by your own callback (or by your artifact source) is passed through unchanged, unless an earlier attempt may have stored the object. In that case the transport raises its own `outcome-unknown` error, which names the stage that failed and the error's name, and does **not** nest your error, because your error may quote a presigned URL. The transport's errors nest only its own errors, plus your `AbortSignal`'s `reason`, which is a value you chose. TalaDB does not sanitize errors that your own code throws or logs: keep presigned URLs out of them.
 
