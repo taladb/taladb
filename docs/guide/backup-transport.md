@@ -34,7 +34,7 @@ const transport = createPresignedHttpTransport({
 const backup = await db.backup({ passphrase: backupPassphrase })
 
 // 2. Upload it under a new, opaque name.
-const key = createBackupObjectKey({ prefix: `users/${userId}/`, backupId: backup.id })
+const key = createBackupObjectKey({ prefix: `users/${userId}/`, backupId: backup.backupId })
 await transport.upload(key, backup.file)
 
 // 3. Later, on any device: list, then download into a file.
@@ -56,7 +56,19 @@ The transport never signs requests and never holds cloud credentials. For each a
 1. checks that the user may write or read that key (for example, that it is under `users/{their id}/`);
 2. returns a presigned `PUT` or `GET` URL that expires soon (minutes, not days), plus any headers the signature covers.
 
-S3, Cloudflare R2, Google Cloud Storage and MinIO can all issue presigned URLs. Do the signing on the server with your provider's SDK. Never ship cloud credentials in a browser or mobile app.
+S3, Cloudflare R2, Google Cloud Storage and MinIO can all issue presigned URLs. Do the signing on the server with your provider's SDK. Never ship cloud credentials in a browser or mobile app. Sign for the bucket's own regional endpoint: the transport refuses redirects, and a store may redirect a request sent to the wrong region.
+
+### A presigned URL is a temporary password
+
+Anyone who has a presigned URL can use it until it expires, without signing in. Treat it like one:
+
+- **Keep it short-lived.** Minutes, but long enough for a slow upload to *start*. The transport asks for a fresh URL on every attempt.
+- **Give it one key and one method.** Sign with an identity that can only read and write objects under your backup prefix, in one bucket. Do not let it delete or list.
+- **Sign `If-None-Match: *` for uploads**, and return it in `headers`. The transport sends that header in any case, but only a signature forces everyone else to. Without it, whoever holds the URL can leave the header out and replace a backup that is already there.
+- **Use HTTPS.** The transport refuses plain HTTP, except to a host you list in `insecureHttpHosts`. List only local test servers there.
+- **Keep it out of logs.** The transport never puts a URL in an error. Your own code, your backend's request log, a proxy, a crash reporter or a browser extension still can. If you must log a request, drop the query string: the signature is in it.
+
+Until it expires, a download URL that got out lets its holder download the encrypted file. An upload URL lets them store something else under that key, and replace what is there unless `If-None-Match: *` is signed or the bucket uses object versioning or object lock. Neither URL lets them read the backup, but whoever downloads the file can keep a copy and [guess at a weak passphrase](./backup.md#keys-and-recovery) for as long as they like.
 
 `list` must also go through your backend, because presigned URLs cannot list a bucket. Deleting old backups (retention) is your backend's job. The transport has no `delete`.
 
@@ -72,7 +84,7 @@ The transport never sees a key or passphrase. You choose how the backup is encry
 | Runtime | Upload | Download |
 |---|---|---|
 | Browser | a `Blob`: for an OPFS file, `await fileHandle.getFile()`. The browser streams it from disk | `download.body.pipeTo(await fileHandle.createWritable())` |
-| Node 20 or later | `await fs.openAsBlob(path)` | `await pipeline(Readable.fromWeb(download.body), fs.createWriteStream(path))` |
+| Node 20 or later | `await fs.openAsBlob(path)` | `await pipeline(Readable.fromWeb(download.body), fs.createWriteStream(path, { flags: 'wx' }))`. For cleaning up after a failure, see [the full recipe](./backup.md#cloud-storage-on-node-js) |
 | Node 18 | `{ size, stream: () => Readable.toWeb(fs.createReadStream(path)) }` | as above |
 | React Native | your own transport, implementing the `BackupTransport` interface with a native upload module that reads from a file path | the same |
 
@@ -89,7 +101,7 @@ import { createNodeHttpFetch } from 'taladb/backup/node'
 const transport = createPresignedHttpTransport({ /* callbacks */, fetch: createNodeHttpFetch() })
 ```
 
-Write downloads to disk with `stream.pipeline(Readable.fromWeb(download.body), fs.createWriteStream(path))`. Avoid `Writable.toWeb(...)`: its queue counts chunks, not bytes, and it buffered most of a 1 GiB download when the disk was slower than the network. Browsers need none of this, with one caveat. In Chromium, a `Blob` upload and an OPFS `createWritable()` download both stayed flat at 1 GiB. In Firefox, uploads stayed flat, but a 1 GiB download into OPFS raised the browser's memory by roughly 0.7 to 1.3 GiB while it ran. A plain `fetch()` piped into the same file did the same without TalaDB involved, so it comes from Firefox's own fetch-to-file path. WebKit's memory was not measured. If large Firefox downloads matter to you, test them on your target devices.
+Write downloads to disk with `stream.pipeline(Readable.fromWeb(download.body), fs.createWriteStream(path, { flags: 'wx' }))`; `wx` refuses to overwrite an existing file. Avoid `Writable.toWeb(...)`: its queue counts chunks, not bytes, and it buffered most of a 1 GiB download when the disk was slower than the network. Browsers need none of this, with one caveat. In Chromium, a `Blob` upload and an OPFS `createWritable()` download both stayed flat at 1 GiB. In Firefox, uploads stayed flat, but a 1 GiB download into OPFS raised the browser's memory by roughly 0.7 to 1.3 GiB while it ran. A plain `fetch()` piped into the same file did the same without TalaDB involved, so it comes from Firefox's own fetch-to-file path. WebKit's memory was not measured. If large Firefox downloads matter to you, test them on your target devices.
 
 ## Browser CORS
 
@@ -107,7 +119,7 @@ Uploading from a browser straight to a bucket needs a CORS rule on that bucket. 
 
 Exposing `Content-Encoding` matters only if objects are ever served compressed (for example a GCS object stored with gzip encoding). Without it, the browser hides the header, and the transport checks the compressed `Content-Length` against the decompressed bytes. The download then fails as `truncated` or `oversized`. It fails safe, but it fails.
 
-The transport sends no cookies and no referrer, and it never follows a redirect. It drops a `Blob`'s own MIME type, so no `Content-Type` is sent unless your backend returns one. When a CORS check fails, browsers print the full request URL, signature included, to the developer console. Another reason to keep URLs short-lived.
+The transport sends no cookies and no referrer, and it never follows a redirect. It drops a `Blob`'s own MIME type, so no `Content-Type` is sent unless your backend returns one. When a request fails (a CORS check, or an answer such as `403`, `404` or `412`), browsers can show the full request URL, signature included, in the developer console. A page cannot prevent that. Another reason to keep URLs short-lived.
 
 ## Never overwriting a backup
 
@@ -133,16 +145,26 @@ A unique name does not by itself make an object immutable. By default the transp
 
 **A lost response.** An upload can reach the provider while its response is lost. The retry then finds the key taken (`412`). The transport does not assume that the existing object is this backup. It asks your `stat` callback for the object's size and SHA-256. If both match the artifact (pass its `sha256` to `upload`), the upload resolves with `outcome: 'reconciled'`. If the size or hash differs, a different object holds the key, and the upload fails with `already-exists` (`error.upload` is `'not-stored'`). If the transport cannot tell, because there is no `stat`, no hash or another key in the answer, it fails with `outcome-unknown` (`'unknown'`). The same is true when a retry cannot even be made after an attempt that may have landed.
 
-Any `5xx` answer counts as "may have landed", `503` included: a proxy or gateway can fail or shed load after the store has kept the whole object. Only a `4xx` (the request was refused before processing) or a connection that never opened counts as "not stored". To settle an unknown outcome, download that object and verify it with your key: the verified backup id tells you whether it is this backup.
+Any `5xx` answer counts as "may have landed", `503` included: a proxy or gateway can fail or shed load after the store has kept the whole object. Only a `4xx` (the request was refused before processing) or a connection that never opened counts as "not stored".
+
+A store can also refuse an upload (an expired URL, a taken key) before it has read the whole file, and close the connection. Sometimes that answer is lost on the way. The error is then `network` with `upload: 'unknown'` instead of the real reason. A certificate your system does not trust is reported the same way.
+
+**To settle an unknown outcome:**
+
+1. Keep the local backup file.
+2. Download the object under that key into a new file. `not-found` means it was not stored: upload again. If that says `already-exists`, the first upload arrived late: repeat this step. Any other error, `forbidden` included (see [Limits](#limits)), settles nothing: try again later, or upload under a new key.
+3. Verify the download with your key. If the `backupId` that `verifyBackup` returns is the `backupId` of your local backup, the upload succeeded. If it is another id, or verification fails, the stored object is not a good copy of this backup: upload again under a new key.
 
 Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `status` and the number of `attempts`. For uploads they also have `upload`: `'not-stored'` or `'unknown'`. Error messages never contain URLs, query strings, header values or response bodies, so they are safe to log. Argument mistakes (a path string as the source, a malformed key) are `TypeError`s. An error thrown by your own callback (or by your artifact source) is passed through unchanged, unless an earlier attempt may have stored the object. In that case the transport raises its own `outcome-unknown` error, which names the stage that failed and the error's name, and does **not** nest your error, because your error may quote a presigned URL. The transport's errors nest only its own errors, plus your `AbortSignal`'s `reason`, which is a value you chose. TalaDB does not sanitize errors that your own code throws or logs: keep presigned URLs out of them.
 
 ## Limits
 
 - One request per backup. Multipart upload is not supported, so a backup larger than your provider's single-request limit cannot be uploaded. Amazon S3 documents 5 GB for a single `PUT`, which is the transport's default `maxUploadBytes`. Check your provider's limit and set `maxUploadBytes` to match.
+- A missing object is `not-found` only if the store says `404`. Amazon S3 documents a `403` instead when the identity that signed the URL may not list the bucket. The error is then `forbidden`.
 - `maxDownloadBytes` (default 5 GiB) caps downloads. A download is also checked against `expectedSize` (pass the size from `list`) and against `Content-Length`. One that ends early or runs long errors with `truncated` or `oversized`. A download that fails part-way is not resumed: discard the partial file and download again.
-- Arriving intact is not authenticity. Only backup verification proves the file is a backup made with your key.
+- A successful upload or download is not proof of a good backup. It says that the bytes were sent, not that they are your backup. Only `verifyBackup` or `restoreBackup` with your key proves that, and both refuse a file that was cut short, changed or extended.
+- The transport computes no checksum of its own, and it ignores the store's `ETag`. An `ETag` is not a content hash you can rely on: what it contains depends on the provider, the encryption and the way the object was uploaded. Pass `sha256` if you have one.
 
 ## Provider coverage
 
-The transport is tested against a local HTTP server and against MinIO. It has not been validated against Amazon S3, Cloudflare R2 or Google Cloud Storage. Their behaviour, especially around conditional writes, CORS and error responses, is taken from their documentation.
+The transport is tested against a local HTTP server and against MinIO on the same machine, over HTTP and over HTTPS with a private test certificate. It has not been validated against Amazon S3, Cloudflare R2, Google Cloud Storage or any other cloud provider. Their behaviour, especially around conditional writes, CORS and error responses, is taken from their documentation. Test your own provider, with your own CORS rule, before you rely on it.
