@@ -279,7 +279,7 @@ const { body } = await transport.download(key)
 await restoreBackup(body, { passphrase })
 ```
 
-Tested with MinIO only, over HTTP and HTTPS. Amazon S3, Cloudflare R2 and other cloud providers are not yet tested by TalaDB.
+Tested with MinIO on one computer, over HTTP and HTTPS. Tested with DigitalOcean Spaces over HTTPS, but only from Node.js and with artifacts up to 3.9 MB. Amazon S3, Cloudflare R2 and other cloud providers are not tested by TalaDB, and neither are browser uploads to any real provider. See [Provider coverage](./backup-transport.md#provider-coverage).
 
 ## Browser storage limits
 

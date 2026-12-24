@@ -56,11 +56,11 @@ The transport never signs requests and never holds cloud credentials. For each a
 1. checks that the user may write or read that key (for example, that it is under `users/{their id}/`);
 2. returns a presigned `PUT` or `GET` URL that expires soon (minutes, not days), plus any headers the signature covers.
 
-S3, Cloudflare R2, Google Cloud Storage and MinIO can all issue presigned URLs. Do the signing on the server with your provider's SDK. Never ship cloud credentials in a browser or mobile app. Sign for the bucket's own regional endpoint: the transport refuses redirects, and a store may redirect a request sent to the wrong region.
+S3, Cloudflare R2, DigitalOcean Spaces, Google Cloud Storage and MinIO can all issue presigned URLs. TalaDB has not tested all of them: see [Provider coverage](#provider-coverage). Do the signing on the server with your provider's SDK. Never ship cloud credentials in a browser or mobile app. Sign for the bucket's own regional endpoint: the transport refuses redirects, and a store may redirect a request sent to the wrong region.
 
 ### A presigned URL is a temporary password
 
-Anyone who has a presigned URL can use it until it expires, without signing in. Treat it like one:
+Anyone who has a presigned URL can use it until it expires, without signing in. It is not a single-use link: it works as often as its holder likes in that time. Treat it like a password:
 
 - **Keep it short-lived.** Minutes, but long enough for a slow upload to *start*. The transport asks for a fresh URL on every attempt.
 - **Give it one key and one method.** Sign with an identity that can only read and write objects under your backup prefix, in one bucket. Do not let it delete or list.
@@ -129,7 +129,8 @@ A unique name does not by itself make an object immutable. By default the transp
 
 | Provider | `If-None-Match: *` |
 |---|---|
-| MinIO | Tested by TalaDB |
+| MinIO | Tested by TalaDB: enforced |
+| DigitalOcean Spaces | Tested by TalaDB: enforced. DigitalOcean's API reference lists the header for reads, not for uploads, so check it on your own bucket. See [what was tested](#what-was-tested-on-digitalocean-spaces) |
 | Amazon S3, Cloudflare R2 | Documented by the provider; not tested by TalaDB |
 | Others | Unknown. Google Cloud Storage documents `If-None-Match` only for reads, and its own `x-goog-if-generation-match: 0` for uploads, which your backend can return in `headers` beside `If-None-Match: *`. TalaDB has not tested it |
 
@@ -149,13 +150,30 @@ Any `5xx` answer counts as "may have landed", `503` included: a proxy or gateway
 
 A store can also refuse an upload (an expired URL, a taken key) before it has read the whole file, and close the connection. Sometimes that answer is lost on the way. The error is then `network` with `upload: 'unknown'` instead of the real reason. A certificate your system does not trust is reported the same way.
 
+**Where `stat` can get the SHA-256.** Some stores report a SHA-256 for an object, some do not. The DigitalOcean Spaces bucket we tested did not, so TalaDB answered `outcome-unknown`, as it should: the upload was stored, but `stat` had no hash to confirm it with. The steps under "To settle an unknown outcome" below settle such a case. To let the transport confirm it by itself on such a store, keep the hash as object metadata:
+
+1. Your app computes the artifact's SHA-256, passes it to `upload` as `sha256`, and sends it to your backend when it asks for the upload URL. The transport does not hand it to `getUploadUrl`, so your callback must add it. The backend returns it as `x-amz-meta-sha256` in the upload's `headers`, **covered by the signature**.
+2. `stat` asks the store for the object (`HEAD`) and returns its `key`, its `size`, and that metadata value as `sha256`.
+
+`sha256` must be 64 hex digits. Convert a checksum that the store gives you in base64. If there is no value, leave the field out: `null`, or any other form, makes the upload fail with an `invalid-response` error that has no `error.upload`. Treat that as an unknown outcome too, because the upload may have been stored.
+
+With signed metadata in place, a lost response on Spaces ended as `reconciled` (a separate test, with a 1 MiB object).
+
+Know what this proves. The metadata is what the uploader *said* the hash was. The store did not compute it and did not compare it with the bytes. A match means that the object under this key came from an upload that declared this hash, and has the right size. It does not prove that the stored bytes have that hash. Use it only if all of this is true:
+
+- Your backend decides who may write each key, and signs the metadata header. That stops the holder of a URL from changing the declared hash. It does not stop them from storing *other bytes* under it, so the URL and its headers must stay secret.
+- The key belongs to this one backup, `If-None-Match: *` is signed, the store enforces it, and nobody else can write to the key.
+- `stat` runs in your backend and reads both the size and the metadata from the stored object. It must not return a hash that your backend remembered from the upload request: that would confirm any object of the same size.
+
+Even then, `reconciled` is not a verified backup. Verify it with your key before you restore it, and before you delete the only other copy.
+
 **To settle an unknown outcome:**
 
 1. Keep the local backup file.
 2. Download the object under that key into a new file. `not-found` means it was not stored: upload again. If that says `already-exists`, the first upload arrived late: repeat this step. Any other error, `forbidden` included (see [Limits](#limits)), settles nothing: try again later, or upload under a new key.
 3. Verify the download with your key. If the `backupId` that `verifyBackup` returns is the `backupId` of your local backup, the upload succeeded. If it is another id, or verification fails, the stored object is not a good copy of this backup: upload again under a new key. `createBackupObjectKey` always gives the same key for the same `backupId`, so for a new key leave `backupId` out, or pass another unique id.
 
-Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `status` and the number of `attempts`. For uploads they also have `upload`: `'not-stored'` or `'unknown'`. Error messages never contain URLs, query strings, header values or response bodies, so they are safe to log. Argument mistakes (a path string as the source, a malformed key) are `TypeError`s. An error thrown by your own callback (or by your artifact source) is passed through unchanged, unless an earlier attempt may have stored the object. In that case the transport raises its own `outcome-unknown` error, which names the stage that failed and the error's name, and does **not** nest your error, because your error may quote a presigned URL. The transport's errors nest only its own errors, plus your `AbortSignal`'s `reason`, which is a value you chose. TalaDB does not sanitize errors that your own code throws or logs: keep presigned URLs out of them.
+Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `status` and the number of `attempts`. For uploads they also have `upload`: `'not-stored'` or `'unknown'`. The one exception is a malformed answer from `stat`, described above: treat a missing `upload` as `'unknown'`. Error messages never contain URLs, query strings, header values or response bodies, so they are safe to log. Argument mistakes (a path string as the source, a malformed key) are `TypeError`s. An error thrown by your own callback (or by your artifact source) is passed through unchanged, unless an earlier attempt may have stored the object. In that case the transport raises its own `outcome-unknown` error, which names the stage that failed and the error's name, and does **not** nest your error, because your error may quote a presigned URL. The transport's errors nest only its own errors, plus your `AbortSignal`'s `reason`, which is a value you chose. TalaDB does not sanitize errors that your own code throws or logs: keep presigned URLs out of them.
 
 ## Limits
 
@@ -164,7 +182,32 @@ Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `sta
 - `maxDownloadBytes` (default 5 GiB) caps downloads. A download is also checked against `expectedSize` (pass the size from `list`) and against `Content-Length`. One that ends early or runs long errors with `truncated` or `oversized`. A download that fails part-way is not resumed: discard the partial file and download again.
 - A successful upload or download is not proof of a good backup. It says that the bytes were sent, not that they are your backup. Only `verifyBackup` or `restoreBackup` with your key proves that, and both refuse a file that was cut short, changed or extended.
 - The transport computes no checksum of its own, and it ignores the store's `ETag`. An `ETag` is not a content hash you can rely on: what it contains depends on the provider, the encryption and the way the object was uploaded. Pass `sha256` if you have one.
+- Do not take an `x-amz-checksum-sha256` header as proof that the stored bytes are right. A store can accept the header and ignore it: the Spaces bucket we tested stored an upload whose checksum was wrong on purpose, and returned no SHA-256 for the uploads we checked.
 
 ## Provider coverage
 
-The transport is tested against a local HTTP server and against MinIO on the same machine, over HTTP and over HTTPS with a private test certificate. It has not been validated against Amazon S3, Cloudflare R2, Google Cloud Storage or any other cloud provider. Their behaviour, especially around conditional writes, CORS and error responses, is taken from their documentation. Test your own provider, with your own CORS rule, before you rely on it.
+| Provider | Status | Tested with |
+|---|---|---|
+| MinIO | **Tested locally**, over HTTP and HTTPS | Node.js with artifacts up to 1.03 GiB; desktop browsers (Firefox over HTTPS, Chrome, Safari and WebKit over HTTP). Client and server on one computer, with a private test certificate for HTTPS |
+| DigitalOcean Spaces | **Tested over real HTTPS, from Node.js only** | Artifacts up to 3.9 MB, one bucket. Details below |
+| Amazon S3 | **Not run** | — |
+| Cloudflare R2 | **Not run** | — |
+| Google Cloud Storage and others | **Not run** | — |
+
+"S3-compatible" does not mean identical. A result for one provider says nothing certain about another. What this guide says about untested providers, especially about conditional writes, CORS and error responses, comes from their documentation. Test your own provider, with your own CORS rule, before you rely on it.
+
+### What was tested on DigitalOcean Spaces
+
+In December 2026, with one bucket in the SGP1 region, Node.js 22.23.4 on macOS (x64), and normal certificate checks:
+
+- **Full workflow**, with Node's built-in `fetch` and with `taladb/backup/node`: back up, upload, list, download, verify, restore into a new database, reopen, compare. The source was a database of 2,000 documents, once unencrypted and once encrypted. Each artifact was 891,560 bytes. All documents and the vector query results were the same after the restore, and the index and text queries found the same number of documents.
+- **Failures**, with `taladb/backup/node` and an artifact of 3,853,251 bytes: expired, altered and misused URLs, cut and stalled transfers, cancellation, and damaged, shortened or extended files. None of them produced a false success or a restored database. The same size is about the largest object that was stored: two 64 MiB uploads were sent only to be refused.
+- **Create-only uploads.** The bucket enforced `If-None-Match: *`. In 20 rounds of two simultaneous uploads to one new key, exactly one was stored each time, and the other got `already-exists`. With the header signed, a request that left it out (`400`), changed it (`403`) or sent it for an existing object (`412`) did not replace anything. **With the header not signed, a request that left it out replaced the object.**
+- **Checksums.** The bucket accepted a correct and a deliberately wrong `x-amz-checksum-sha256` alike, and returned no SHA-256 in the answers to `PUT` or `HEAD`.
+- **Lost responses.** One planned check failed here. After a lost response, `stat` had no SHA-256 from the store to report, so the upload ended as `outcome-unknown` instead of `reconciled`. In another test of the same failure, downloading the object and verifying it settled the outcome. In a separate test, [signed metadata](#retries-failures-and-cancellation) let the transport end as `reconciled`.
+
+This is what one bucket did at that time, not a promise by DigitalOcean or by TalaDB. Not run on any real provider:
+
+- large transfers (about 1 GiB), including their speed and memory use;
+- uploads and downloads straight from a browser, and the bucket's own CORS rule;
+- mobile browsers.
