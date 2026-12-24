@@ -779,7 +779,8 @@ await db.close()
 ```
 
 Calling `close()` flushes any pending IDB snapshot, releases the Web Lock, and
-allows another tab to acquire the OPFS file as the new primary.
+allows another tab to acquire the OPFS file as the new primary. A backup that is
+still running is cancelled first; `close()` waits up to five seconds for it.
 
 ## Current limitations
 

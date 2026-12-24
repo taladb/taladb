@@ -13,7 +13,7 @@ TalaDB runs natively on iOS and Android via a JSI integration — calls from Jav
 ## Requirements
 
 - React Native **0.73+** with New Architecture enabled. Tested with 0.73.11 and 0.83.4 on an iOS 18.2 simulator and Android 11 and 15 emulators; the versions between them were not tested
-- iOS **15.0+** and Android 7.0+ (API 24)
+- iOS **15.0+** and Android 7.0+ (API 24). iOS versions before 18.2 were not tested
 - Expo SDK **50+** (if using Expo)
 - Xcode 15+ for iOS builds
 - Android NDK **r27+** for Android builds

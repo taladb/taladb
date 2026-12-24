@@ -35,7 +35,7 @@ React Native 0.73 to 0.75 need two more settings: see [Enable the New Architectu
 
 ### Android
 
-No extra setup required — the `.so` library is bundled automatically via Gradle.
+The `.so` library is bundled automatically via Gradle. Your app needs `minSdkVersion` 24 or higher and NDK r27, which older React Native templates do not set: see the [guide](https://taladb.dev/guide/react-native#android).
 
 ## Usage
 
