@@ -10,7 +10,7 @@ Pod::Spec.new do |s|
   s.license       = package["license"]
   s.authors       = { "taladb" => "hello@thinkgrid.io" }
 
-  s.platforms     = { :ios => "13.0" }
+  s.platforms     = { :ios => "15.0" }
   s.source        = { :git => "https://github.com/taladb/taladb.git",
                       :tag => "v#{s.version}" }
 

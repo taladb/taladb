@@ -12,7 +12,8 @@ TalaDB runs natively on iOS and Android via a JSI integration — calls from Jav
 
 ## Requirements
 
-- React Native **0.73+** with New Architecture enabled
+- React Native **0.73+** with New Architecture enabled. Tested with 0.73.11 and 0.83.4 on an iOS 18.2 simulator and Android 11 and 15 emulators; the versions between them were not tested
+- iOS **15.0+** and Android 7.0+ (API 24). iOS versions before 18.2 were not tested
 - Expo SDK **50+** (if using Expo)
 - Xcode 15+ for iOS builds
 - Android NDK **r27+** for Android builds
@@ -31,7 +32,12 @@ cd ios && pod install
 
 ### Android
 
-No extra steps — Gradle links the native library automatically.
+Gradle links the native library automatically. TalaDB needs `minSdkVersion` 24 or higher and NDK r27. The templates of older React Native versions set lower ones (0.73: `minSdkVersion` 21), so check both in `android/build.gradle`:
+
+```groovy
+minSdkVersion = 24
+ndkVersion = "27.1.12297006"
+```
 
 ### Metro (React Native 0.78 and earlier)
 
@@ -56,10 +62,19 @@ TalaDB requires the New Architecture for its JSI integration.
 newArchEnabled=true
 ```
 
-**`ios/Podfile`**
-```ruby
-use_framework! :static
+**iOS**: it is on by default from React Native 0.76. On 0.73 to 0.75, install the pods with it switched on:
+```bash
+cd ios && RCT_NEW_ARCH_ENABLED=1 pod install
 ```
+Without it, the build fails with `'ReactCommon/RCTTurboModule.h' file not found`.
+
+The templates of these versions also target iOS 13.4, and TalaDB needs 15.0. Raise it in `ios/Podfile`, and set the app target's **iOS Deployment Target** in Xcode to the same version:
+```ruby
+platform :ios, '15.0'
+```
+Otherwise `pod install` stops with "required a higher minimum deployment target". In an app that already has a `Podfile.lock` with TalaDB, it may only warn that the platform "may not be compatible".
+
+**Bridgeless mode on React Native 0.73**: leave it off, as it is by default. TalaDB does not work with that version's opt-in bridgeless mode on iOS: calls fail with `TALADB_NO_BRIDGE`.
 
 ## Quick start
 
@@ -327,7 +342,10 @@ const db = await openDB('myapp.db', {
 The native module was not linked. Verify that your `android/gradle.properties` has `newArchEnabled=true` and that you are using a **custom dev client** — `@taladb/react-native` cannot run inside Expo Go.
 
 **`New Architecture is not enabled`**
-Set `newArchEnabled=true` in `android/gradle.properties` and add `use_framework! :static` to your `ios/Podfile`.
+Set `newArchEnabled=true` in `android/gradle.properties`. On iOS with React Native 0.73 to 0.75, run `RCT_NEW_ARCH_ENABLED=1 pod install`.
+
+**`required a higher minimum deployment target`** (iOS)
+Your app targets an iOS version below 15.0. See [Enable the New Architecture](#enable-the-new-architecture).
 
 **Pod install fails on iOS**
 Make sure Xcode command-line tools are active: `xcode-select --install`. Then re-run `pod install`.

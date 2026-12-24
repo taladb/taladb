@@ -1077,6 +1077,11 @@ async function createBrowserDB(
     };
   }
 
+  // Backups this tab is running. `close` ends them, and lets the worker answer
+  // what became of their partial files, before the worker goes.
+  const backups = new Set<Promise<unknown>>();
+  let closing = false;
+
   // Not annotated `: TalaDB` so the extra `listCollectionNames` (not part of
   // the public interface) doesn't trip the excess-property check. Structurally
   // still a TalaDB.
@@ -1088,8 +1093,23 @@ async function createBrowserDB(
     storageInfo: () => proxy.send<Awaited<ReturnType<NonNullable<TalaDB['storageInfo']>>>>('capabilities'),
     // Runs in the storage owner's worker (any tab may start it), one bounded
     // step per queue turn, so reads and writes interleave with it.
-    backup: (options: Parameters<NonNullable<TalaDB['backup']>>[0]) => runBackup(proxy, options),
+    backup: async (options: Parameters<NonNullable<TalaDB['backup']>>[0]) => {
+      const job = runBackup(proxy, options, () => closing);
+      const settled = job.then(() => {}, () => {}).finally(() => backups.delete(settled));
+      backups.add(settled);
+      // Awaited, not returned as is: `job` counts as handled above, and a failure
+      // that the application ignores must still be an unhandled rejection.
+      return await job;
+    },
     close: async () => {
+      closing = true;
+      if (backups.size > 0) {
+        // Each ends within a step. Bounded: another tab may own the storage,
+        // and be gone.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([Promise.all(backups), new Promise((r) => { timer = setTimeout(r, 5_000); })]);
+        clearTimeout(timer);
+      }
       channel?.close();
       try {
         await proxy.send<void>('close');

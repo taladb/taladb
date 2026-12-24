@@ -811,3 +811,90 @@ fn a_failing_prepare_on_the_salt_leaves_nothing() {
         dir_names(dir.path())
     );
 }
+
+// ---------------------------------------------------------------------------
+// RB-08: on Windows a job's names stay its own (`no_replace::create_held`).
+// ---------------------------------------------------------------------------
+
+/// What another process could try on a name the job made: delete it, rename
+/// it away, put another file over it. Each must be refused.
+#[cfg(windows)]
+fn assert_cannot_be_taken(path: &Path) {
+    let aside = path.with_extension("aside");
+    let other = path.with_extension("other");
+    std::fs::write(&other, b"not yours").expect("other");
+    assert!(std::fs::remove_file(path).is_err(), "deleted {path:?}");
+    assert!(std::fs::rename(path, &aside).is_err(), "renamed {path:?}");
+    assert!(std::fs::rename(&other, path).is_err(), "replaced {path:?}");
+    std::fs::remove_file(&other).expect("remove other");
+    assert!(path.exists() && !aside.exists());
+}
+
+/// Staging files cannot be deleted, renamed or replaced from their creation to
+/// their publication, also once redb has closed its file, nor can the
+/// destination names while the restore could still roll them back.
+#[cfg(all(windows, feature = "encryption"))]
+#[test]
+fn windows_nobody_can_take_a_name_from_a_running_restore() {
+    let src = small_db();
+    let bytes = backup(&src);
+    let dir = tempfile::tempdir().expect("dir");
+    let dest = dir.path().join("w.db");
+    let mut job = RestoreJob::to_path(&dest, &encrypted_dest("p")).expect("job");
+    let staging = job.staging_path().expect("staging");
+    let staging_salt = salt_path_for(&staging);
+    assert_cannot_be_taken(&staging);
+    assert_cannot_be_taken(&staging_salt);
+    job.push(&bytes).expect("push");
+    let linked = dest.clone();
+    let checked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = std::rc::Rc::clone(&checked);
+    with_hook(
+        move |p| {
+            // LinkDatabase: redb has closed the staging file.
+            if matches!(p, FaultPoint::LinkDatabase | FaultPoint::LinkSalt) {
+                assert_cannot_be_taken(&staging);
+                assert_cannot_be_taken(&staging_salt);
+                count.set(count.get() + 1);
+            }
+            if p == FaultPoint::LinkSalt {
+                assert_cannot_be_taken(&linked);
+            }
+            Ok(())
+        },
+        || job.finish(),
+    )
+    .expect("restore");
+    assert_eq!(checked.get(), 2);
+    assert_eq!(dir_names(dir.path()), ["w.db", "w.db.taladb-salt"]);
+    let db = Database::open_encrypted(&dest, "p").expect("open");
+    assert_eq!(dump(&db), dump(&src));
+    db.close().expect("close");
+    // Published: the names are the application's again.
+    std::fs::rename(&dest, dir.path().join("mine.db")).expect("rename the published file");
+}
+
+/// Someone else holds the staging file open without sharing delete (a scanner
+/// or backup agent): it cannot be removed, and nothing is published. That such
+/// a file is named to the caller is tested in `files.rs`.
+#[cfg(windows)]
+#[test]
+fn windows_a_staging_file_held_by_another_process_stays() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let bytes = backup(&small_db());
+    let dir = tempfile::tempdir().expect("dir");
+    let dest = dir.path().join("h.db");
+    let mut job = RestoreJob::to_path(&dest, &plain()).expect("job");
+    job.push(&bytes[..bytes.len() / 2]).expect("push");
+    let staging = job.staging_path().expect("staging");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2)
+        .open(&staging)
+        .expect("a reader that does not share delete");
+    job.cancel();
+    drop(job);
+    assert!(staging.exists() && !dest.exists());
+    drop(held);
+    std::fs::remove_file(&staging).expect("removable once released");
+}

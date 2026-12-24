@@ -110,7 +110,9 @@ const server = createServer(async (req, res) => {
           const res = await fetch('/bridge/next?tab=' + tab);
           if (res.status !== 200) continue;
           const cmd = await res.json();
-          if (cmd.close) { location.href = 'about:blank'; break; }
+          // A tab opened from outside has no history, so WebKit lets it close
+          // itself: the owner really goes away. Elsewhere, leave the page.
+          if (cmd.close) { window.close(); setTimeout(() => { location.href = 'about:blank'; }, 500); break; }
           let out;
           try {
             const fn = cmd.raw ? (0, eval)(cmd.src) : (0, eval)('(' + cmd.src + ')');
@@ -210,7 +212,10 @@ const server = createServer(async (req, res) => {
   // the worker request's Referer (the page), so one origin serves both kinds
   // of page; every worker response is no-store.
   const idbPage = /[?&]idb=1(?:&|$)/.test(req.headers.referer ?? '');
-  if (path.endsWith('@taladb/web/worker/taladb.worker.js') && (url.searchParams.has('fault') || url.searchParams.has('forceName') || idbPage)) {
+  // Likewise a page opened with `?workerFault=…` gets that fault in every
+  // worker, so a fault can be tested through the public client.
+  const fault = url.searchParams.get('fault') ?? /[?&]workerFault=([a-z-]+)(?:&|$)/.exec(req.headers.referer ?? '')?.[1] ?? '';
+  if (path.endsWith('@taladb/web/worker/taladb.worker.js') && (fault || url.searchParams.has('forceName') || idbPage)) {
     let src = await readFile(join(REPO, 'packages/bindings/web/worker/taladb.worker.js'), 'utf8');
     const forced = url.searchParams.get('forceName');
     if (forced) {
@@ -221,8 +226,8 @@ const server = createServer(async (req, res) => {
       src = src.replaceAll(line, `const name = ${JSON.stringify(forced)};`);
     }
     const prelude = (await readFile(join(HERE, 'fault-prelude.js'), 'utf8'))
-      .replace('__FAULT__', JSON.stringify(url.searchParams.get('fault') ?? ''))
-      .replace('__NO_OPFS__', JSON.stringify(idbPage || url.searchParams.get('fault') === 'no-opfs'));
+      .replace('__FAULT__', JSON.stringify(fault))
+      .replace('__NO_OPFS__', JSON.stringify(idbPage || fault === 'no-opfs'));
     // After the worker's last import. Refuse to serve rather than inject a
     // prelude that never runs (a fault test would then pass vacuously).
     const lastImport = [...src.matchAll(/^import [^\n]*;$/gm)].pop();

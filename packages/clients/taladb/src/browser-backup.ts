@@ -172,6 +172,28 @@ function abortError(signal: AbortSignal): Error {
   return e;
 }
 
+/**
+ * End a job after `error` and return what the caller should get: `error`, or,
+ * when the worker could not remove the job's temporary files, an error that
+ * also names them. A job that already ended in the worker has reported this in
+ * `error` itself; a backup whose owning tab went away has not, and leaves its
+ * encrypted partial file.
+ *
+ * An abort is reported as one only when the worker confirms that nothing is
+ * left: not when another tab has taken the storage over. When the worker does
+ * not answer at all, any error says that files may remain.
+ */
+async function endJob(
+  port: ToolPort, op: 'backupCancel' | 'restoreCancel', jobId: string, error: unknown, signal: AbortSignal | undefined,
+): Promise<unknown> {
+  const ended = await port.send<{ cancelled?: boolean; leftover?: string | null } | null>(op, { jobId }).catch(() => null);
+  const message = error instanceof Error ? error.message : String(error);
+  if (ended?.leftover) return new Error(`${message}, but it ${ended.leftover}`);
+  const aborted = signal?.aborted && (error === signal.reason || (error as { name?: string } | null)?.name === 'AbortError');
+  if (ended?.cancelled || (ended && !aborted)) return error;
+  return new Error(`${message}, but the storage worker did not confirm that its temporary files were removed; they may remain`);
+}
+
 /** Transfer a raw key copy instead of cloning it, so no second copy stays in this context. */
 function keyTransfer(key: { rawKey?: Uint8Array }): Transferable[] {
   return key.rawKey ? [key.rawKey.buffer as ArrayBuffer] : [];
@@ -210,13 +232,17 @@ async function backupDirectory(): Promise<FileSystemDirectoryHandle> {
   return root.getDirectoryHandle('.taladb-backups');
 }
 
-/** `db.backup()` for a browser database, over its worker. */
-export async function runBackup(port: ToolPort, options: BackupOptions): Promise<BackupArtifact> {
+/**
+ * `db.backup()` for a browser database, over its worker. Once `closing()` is
+ * true the backup ends, and removes its partial file, at its next step.
+ */
+export async function runBackup(port: ToolPort, options: BackupOptions, closing: () => boolean = () => false): Promise<BackupArtifact> {
   const key = keyArgs(options);
   const iterations = optionalInt(options.iterations, 'iterations', 600_000, 2_000_000);
   const stepBytes = optionalInt(options.stepBytes, 'stepBytes', 64 * 1024, 64 * MiB) ?? MiB;
   const { signal, onProgress } = options;
   if (signal?.aborted) throw abortError(signal);
+  if (closing()) throw new Error('TalaDB database closed; the backup was not started');
   const begun = await port.send<{ jobId: string }>('backupBegin', { ...key, iterations }, keyTransfer(key));
   const jobId = begun.jobId;
   // IndexedDB fallback only: the artifact's pieces, in order.
@@ -224,6 +250,7 @@ export async function runBackup(port: ToolPort, options: BackupOptions): Promise
   try {
     for (;;) {
       if (signal?.aborted) throw abortError(signal);
+      if (closing()) throw new Error('TalaDB database closed; the backup was cancelled');
       const r = await port.send<{
         state: 'pending' | 'finished';
         progress?: { tablesTotal: number; tablesDone: number; entriesDone: number };
@@ -278,8 +305,7 @@ export async function runBackup(port: ToolPort, options: BackupOptions): Promise
     }
   } catch (e) {
     // The job removes its own partial file; nothing incomplete is returned.
-    await port.send('backupCancel', { jobId }).catch(() => {});
-    throw e;
+    throw await endJob(port, 'backupCancel', jobId, e, signal);
   }
 }
 
@@ -361,7 +387,7 @@ export async function runRestore(spawn: () => ToolWorker, source: BackupSource, 
     return { name: r.name, destinationEncrypted: r.destinationEncrypted, storage: r.storage, manifest: manifestInfo(r.manifest) };
   } catch (e) {
     // Removes the job's staging and releases its lock before the worker goes.
-    if (jobId !== null) await tool.port.send('restoreCancel', { jobId }).catch(() => {});
+    if (jobId !== null) throw await endJob(tool.port, 'restoreCancel', jobId, e, options.signal);
     throw e;
   } finally {
     tool.terminate();

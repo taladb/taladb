@@ -73,6 +73,10 @@ const __NO_OPFS = __NO_OPFS__;
   // returns the identity: pause at either point.
   const removeEntry = FileSystemDirectoryHandle.prototype.removeEntry;
   FileSystemDirectoryHandle.prototype.removeEntry = function (name, ...rest) {
+    // RB-M5AF-01: a job's own temporary files cannot be removed.
+    if (__FAULT === 'cleanup' && (this.name === '.taladb-restore' || /\.tdbk\.partial$/.test(name))) {
+      return Promise.reject(new DOMException('injected removal failure', 'NoModificationAllowedError'));
+    }
     if (__FAULT === 'pause-after-publish' && __published && this.name === '.taladb-restore') {
       return __probe({ point: 'after-publish-before-cleanup', token: name }).then(__hang);
     }

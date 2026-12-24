@@ -117,14 +117,14 @@ export async function launch({ headless = true } = {}) {
   };
 }
 
-export async function newTab(browser, { label = 'tab' } = {}) {
+export async function newTab(browser, { label = 'tab', query = '' } = {}) {
   const page = await browser.newPage();
   page.on('console', (m) => {
     const t = m.text();
     if (process.env.VERBOSE) console.log(`  [${label}:${m.type()}] ${t}`);
   });
   page.on('pageerror', (e) => console.log(`  [${label}:pageerror] ${e.message}`));
-  await page.goto(`${ORIGIN}/`, { waitUntil: 'load' });
+  await page.goto(`${ORIGIN}/${query}`, { waitUntil: 'load' });
   await page.waitForFunction('window.__ready === true');
   return page;
 }

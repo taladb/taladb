@@ -30,13 +30,24 @@
 //!
 //! **Ownership.** The job removes only names it created: the staging names,
 //! created with `create_new`, and the destination names, created by its own
-//! successful `hard_link`. On Unix each removal also checks that the name
-//! still refers to the file (device and inode) the job created, so a file a
-//! competing process put there is never removed. `std` exposes no stable
-//! file identity on Windows; there ownership rests on exclusive creation of
-//! the name alone. There is no scan for leftovers by name pattern or age.
+//! successful `hard_link`. On Unix each removal first checks that the name
+//! still refers to the file (device and inode) the job created, and leaves a
+//! file a competing process put there alone. `std` exposes no stable
+//! file identity on Windows; there the job holds each staging file open from
+//! its exclusive creation until just before it removes the names, in a way
+//! that lets no process delete, rename or replace that name
+//! ([`super::no_replace::create_held`]). NTFS decides this per name, so a
+//! destination database that may still be rolled back is opened the same way
+//! under its own name, right after it is linked. Either way moments remain:
+//! between the check (or closing the handle) and the removal, and on Windows
+//! between linking the destination and opening it. Another file put under the
+//! name in such a moment would be removed, or reported as the restored
+//! database. Nothing checks the destination again once it is linked (on
+//! Windows the open handle protects one with a salt until the job closes it),
+//! so a file that replaces it before the restore returns is reported as well.
+//! There is no scan for leftovers by name pattern or age.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -155,18 +166,6 @@ fn random_suffix() -> Result<String, TalaDbError> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Create `path` exclusively, owner-only on Unix.
-fn create_new(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
-}
-
 /// One name the job created, and the file it created there.
 #[derive(Debug)]
 struct Owned {
@@ -223,25 +222,33 @@ impl CreatedNames {
         self.lock().1
     }
 
-    /// The names that still hold the file the restore created there. A name
-    /// that now holds another file is not the restore's and is left out.
-    ///
-    /// # Errors
-    /// When a name cannot be checked (not "not found"): whether it remains is
-    /// then unknown.
-    pub(crate) fn remaining(&self) -> io::Result<Vec<PathBuf>> {
+    /// The names that still hold the file the restore created there, or that
+    /// cannot be checked (see [`remains`]).
+    pub(crate) fn remaining(&self) -> Vec<Leftover> {
         let names: Vec<(PathBuf, FileId)> =
             self.lock().0.iter().map(|o| (o.path.clone(), o.id)).collect();
-        let mut left = Vec::new();
-        for (path, id) in names {
-            match std::fs::symlink_metadata(&path) {
-                Ok(m) if m.file_type().is_file() && file_id(&m) == id => left.push(path),
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(left)
+        names
+            .into_iter()
+            .filter_map(|(path, id)| remains(path, |m| file_id(m) == id))
+            .collect()
+    }
+}
+
+/// A name a job created that is still there, or whose status could not be
+/// read, so that it may be (with that error).
+pub(crate) type Leftover = (PathBuf, Option<io::Error>);
+
+/// Whether `path` still holds the job's file, which `ours` recognises. A name
+/// that now holds another file is not the job's and does not count.
+pub(crate) fn remains(
+    path: PathBuf,
+    ours: impl FnOnce(&std::fs::Metadata) -> bool,
+) -> Option<Leftover> {
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() && ours(&m) => Some((path, None)),
+        Ok(_) => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => Some((path, Some(e))),
     }
 }
 
@@ -268,6 +275,11 @@ pub(crate) struct Staging {
     state: PublishState,
     /// Where the names this set creates are recorded, if anyone asked.
     record: Option<std::sync::Arc<CreatedNames>>,
+    /// Windows: the handles the staging files were created with, and one on
+    /// the destination database while it can be rolled back. Each keeps the
+    /// name it was opened by the job's own.
+    #[cfg(windows)]
+    held: Vec<File>,
     /// Tests only: behave like a killed process, removing nothing.
     #[cfg(test)]
     abandoned: bool,
@@ -306,7 +318,7 @@ impl Staging {
         let db_path = dir.join(staged);
 
         fault_io(FaultPoint::CreateStaging).map_err(|e| io_error("staging", &e))?;
-        let file = create_new(&db_path).map_err(|e| io_error("staging", &e))?;
+        let file = no_replace::create_held(&db_path).map_err(|e| io_error("staging", &e))?;
         let db_id = file
             .metadata()
             .map(|m| file_id(&m))
@@ -320,6 +332,7 @@ impl Staging {
             }
             Err(e) => {
                 // Created by us a moment ago and nothing else knows the name.
+                drop(file);
                 let _ = std::fs::remove_file(&db_path);
                 return Err(e);
             }
@@ -356,8 +369,23 @@ impl Staging {
             linked_salt: None,
             state: PublishState::Staged,
             record,
+            #[cfg(windows)]
+            held: Vec::new(),
             #[cfg(test)]
             abandoned: false,
+        };
+        // Windows: keep the creating handle, and give redb one of its own.
+        // While the first is open the path cannot name another file, so the
+        // second is the same file; it shares delete access, so a removal does
+        // not depend on redb having closed it.
+        #[cfg(windows)]
+        let file = {
+            let own = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&staging.db.path);
+            staging.held.push(file);
+            own.map_err(|e| io_error("staging", &e))?
         };
         // Still empty: redb has not taken the file over yet.
         if let Some(prepare) = prepare
@@ -370,8 +398,16 @@ impl Staging {
         if let Some(salt) = salt {
             let salt_path = salt_path_for(&staging.db.path);
             let written = (|| -> io::Result<FileId> {
-                let mut f = create_new(&salt_path)?;
-                let id = file_id(&f.metadata()?);
+                let mut f = no_replace::create_held(&salt_path)?;
+                let id = match f.metadata() {
+                    Ok(m) => file_id(&m),
+                    Err(e) => {
+                        // As for the database above.
+                        drop(f);
+                        let _ = std::fs::remove_file(&salt_path);
+                        return Err(e);
+                    }
+                };
                 if let Some(r) = &staging.record {
                     r.add(&salt_path, id);
                 }
@@ -385,6 +421,8 @@ impl Staging {
                 fault_io(FaultPoint::WriteSalt)?;
                 f.write_all(salt)?;
                 f.sync_all()?;
+                #[cfg(windows)]
+                staging.held.push(f);
                 Ok(id)
             })();
             if let Err(e) = written {
@@ -405,7 +443,10 @@ impl Staging {
     ///
     /// After a failure, dropping the staging rolls back everything this job
     /// linked and removes the staging files: the destination is left as the
-    /// job found it.
+    /// job found it. Exceptions: a link whose removal fails, which
+    /// [`CreatedNames::remaining`] reports; on Windows a database link that
+    /// could not be held, which stays and which this error names; and a failed
+    /// directory sync after publication, which leaves the database in place.
     pub(crate) fn publish(&mut self) -> Result<(), TalaDbError> {
         if !still_ours(&self.db.path, self.db.id) {
             return Err(TalaDbError::Storage(
@@ -424,6 +465,23 @@ impl Staging {
         link(&self.db.path, &self.dest)?;
         if let Some(r) = &self.record {
             r.add(&self.dest, self.db.id);
+        }
+        // Without a salt nothing below rolls the link back. With one, hold it
+        // until then. If that fails, the name is not known to be this job's:
+        // it is left alone, and no salt is published next to it.
+        #[cfg(windows)]
+        if self.salt.is_some() {
+            match no_replace::open_held(&self.dest) {
+                Ok(f) => self.held.push(f),
+                Err(e) => {
+                    return Err(TalaDbError::Storage(format!(
+                        "restore publication: the new database could not be opened under its \
+                         name ({e}). {} may be left there without its salt, and then cannot \
+                         be opened. Delete it only if nothing else created that file",
+                        self.dest.display()
+                    )));
+                }
+            }
         }
         self.linked_db = Some(Owned {
             path: self.dest.clone(),
@@ -464,6 +522,7 @@ impl Staging {
         // The staging names are now second names for the published files;
         // removing them cannot affect the destination. A failure here leaves a
         // harmless extra name, reported by `leftovers`.
+        self.release();
         let _ = self.remove_staging_names();
         let _ = sync_dir(&self.dir);
         synced.map_err(|e| {
@@ -473,6 +532,13 @@ impl Staging {
                  survive a crash"
             ))
         })
+    }
+
+    /// Windows: close the handles that keep the job's names from being
+    /// removed, by anyone. Called just before the job removes them.
+    fn release(&mut self) {
+        #[cfg(windows)]
+        self.held.clear();
     }
 
     fn remove_staging_names(&self) -> io::Result<()> {
@@ -508,6 +574,7 @@ impl Staging {
         if self.abandoned {
             return;
         }
+        self.release();
         if let Some(linked) = self.linked_salt.take() {
             let _ = linked.remove();
         }

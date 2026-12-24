@@ -233,7 +233,11 @@ describe('browser: an abort racing a backup job', () => {
 
   it('rejects with an AbortError when aborted between steps, after the job was cancelled', async () => {
     const ac = new AbortController();
-    const w = worker((op) => { if (op === 'restorePush') ac.abort(); return {}; });
+    const w = worker((op) => {
+      if (op === 'restorePush') ac.abort();
+      // What the real worker answers once the staging files are gone.
+      return op === 'restoreCancel' ? { cancelled: true, leftover: null } : {};
+    });
     await expect(runRestore(w.spawn, source(), { key: KEY, signal: ac.signal })).rejects.toMatchObject({ name: 'AbortError' });
     expect(w.ops.at(-1)).toBe('restoreCancel');
     expect(w.ops).not.toContain('restoreFinish');

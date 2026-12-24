@@ -15,6 +15,17 @@
       console.warn = (...a) => { window.__logs.push(['warn', a.map(String).join(' ')]); origWarn(...a); };
       const origErr = console.error.bind(console);
       console.error = (...a) => { window.__logs.push(['error', a.map(String).join(' ')]); origErr(...a); };
+      // Write a file at the OPFS root, in a worker: a page cannot
+      // (`createWritable`) before Safari 26.
+      window.writeRootFile = async (name, bytes) => {
+        const worker = new Worker(URL.createObjectURL(new Blob([`onmessage = async ({ data: { name, bytes } }) => { try {
+          const f = await (await navigator.storage.getDirectory()).getFileHandle(name, { create: true });
+          const h = await f.createSyncAccessHandle();
+          h.truncate(0); h.write(bytes); h.flush(); h.close(); postMessage(null);
+        } catch (e) { postMessage(String(e)); } };`])));
+        await new Promise((resolve, reject) => { worker.onmessage = ({ data }) => (data ? reject(new Error(data)) : resolve()); worker.onerror = reject; worker.postMessage({ name, bytes }); });
+        worker.terminate();
+      };
       window.__ready = true;
       document.getElementById('out').textContent = 'ready';
     </script>

@@ -268,7 +268,7 @@ async function executeOwnedOpen(op, args) {
     maxSnapshotBytes: backend === 'indexeddb' ? MAX_SNAPSHOT_BYTES : null, storageError,
     hnsw: true, owner: true };
   if (op === 'flush') { db.flush(); await flushSnapshot(); return null; }
-  if (op === 'backupCancel') return cancelBackup(args.jobId);
+  if (op === 'backupCancel') return discardBackup(args.jobId);
   if (op === 'backupStep') return stepBackup(args);
   if (storageError && immediate) throw new Error(`TalaDB persistence failed; reopen the database: ${storageError}`);
   if (op === 'backupBegin') return beginBackup(args);
@@ -480,6 +480,23 @@ async function absent(dir, name) {
 function wipe(bytes) {
   if (bytes instanceof Uint8Array) bytes.fill(0);
 }
+// Remove a temporary entry this worker created. Null once it is gone;
+// otherwise what to tell the caller, who believes it was removed: a restore's
+// staging can hold the restored data, unencrypted without a destination
+// passphrase, and any leftover counts against the origin's quota.
+async function removeTemporary(dir, name, path, what) {
+  try { await dir.removeEntry(name, { recursive: true }); }
+  catch (e) {
+    if (e?.name !== 'NotFoundError') return `could not remove its temporary files (${path}: ${e?.message ?? e}). ${what} Delete them; no published file was affected`;
+  }
+  return null;
+}
+const removePartial = (dir, partial) =>
+  removeTemporary(dir, partial, `${BACKUP_DIR}/${partial}`, 'It is an incomplete, encrypted backup artifact.');
+// The job's own error, and what it left behind (from removeTemporary), if anything.
+function withLeftovers(error, leftover) {
+  return leftover ? new Error(`${error?.message ?? error}, but it ${leftover}`) : error;
+}
 function unsupported(what) {
   return new Error(`TalaDB ${what} is not supported here: it needs OPFS (FileSystemSyncAccessHandle) in a browser build with backup support. Nothing was written, and no less secure fallback is used.`);
 }
@@ -506,8 +523,7 @@ async function beginBackup(args) {
     job = db.beginBackup(handle, args.passphrase ?? null, args.rawKey ?? null, args.iterations ?? null);
   } catch (e) {
     handle?.close();
-    await dir.removeEntry(partial).catch(() => {});
-    throw e;
+    throw withLeftovers(e, await removePartial(dir, partial));
   } finally {
     wipe(args.rawKey);
   }
@@ -551,8 +567,7 @@ async function stepBackup(args) {
   try {
     r = JSON.parse(j.job.step(args.maxBytes ?? 0));
   } catch (e) {
-    await discardBackup(args.jobId);
-    throw e;
+    throw withLeftovers(e, (await discardBackup(args.jobId)).leftover);
   }
   if (j.memory) {
     // Pending or finished, the bytes this step wrote go with its reply.
@@ -573,34 +588,46 @@ async function stepBackup(args) {
     if (!(await absent(j.dir, j.name))) throw new Error('TalaDB backup name collision');
     await j.file.move(j.dir, j.name);
   } catch (e) {
-    await j.dir.removeEntry(j.partial).catch(() => {});
-    throw new Error(`TalaDB backup could not be completed; no artifact was produced: ${e.message ?? e}`);
+    throw withLeftovers(new Error(`TalaDB backup could not be completed; no artifact was produced: ${e.message ?? e}`),
+      await removePartial(j.dir, j.partial));
   }
   stopSweepIfIdle();
   return { ...r, name: j.name, directory: BACKUP_DIR };
 }
 
-// Cancel a job and remove its own partial file. Idempotent.
+// Cancel a job and remove its own partial file. Idempotent. `leftover` says
+// what could not be removed, for the caller to report.
 async function discardBackup(jobId) {
   const j = backupJobs.get(jobId);
-  if (!j) return false;
+  // Ended by `endUnasked`: its caller learns here what became of the file.
+  if (!j) return (await endedJobs.get(jobId)) ?? { cancelled: false, leftover: null };
   backupJobs.delete(jobId);
   try { j.job.cancel(); j.job.free(); } catch {}
+  let leftover = null;
   // An in-memory (IndexedDB fallback) job has no file to close or remove.
   if (!j.memory) {
     try { j.handle.close(); } catch {}
-    await j.dir.removeEntry(j.partial).catch(() => {});
+    leftover = await removePartial(j.dir, j.partial);
   }
   stopSweepIfIdle();
-  return true;
+  return { cancelled: true, leftover };
 }
-async function cancelBackup(jobId) { return { cancelled: await discardBackup(jobId) }; }
+
+// Jobs that ended without their caller asking, and how, for its later cancel.
+const endedJobs = new Map();
+function endUnasked(jobId) {
+  const ended = discardBackup(jobId);
+  endedJobs.set(jobId, ended);
+  // Callers that are gone never ask: keep only the latest few.
+  if (endedJobs.size > 32) endedJobs.delete(endedJobs.keys().next().value);
+  return ended;
+}
 
 // The database is closing or reopening: end every job before it is freed.
 // The jobs end synchronously (their read transactions are released at
 // once); the returned promise settles when their partial files are removed.
 function abandonBackups() {
-  return Promise.all([...backupJobs.keys()].map((jobId) => discardBackup(jobId)));
+  return Promise.all([...backupJobs.keys()].map((jobId) => endUnasked(jobId)));
 }
 function sweepBackups() {
   const now = Date.now();
@@ -610,7 +637,7 @@ function sweepBackups() {
     // Checked again when the queued discard runs: a step queued meanwhile
     // keeps the job alive.
     if (now - j.touched > BACKUP_IDLE_MS) {
-      enqueue(() => (backupJobs.get(jobId) && Date.now() - backupJobs.get(jobId).touched > BACKUP_IDLE_MS ? discardBackup(jobId) : null)).catch(() => {});
+      enqueue(() => (backupJobs.get(jobId) && Date.now() - backupJobs.get(jobId).touched > BACKUP_IDLE_MS ? endUnasked(jobId) : null)).catch(() => {});
     }
   }
 }
@@ -632,17 +659,22 @@ async function runTool(op, args) {
   if (op === 'verifyBegin') return verifyBegin(args);
   if (op === 'restoreBegin') return restoreBegin(args);
   const t = tools.get(args.jobId);
-  if (!t) throw new Error('TalaDB backup tool job is unknown or has ended');
+  if (!t) {
+    // A push or finish that failed ended the job, and its own error has said
+    // what could not be removed.
+    if (op === 'verifyCancel' || op === 'restoreCancel') return { cancelled: false, leftover: null };
+    throw new Error('TalaDB backup tool job is unknown or has ended');
+  }
   t.touched = Date.now();
   if (op === 'verifyPush' || op === 'restorePush') {
     try { return { accepted: t.job.push(new Uint8Array(args.chunk)) ?? null }; }
-    catch (e) { await t.dispose(); throw e; }
+    catch (e) { throw withLeftovers(e, await t.dispose()); }
   }
   if (op === 'verifyFinish') {
     try { return { ...JSON.parse(t.job.finish()), diagnostics: diagnostics() }; } finally { await t.dispose(); }
   }
   if (op === 'restoreFinish') return restoreFinish(t);
-  if (op === 'verifyCancel' || op === 'restoreCancel') { await t.dispose(); return { cancelled: true }; }
+  if (op === 'verifyCancel' || op === 'restoreCancel') return { cancelled: true, leftover: (await t.dispose()) ?? null };
   throw new Error(`Unknown TalaDB backup tool operation: ${op}`);
 }
 
@@ -798,8 +830,10 @@ async function restoreBegin(args) {
     job = null;
     try { handle?.close(); } catch {}
     handle = null;
-    if (jobDir) await stagingRoot.removeEntry(token, { recursive: true }).catch(() => {});
+    const leftover = jobDir ? await removeTemporary(stagingRoot, token, `${RESTORE_DIR}/${token}`,
+      'It can hold the restored data, unencrypted unless the restore had a destination passphrase.') : null;
     jobDir = null;
+    return leftover;
   };
   try {
     if (!(await absent(root, dbFile)) || !(await absent(root, saltFile))) {
@@ -828,7 +862,12 @@ async function restoreBegin(args) {
     const jobId = randomToken();
     const t = {
       job, touched: Date.now(),
-      async dispose() { tools.delete(jobId); await removeStaging(); release(); },
+      async dispose() {
+        tools.delete(jobId);
+        const leftover = await removeStaging();
+        release();
+        return leftover;
+      },
       async publish() {
         // 5. Validate (authenticate the final chunk, trailer, versions,
         // structure), migrate, flush; 6. close staging.
@@ -861,7 +900,10 @@ async function restoreBegin(args) {
             // moment ago, under the lock. If that fails, keep staging (it holds
             // the only copy of the salt).
             try { await root.removeEntry(dbFile); }
-            catch { jobDir = null; }
+            catch {
+              jobDir = null;
+              throw new Error(`TalaDB restore publication failed, and the database it had placed could not be removed; without its salt it cannot be opened (${dbFile}, ${RESTORE_DIR}/${token}): ${e.message ?? e}`);
+            }
             throw e;
           }
         }
@@ -874,9 +916,9 @@ async function restoreBegin(args) {
     tools.set(jobId, t);
     return { jobId };
   } catch (e) {
-    await removeStaging();
+    const leftover = await removeStaging();
     release();
-    throw e;
+    throw withLeftovers(e, leftover);
   }
 }
 
@@ -887,8 +929,11 @@ function diagnostics() {
 }
 
 async function restoreFinish(t) {
-  try { return await t.publish(); }
-  finally { await t.dispose(); }
+  let result;
+  try { result = await t.publish(); }
+  catch (e) { throw withLeftovers(e, await t.dispose()); }
+  await t.dispose();
+  return result;
 }
 
 function executeOp(op, args) {

@@ -37,7 +37,7 @@
 //! decide which directories are allowed. [`check_path`] refuses the
 //! accidents both bindings refuse (a relative path, a `..` component).
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,7 +47,7 @@ use zeroize::Zeroizing;
 
 use super::container::{BackupKey, MAGIC};
 use super::no_replace;
-use super::publish::CreatedNames;
+use super::publish::{CreatedNames, Leftover, remains};
 use super::secure::{
     self, BackupManifest, BackupOptions, SecureBackupInfo, SecureBackupJob, SecureBackupStep,
     SecureRestoreJob, SecureRestoreOptions, SecureVerifier, UnverifiedHeader, VerifiedBackup,
@@ -132,21 +132,17 @@ pub const CANCELLED_MESSAGE: &str = "backup job was cancelled";
 pub const CLEANUP_FAILED_MARKER: &str = "could not remove its temporary files";
 
 /// The error for an operation that failed with `original` and left `left`
-/// behind (or could not tell, `left` = `Err`). `what` says what the files
-/// may hold. Names files only: never key material or content.
-fn cleanup_failed(
-    original: &FileError,
-    left: Result<Vec<PathBuf>, io::Error>,
-    what: &str,
-) -> FileError {
-    let files = match left {
-        Ok(paths) => paths
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-        Err(e) => format!("unknown: they could not be listed ({e})"),
-    };
+/// behind, or may have. `what` says what the files may hold. Names files only:
+/// never key material or content.
+fn cleanup_failed(original: &FileError, left: &[Leftover], what: &str) -> FileError {
+    let files = left
+        .iter()
+        .map(|(path, unchecked)| match unchecked {
+            None => path.display().to_string(),
+            Some(e) => format!("{} (may remain: {e})", path.display()),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     FileError::Engine(TalaDbError::Storage(format!(
         "{original}, but it {CLEANUP_FAILED_MARKER} ({files}). {what} Delete them; \
          no published file was affected"
@@ -167,20 +163,19 @@ fn cleanup_failed(
 fn check_cleanup<T>(
     result: Result<T, FileError>,
     cancelled: bool,
-    left: impl FnOnce() -> Result<Vec<PathBuf>, io::Error>,
+    left: impl FnOnce() -> Vec<Leftover>,
     what: &str,
 ) -> Result<T, FileError> {
-    match result {
-        Ok(v) => Ok(v),
-        Err(e) => match left() {
-            Ok(paths) if paths.is_empty() => Err(if cancelled {
-                CANCELLED_MESSAGE.into()
-            } else {
-                e
-            }),
-            other => Err(cleanup_failed(&e, other, what)),
-        },
-    }
+    result.map_err(|e| {
+        let left = left();
+        if !left.is_empty() {
+            cleanup_failed(&e, &left, what)
+        } else if cancelled {
+            CANCELLED_MESSAGE.into()
+        } else {
+            e
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -555,8 +550,8 @@ fn file_id(meta: &std::fs::Metadata) -> FileId {
     #[cfg(not(unix))]
     {
         // No stable file identity in std elsewhere: every file compares
-        // equal, and the exclusive creation, the name rules and the TDBK
-        // signature check are what remain.
+        // equal. On Windows the open handle keeps the name the job's instead
+        // (`no_replace::create_held`, `no_replace::open_held`).
         let _ = meta;
         FileId {}
     }
@@ -593,17 +588,6 @@ impl Drop for OwnedName {
             let _ = self.remove();
         }
     }
-}
-
-fn create_new(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.open(path)
 }
 
 /// Counts the artifact bytes the job writes, and stores them for progress.
@@ -686,18 +670,11 @@ pub fn backup_to_directory(
     check_cleanup(
         result,
         cancelled,
-        || match created {
-            None => Ok(Vec::new()),
-            Some((path, id)) => match std::fs::symlink_metadata(&path) {
-                // Another file under the name is not the job's: its own was
-                // removed (or renamed away) and only that one counts.
-                Ok(m) if m.file_type().is_file() && id.is_none_or(|id| file_id(&m) == id) => {
-                    Ok(vec![path])
-                }
-                Ok(_) => Ok(Vec::new()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(e) => Err(e),
-            },
+        || {
+            created
+                .and_then(|(path, id)| remains(path, |m| id.is_none_or(|id| file_id(m) == id)))
+                .into_iter()
+                .collect()
         },
         "It is an incomplete, encrypted backup artifact.",
     )
@@ -761,7 +738,7 @@ fn backup_inner(
     let id = hex(&backup.backup_id());
     let partial_path = directory.join(format!("{id}.tdbk.partial"));
     let final_path = directory.join(format!("{id}.tdbk"));
-    let mut file = create_new(&partial_path).map_err(|e| io_err("output", &e))?;
+    let file = no_replace::create_held(&partial_path).map_err(|e| io_err("output", &e))?;
     // Recorded before anything else can fail, without an identity until it
     // is known: any regular file under the name then counts as the job's.
     *created = Some((partial_path.clone(), None));
@@ -779,6 +756,9 @@ fn backup_inner(
         }
     };
     *created = Some((partial.path.clone(), Some(partial.id)));
+    // Declared after `partial`, so that on every return it is closed first: on
+    // Windows the name cannot be removed (or replaced) while it is open.
+    let mut file = file;
     // Refuse a location that cannot publish without risking a replacement
     // now, before the snapshot is read, not after the whole backup.
     no_replace::probe(&partial.path).map_err(|e| {
@@ -794,9 +774,10 @@ fn backup_inner(
 
     // Each failure is decided before `file` is closed and `partial` removed.
     let info = job.decided(write_artifact(&mut backup, &mut file, budget, job))?;
-    drop(file);
-    // RB-M2-04: published only after `Finished` and a successful sync.
+    // RB-M2-04: published only after `Finished` and a successful sync, and
+    // while `file` still keeps the partial name this job's.
     job.decided(publish_artifact(&partial.path, &final_path))?;
+    drop(file);
     // From here the artifact is complete under its final name. The partial
     // name is a second name for the same file; its removal cannot affect it.
     drop(partial);
@@ -839,7 +820,7 @@ pub fn verify_file(
         let result = verify_inner(source, key, options, job);
         (result, job.stopped_by_cancel())
     };
-    check_cleanup(result, cancelled, || Ok(Vec::new()), "")
+    check_cleanup(result, cancelled, Vec::new, "")
 }
 
 fn verify_inner(
@@ -938,14 +919,14 @@ pub fn restore_file(
         || match created {
             // Published: its names are the caller's database now (the error
             // says so), and staging names are second names for it.
-            Some(c) if c.published() => Ok(Vec::new()),
+            Some(c) if c.published() => Vec::new(),
             Some(c) => c.remaining(),
-            None => Ok(Vec::new()),
+            None => Vec::new(),
         },
         "A restore's staging files can hold the restored data, unencrypted unless the \
-         restore had a destination passphrase; a `restored-…` name among them is a \
-         database whose publication could not be undone (it has no salt and cannot be \
-         opened).",
+         restore had a destination passphrase. A `restored-…` name without \
+         `.restoring-` is a database that could not be unpublished: it has no salt, so it \
+         cannot be opened (unless another program created that file: then keep it).",
     )
 }
 
@@ -1024,7 +1005,9 @@ pub fn inspect_file(source: &Path) -> Result<UnverifiedHeader, FileError> {
 /// content is refused, so an unrelated file that happens to be named `.tdbk`,
 /// a database or a salt cannot be removed through this. A symbolic link is
 /// refused, not followed. The file is checked to be the one that was read
-/// immediately before it is unlinked. Returns `false` if it was already gone.
+/// immediately before it is unlinked (on Windows, where `std` has no file
+/// identity, only to be a regular file; no other process can replace it while
+/// it is read). Returns `false` if it was already gone.
 ///
 /// # Errors
 /// Any other name, kind or content; an I/O error.
@@ -1044,13 +1027,13 @@ pub fn remove_artifact(path: &Path) -> Result<bool, FileError> {
         }
         Ok(m) => file_id(&m),
     };
-    let mut file = match File::open(path) {
+    let mut file = match no_replace::open_held(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(io_err("remove", &e)),
         Ok(f) => f,
     };
-    let opened = file_id(&file.metadata().map_err(|e| io_err("remove", &e))?);
-    if opened != named {
+    let opened = file.metadata().map_err(|e| io_err("remove", &e))?;
+    if !opened.is_file() || file_id(&opened) != named {
         return Err(
             "backup artifact changed while it was being removed; nothing was removed".into(),
         );
@@ -1723,6 +1706,158 @@ mod tests {
         set_mode(dest.path(), 0o700);
         assert!(!e.to_string().contains(CLEANUP_FAILED_MARKER), "{e}");
         assert!(entries(dest.path()).is_empty());
+    }
+
+    /// RB-M5A-01: when the directory also loses search permission, a staging
+    /// file's status cannot be read. It is still named, with the reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_file_whose_status_cannot_be_read_is_named() {
+        if !read_only_dirs_hold() {
+            return;
+        }
+        fn no_search(path: &Path) -> io::Result<()> {
+            let dir = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
+            set_mode(dir, 0o600);
+            Ok(())
+        }
+        let key = [5u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 20_000, &key);
+        let dest = tempfile::tempdir().unwrap();
+        let mut options = SecureRestoreOptions::default();
+        options.restore.prepare_staging_file = Some(no_search);
+        let job = Arc::new(FileJob::new(Stage::Restore));
+        let e = cancelled_mid_restore(&job, 1, || {
+            restore_file(&path, dest.path(), BackupKey::Raw(&key), &options, &job)
+        })
+        .unwrap_err();
+        set_mode(dest.path(), 0o700);
+        let left = entries(dest.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        let named = format!("({} (may remain: ", dest.path().join(&left[0]).display());
+        let m = e.to_string();
+        assert!(
+            m.contains(CLEANUP_FAILED_MARKER) && m.contains(&named),
+            "{m}"
+        );
+    }
+
+    /// RB-08: on Windows nobody can delete, rename or replace a backup's
+    /// partial file while the backup runs.
+    #[cfg(windows)]
+    #[test]
+    fn windows_nobody_can_take_a_running_backups_partial_file() {
+        let src = tempfile::tempdir().unwrap();
+        drop(filled_db(src.path(), 500));
+        let out = tempfile::tempdir().unwrap();
+        let dir = out.path().to_path_buf();
+        let tried = Arc::new(AtomicU64::new(0));
+        let tries = Arc::clone(&tried);
+        let db = Database::open_with_backend(Box::new(MidRead {
+            inner: crate::engine::RedbBackend::open(&src.path().join("src.redb")).unwrap(),
+            act: Arc::new(move || {
+                for name in entries(&dir) {
+                    let partial = dir.join(name);
+                    let other = src.path().join("other");
+                    std::fs::write(&other, b"not yours").unwrap();
+                    assert!(std::fs::remove_file(&partial).is_err());
+                    assert!(std::fs::rename(&partial, dir.join("aside")).is_err());
+                    assert!(std::fs::rename(&other, &partial).is_err());
+                    tries.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }),
+            released: Arc::new(|| {}),
+        }))
+        .unwrap();
+        let key = [4u8; 32];
+        let made = backup_to_directory(
+            &db,
+            out.path(),
+            BackupKey::Raw(&key),
+            &BackupOptions::default(),
+            StepBudget::default(),
+            &FileJob::new(Stage::Backup),
+        )
+        .unwrap();
+        assert!(tried.load(Ordering::SeqCst) > 0);
+        assert_eq!(entries(out.path()), [made.name.as_str()]);
+        verify_file(
+            &made.path,
+            BackupKey::Raw(&key),
+            &VerifyOptions::default(),
+            &FileJob::new(Stage::Verify),
+        )
+        .unwrap();
+    }
+
+    /// A staging file that another process holds open without sharing delete
+    /// (a scanner, a backup agent) cannot be removed: the restore names it.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_staging_file_in_use_elsewhere_is_named() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let key = [6u8; 32];
+        let src = tempfile::tempdir().unwrap();
+        let path = artifact(src.path(), 20_000, &key);
+        let dest = tempfile::tempdir().unwrap();
+        let job = Arc::new(FileJob::new(Stage::Restore));
+        let held = Arc::new(Mutex::new(None));
+        let (canceller, holder, dir) = (
+            Arc::clone(&job),
+            Arc::clone(&held),
+            dest.path().to_path_buf(),
+        );
+        let e = crate::backup::tests::with_hook(
+            move |p| {
+                if p == crate::backup::restore::FaultPoint::BeginWrite {
+                    let staging = dir.join(&entries(&dir)[0]);
+                    let mut read = std::fs::OpenOptions::new();
+                    read.read(true).share_mode(0x1 | 0x2);
+                    lock(&holder).get_or_insert_with(|| read.open(staging).unwrap());
+                    canceller.cancel();
+                }
+                Ok(())
+            },
+            || {
+                restore_file(
+                    &path,
+                    dest.path(),
+                    BackupKey::Raw(&key),
+                    &SecureRestoreOptions::default(),
+                    &job,
+                )
+            },
+        )
+        .unwrap_err();
+        let left = entries(dest.path());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_cleanup_error(&e, CANCELLED_MESSAGE, &[dest.path().join(&left[0])]);
+        lock(&held).take();
+        std::fs::remove_file(dest.path().join(&left[0])).unwrap();
+    }
+
+    /// `remove_artifact` never follows or removes a symbolic link.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_linked_artifact_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = artifact(dir.path(), 5, &[1u8; 32]);
+        let link = dir.path().join("link.tdbk");
+        if let Err(e) = std::os::windows::fs::symlink_file(&real, &link) {
+            // In CI a skip would read as a pass: cargo hides this output.
+            assert!(std::env::var_os("CI").is_none(), "no symbolic links: {e}");
+            eprintln!("skipped: this user cannot create symbolic links ({e})");
+            return;
+        }
+        assert!(remove_artifact(&link).is_err());
+        // Also when the link takes the name after the first check: it is
+        // opened itself, and is not a regular file.
+        let opened = no_replace::open_held(&link).unwrap().metadata().unwrap();
+        assert!(!opened.is_file());
+        assert!(real.exists() && link.symlink_metadata().is_ok());
+        assert!(remove_artifact(&real).unwrap());
     }
 
     /// Review R3: publication fails after the database got its name (the

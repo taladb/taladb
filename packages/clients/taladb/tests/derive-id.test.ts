@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { deriveDocId, isDocId } from '../src/derive-id'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { deriveDocId, isDocId, utf8Bytes } from '../src/derive-id'
 
 describe('deriveDocId', () => {
   it('is deterministic', () => {
@@ -52,6 +52,40 @@ describe('deriveDocId', () => {
     for (const [collection, key, expected] of vectors) {
       const label = `deriveDocId(${JSON.stringify(collection)}, ${JSON.stringify(key)})`
       expect(deriveDocId(collection, key), label).toBe(expected)
+    }
+  })
+})
+
+describe('without TextEncoder (Hermes in React Native 0.73)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.resetModules()
+  })
+
+  it('loads the package and derives the same ids', async () => {
+    vi.stubGlobal('TextEncoder', undefined)
+    vi.resetModules()
+    const fresh = await import('../src/index')
+    for (const [collection, key] of [['products', 'sku-123'], ['', ''], ['products', 'sku-ñ-💡'], ['año', 'x\ud800y']]) {
+      expect(fresh.deriveDocId(collection, key)).toBe(deriveDocId(collection, key))
+    }
+  })
+
+  it('encodes like TextEncoder', () => {
+    const encoder = new TextEncoder()
+    const wrong: number[] = []
+    // Both sides of every length and surrogate boundary, and a sample between.
+    const points = [0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xffff, 0x10000, 0x10ffff]
+    for (let c = 0; c <= 0x10ffff; c += 97) points.push(c)
+    for (const c of points) {
+      const text = String.fromCodePoint(c)
+      const want = encoder.encode(text)
+      const got = utf8Bytes(text)
+      if (got.length !== want.length || got.some((b, i) => b !== want[i])) wrong.push(c)
+    }
+    expect(wrong).toEqual([])
+    for (const text of ['\ud800', 'a\udc00b', '\ud83d\ud83d\ude42', '\ude42\ud83d']) {
+      expect(utf8Bytes(text)).toEqual([...encoder.encode(text)])
     }
   })
 })
