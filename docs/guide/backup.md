@@ -223,7 +223,8 @@ await removeBackupFile(artifact)   // only a TDBK file (or the start of one) is 
 Upload the artifact file with `fs.openAsBlob` (Node.js 20 or later) and `createNodeHttpFetch` from `taladb/backup/node`. Node.js's built-in `fetch` keeps an uploaded body in memory until the connection closes. Download into a **new** file, and remove that file if the download fails:
 
 ```ts
-import { createWriteStream, openAsBlob } from 'node:fs'
+import { openAsBlob } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createPresignedHttpTransport } from 'taladb/backup'
@@ -232,19 +233,22 @@ import { createNodeHttpFetch } from 'taladb/backup/node'
 const transport = createPresignedHttpTransport({ /* your URL callbacks */ fetch: createNodeHttpFetch() })
 await transport.upload(key, await openAsBlob(artifact.path))
 
-const { body } = await transport.download(key, { expectedSize })
 const path = './restores/incoming.tdbk'
+// 'wx' fails if the file exists. Keep this line outside the `try`: the cleanup
+// below must only ever remove a file that this download created.
+const file = await open(path, 'wx', 0o600)
 try {
-  // 'wx': never overwrite an existing file.
-  await pipeline(Readable.fromWeb(body), createWriteStream(path, { flags: 'wx', mode: 0o600 }))
+  const { body } = await transport.download(key, { expectedSize })
+  await pipeline(Readable.fromWeb(body), file.createWriteStream())
 } catch (e) {
+  await file.close().catch(() => {})                 // still open if the download never started
   await removeBackupFile({ path }).catch(() => {})   // removes only TDBK content
   throw e
 }
 await verifyBackup({ path }, { passphrase })
 ```
 
-Neither direction holds the artifact in memory: both stream from and to the file. A connection that drops, or a body shorter or longer than its declared size, fails the download. Verification is what proves the file is a complete backup made with your key. Only a local HTTP server and MinIO have been tested; real cloud providers and HTTPS endpoints have not.
+Neither direction holds the artifact in memory: both stream from and to the file. A connection that drops, or a body shorter or longer than its declared size, fails the download. Verification is what proves the file is a complete backup made with your key. If it fails, or if the server sent something that is not a backup, the file stays where it is, and the next download to the same name is refused: delete it yourself, or use a new name for each download. For what has been tested, see [Provider coverage](./backup-transport.md#provider-coverage).
 
 ## Browsers without OPFS (IndexedDB fallback)
 
@@ -275,7 +279,7 @@ const { body } = await transport.download(key)
 await restoreBackup(body, { passphrase })
 ```
 
-Tested providers: a local HTTP server and MinIO only. Amazon S3, Cloudflare R2 and other providers are not yet tested by TalaDB.
+Tested with MinIO only, over HTTP and HTTPS. Amazon S3, Cloudflare R2 and other cloud providers are not yet tested by TalaDB.
 
 ## Browser storage limits
 

@@ -4,7 +4,8 @@
 // built. Lifecycle and path cases live in the binding's own tests
 // (packages/bindings/node/tests/backup.test.mjs).
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { chmodSync, createWriteStream, existsSync, mkdirSync, mkdtempSync, openAsBlob, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, openAsBlob, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -277,12 +278,14 @@ describe.skipIf(!nativeAvailable)('Node.js backup (native engine)', { timeout: 6
       });
     }
 
-    /** Download to a new file; on failure remove only that file (it starts with TDBK, or is empty). */
+    /** The recipe in docs/guide/backup.md: keep the two the same. The file is opened outside the `try`, so the cleanup never sees a file this download did not create. */
     async function download(key: string, path: string, expectedSize?: number) {
-      const d = await transport().download(key, { expectedSize });
+      const file = await open(path, 'wx', 0o600);
       try {
-        await pipeline(Readable.fromWeb(d.body as never), createWriteStream(path, { flags: 'wx', mode: 0o600 }));
+        const { body } = await transport().download(key, { expectedSize });
+        await pipeline(Readable.fromWeb(body as never), file.createWriteStream());
       } catch (e) {
+        await file.close().catch(() => {});
         await removeBackupFile({ path }).catch(() => {});
         throw e;
       }
@@ -330,6 +333,12 @@ describe.skipIf(!nativeAvailable)('Node.js backup (native engine)', { timeout: 6
       writeFileSync(p3, 'mine');
       await expect(download(art.name, p3, art.size)).rejects.toThrow(/EEXIST/);
       expect(readFileSync(p3, 'utf8')).toBe('mine');
+      // Nor deleted by the cleanup, which does remove TDBK files: here the
+      // file in the way is an older backup.
+      const p4 = join(dir, 'older.tdbk');
+      writeFileSync(p4, readFileSync(art.path));
+      await expect(download(art.name, p4, art.size)).rejects.toThrow(/EEXIST/);
+      expect(readFileSync(p4).equals(readFileSync(art.path))).toBe(true);
 
       // A truncated artifact that reached disk anyway is caught by verification.
       const cut = join(dir, 'cut.tdbk');
