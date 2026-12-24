@@ -25,6 +25,22 @@ core used on every other platform. Data is persisted to the
 | OPFS (fastest persistence) | 109+ | 114+ | 16.4+ |
 | IndexedDB fallback (persistence without OPFS) | 91–101 | – | – |
 
+These minimums come from the browser features TalaDB needs. They do not mean
+that every version was tested. What was tested:
+
+| Browser | Minimum | Oldest tested | Newest tested |
+|---|---|---|---|
+| Chrome (OPFS) | 109 | 109 | 159 |
+| Edge (OPFS) | 109 | Not tested | Not tested |
+| Firefox (OPFS) | 114 | 114 | 162 |
+| Safari (OPFS) | 16.4 | 18.2, in an iOS simulator | 27 |
+| Chrome (IndexedDB fallback) | 91 | 100 | 100 |
+| Chrome on Android, backup and restore | 132 | 162, in an emulator | 162, in an emulator |
+
+Edge uses the same engine as Chrome, so its minimums are Chrome's. The oldest
+versions had a short test (write, reopen, back up, restore), the newest ones the full
+browser suite.
+
 The module is built with WebAssembly SIMD (`+simd128`), which the vector
 scoring loops rely on — without it the browser runs them scalar and vector
 search is roughly twice as slow. A WASM module using SIMD does not instantiate

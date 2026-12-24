@@ -16,8 +16,8 @@ React Native module for TalaDB — embedded local-first storage via JSI TurboMod
 
 ## Requirements
 
-- React Native 0.73+
-- iOS 15+ / Android API 24+
+- React Native 0.73+ with the New Architecture
+- iOS 15.0+ / Android API 24+
 
 ## Installation
 
@@ -30,6 +30,8 @@ pnpm add taladb @taladb/react-native
 ```bash
 cd ios && pod install
 ```
+
+React Native 0.73 to 0.75 need two more settings: see [Enable the New Architecture](https://taladb.dev/guide/react-native#enable-the-new-architecture).
 
 ### Android
 

@@ -23,6 +23,10 @@ Browser WASM bindings for TalaDB — persistent local-first storage via WASM + O
 | Firefox 114+ | OPFS |
 | Chrome, Edge 91–101 | IndexedDB snapshot (at most 32 MiB) |
 
+These minimums come from the browser features TalaDB needs; not every version
+was tested, and Edge was not tested at all. The [web guide](https://taladb.dev/guide/web#browser-support)
+lists the tested versions.
+
 Other versions cannot open a database: Chrome 102–107 have an earlier,
 incompatible form of OPFS (108 is not supported either), and Firefox before 114 has no module workers. Older
 engines lack WebAssembly SIMD, which the module needs to load.

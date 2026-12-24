@@ -12,7 +12,8 @@ TalaDB runs natively on iOS and Android via a JSI integration — calls from Jav
 
 ## Requirements
 
-- React Native **0.73+** with New Architecture enabled
+- React Native **0.73+** with New Architecture enabled. Tested with 0.73.11 and 0.83.4 on an iOS 18.2 simulator and Android 11 and 15 emulators; the versions between them were not tested
+- iOS **15.0+** and Android 7.0+ (API 24)
 - Expo SDK **50+** (if using Expo)
 - Xcode 15+ for iOS builds
 - Android NDK **r27+** for Android builds
@@ -66,6 +67,14 @@ newArchEnabled=true
 cd ios && RCT_NEW_ARCH_ENABLED=1 pod install
 ```
 Without it, the build fails with `'ReactCommon/RCTTurboModule.h' file not found`.
+
+The templates of these versions also target iOS 13.4, and TalaDB needs 15.0. Raise it in `ios/Podfile`, and set the app target's **iOS Deployment Target** in Xcode to the same version:
+```ruby
+platform :ios, '15.0'
+```
+Otherwise `pod install` stops with "required a higher minimum deployment target". In an app that already has a `Podfile.lock` with TalaDB, it may only warn that the platform "may not be compatible".
+
+**Bridgeless mode on React Native 0.73**: leave it off, as it is by default. TalaDB does not work with that version's opt-in bridgeless mode on iOS: calls fail with `TALADB_NO_BRIDGE`.
 
 ## Quick start
 
@@ -334,6 +343,9 @@ The native module was not linked. Verify that your `android/gradle.properties` h
 
 **`New Architecture is not enabled`**
 Set `newArchEnabled=true` in `android/gradle.properties`. On iOS with React Native 0.73 to 0.75, run `RCT_NEW_ARCH_ENABLED=1 pod install`.
+
+**`required a higher minimum deployment target`** (iOS)
+Your app targets an iOS version below 15.0. See [Enable the New Architecture](#enable-the-new-architecture).
 
 **Pod install fails on iOS**
 Make sure Xcode command-line tools are active: `xcode-select --install`. Then re-run `pod install`.
