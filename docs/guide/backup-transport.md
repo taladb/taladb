@@ -150,18 +150,20 @@ Any `5xx` answer counts as "may have landed", `503` included: a proxy or gateway
 
 A store can also refuse an upload (an expired URL, a taken key) before it has read the whole file, and close the connection. Sometimes that answer is lost on the way. The error is then `network` with `upload: 'unknown'` instead of the real reason. A certificate your system does not trust is reported the same way.
 
-**Where `stat` can get the SHA-256.** Some stores report a SHA-256 for an object, some do not. The DigitalOcean Spaces bucket we tested never did, so TalaDB answered `outcome-unknown`, as it should: the upload was stored, but nothing could confirm it. For such a store, your backend can keep the hash as object metadata:
+**Where `stat` can get the SHA-256.** Some stores report a SHA-256 for an object, some do not. The DigitalOcean Spaces bucket we tested did not, so TalaDB answered `outcome-unknown`, as it should: the upload was stored, but `stat` had no hash to confirm it with. The steps below settle such a case. To let the transport confirm it by itself on such a store, keep the hash as object metadata:
 
-1. Your app sends the artifact's SHA-256 to your backend, which returns it as `x-amz-meta-sha256` in the upload's `headers`, **covered by the signature**.
-2. `stat` asks the store for the object (`HEAD`) and returns that metadata value as `sha256`, with the object's size.
+1. Your app computes the artifact's SHA-256, passes it to `upload` as `sha256`, and sends it to your backend when it asks for the upload URL. The transport does not hand it to `getUploadUrl`, so your callback must add it. The backend returns it as `x-amz-meta-sha256` in the upload's `headers`, **covered by the signature**.
+2. `stat` asks the store for the object (`HEAD`) and returns its `key`, its `size`, and that metadata value as `sha256`.
 
-With this in place, the same lost response on Spaces ended as `reconciled`.
+`sha256` must be 64 hex digits. Convert a checksum that the store gives you in base64. If there is no value, leave the field out: `null`, or any other form, fails with `invalid-response`, which has no `error.upload`. Treat that as an unknown outcome too, because the upload may have been stored.
+
+With signed metadata in place, a lost response on Spaces ended as `reconciled` (a separate test, with a 1 MiB object).
 
 Know what this proves. The metadata is what the uploader *said* the hash was. The store did not compute it and did not compare it with the bytes. A match means that the object under this key came from an upload that declared this hash, and has the right size. It does not prove that the stored bytes have that hash. Use it only if all of this is true:
 
-- Your backend decides who may write each key, and signs the metadata header, so that the holder of a URL cannot change the value.
-- The key belongs to this one backup, uploads to it are create-only, and nobody else can write to it.
-- `stat` runs in your backend and reads from the store itself. It does not repeat what a client reported.
+- Your backend decides who may write each key, and signs the metadata header. That stops the holder of a URL from changing the declared hash. It does not stop them from storing *other bytes* under it, so the URL and its headers must stay secret.
+- The key belongs to this one backup, `If-None-Match: *` is signed, the store enforces it, and nobody else can write to the key.
+- `stat` runs in your backend and reads both the size and the metadata from the stored object. It must not return a hash that your backend remembered from the upload request: that would confirm any object of the same size.
 
 Even then, `reconciled` is not a verified backup. Verify it with your key before you restore it, and before you delete the only other copy.
 
@@ -198,10 +200,11 @@ Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `sta
 
 In December 2026, with one bucket in the SGP1 region, Node.js 22.23.4 on macOS (x64), and normal certificate checks:
 
-- **Full workflow**, with Node's built-in `fetch` and with `taladb/backup/node`: back up, upload, list, download, verify, restore into a new database, reopen, compare. The source was a database of 2,000 documents, once unencrypted and once encrypted. Each artifact was 891,560 bytes. Documents and the results of index, text and vector queries were the same after the restore.
+- **Full workflow**, with Node's built-in `fetch` and with `taladb/backup/node`: back up, upload, list, download, verify, restore into a new database, reopen, compare. The source was a database of 2,000 documents, once unencrypted and once encrypted. Each artifact was 891,560 bytes. All documents and the vector query results were the same after the restore, and the index and text queries found the same number of documents.
 - **Failures**, with `taladb/backup/node` and an artifact of 3,853,251 bytes: expired, altered and misused URLs, cut and stalled transfers, cancellation, and damaged, shortened or extended files. None of them produced a false success or a restored database. The same size is about the largest object that was stored: two 64 MiB uploads were sent only to be refused.
 - **Create-only uploads.** The bucket enforced `If-None-Match: *`. In 20 rounds of two simultaneous uploads to one new key, exactly one was stored each time, and the other got `already-exists`. With the header signed, a request that left it out (`400`), changed it (`403`) or sent it for an existing object (`412`) did not replace anything. **With the header not signed, a request that left it out replaced the object.**
-- **Checksums.** The bucket accepted a correct and a deliberately wrong `x-amz-checksum-sha256` alike, and returned no SHA-256 in the answers to `PUT` or `HEAD`. A lost response could be confirmed only [with signed metadata](#retries-failures-and-cancellation), tested with a 1 MiB object.
+- **Checksums.** The bucket accepted a correct and a deliberately wrong `x-amz-checksum-sha256` alike, and returned no SHA-256 in the answers to `PUT` or `HEAD`.
+- **Lost responses.** One planned check failed here. After a lost response, `stat` had no SHA-256 from the store to report, so the upload ended as `outcome-unknown` instead of `reconciled`. Downloading the object and verifying it settled the outcome. In a separate test, [signed metadata](#retries-failures-and-cancellation) let the transport end as `reconciled`.
 
 This is what one bucket did at that time, not a promise by DigitalOcean or by TalaDB. Not run on any real provider:
 
