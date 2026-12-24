@@ -1435,13 +1435,22 @@ mod ffi_tests {
         let dest = dir.path().join("dest");
         std::fs::create_dir(&dest).unwrap();
         let args = json!([{ "source": art["path"], "directory": dest, "rawKeyHex": RAW,
-                            "jobId": "left2" }]);
+                            "destination": { "passphrase": "new pass" }, "jobId": "left2" }]);
         let job = start(std::ptr::null_mut(), "restoreBackup", &args).unwrap();
         let t0 = std::time::Instant::now();
+        // The staging database and its salt both exist.
         let (name, held) = loop {
+            let s = call(std::ptr::null_mut(), "toolJobStatus", &json!(["left2"])).unwrap();
+            assert_eq!(
+                s["state"], "running",
+                "the restore ended before it was cancelled"
+            );
             // Not the probe's own short-lived files.
-            let staged = files(&dest).into_iter().find(|n| !n.contains(".probe"));
-            if let Some(name) = staged {
+            let mut names = files(&dest);
+            names.retain(|n| n.contains(".restoring-") && !n.contains(".probe"));
+            if let [name, salt] = names.as_slice()
+                && *salt == format!("{name}.taladb-salt")
+            {
                 let mut read = std::fs::OpenOptions::new();
                 // FILE_SHARE_READ | FILE_SHARE_WRITE, without delete.
                 read.read(true).share_mode(0x1 | 0x2);
@@ -1460,13 +1469,15 @@ mod ffi_tests {
                 && e.contains(&name),
             "{e}"
         );
+        assert!(!e.contains("new pass"), "{e}");
         assert_eq!(files(&dest), [name.as_str()], "nothing was published");
         // The slot is free: the same id runs again, and finishes.
         drop(held);
         std::fs::remove_file(dest.join(&name)).unwrap();
         let again = start(std::ptr::null_mut(), "restoreBackup", &args).unwrap();
         let r = wait(again).unwrap();
-        assert_eq!(files(&dest), [r["name"].as_str().unwrap()]);
+        let made = r["name"].as_str().unwrap();
+        assert_eq!(files(&dest), [made, &format!("{made}.taladb-salt")]);
     }
 
     #[test]

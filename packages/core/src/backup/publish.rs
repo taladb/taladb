@@ -33,12 +33,16 @@
 //! successful `hard_link`. On Unix each removal also checks that the name
 //! still refers to the file (device and inode) the job created, so a file a
 //! competing process put there is never removed. `std` exposes no stable
-//! file identity on Windows; there the job holds each file open from its
-//! exclusive creation until just before it removes the names, in a way that
-//! lets no process delete, rename or replace it
-//! ([`super::no_replace::create_held`]). Either way a moment remains between
-//! the check (or closing that handle) and the removal. There is no scan for
-//! leftovers by name pattern or age.
+//! file identity on Windows; there the job holds each staging file open from
+//! its exclusive creation until just before it removes the names, in a way
+//! that lets no process delete, rename or replace that name
+//! ([`super::no_replace::create_held`]). NTFS decides this per name, so a
+//! destination database that may still be rolled back is opened the same way
+//! under its own name, right after it is linked. Either way moments remain:
+//! between the check (or closing the handle) and the removal, and on Windows
+//! between linking the destination and opening it. Another file put under the
+//! name in such a moment would be removed. There is no scan for leftovers by
+//! name pattern or age.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -268,8 +272,9 @@ pub(crate) struct Staging {
     state: PublishState,
     /// Where the names this set creates are recorded, if anyone asked.
     record: Option<std::sync::Arc<CreatedNames>>,
-    /// Windows: the handles the staging files were created with, which keep
-    /// their names (and the destination links) the job's own.
+    /// Windows: the handles the staging files were created with, and one on
+    /// the destination database while it can be rolled back. Each keeps the
+    /// name it was opened by the job's own.
     #[cfg(windows)]
     held: Vec<File>,
     /// Tests only: behave like a killed process, removing nothing.
@@ -454,6 +459,23 @@ impl Staging {
         link(&self.db.path, &self.dest)?;
         if let Some(r) = &self.record {
             r.add(&self.dest, self.db.id);
+        }
+        // Without a salt nothing below rolls the link back. With one, hold it
+        // until then. If that fails, the name is not known to be this job's:
+        // it is left alone, and no salt is published next to it.
+        #[cfg(windows)]
+        if self.salt.is_some() {
+            match no_replace::open_held(&self.dest) {
+                Ok(f) => self.held.push(f),
+                Err(e) => {
+                    return Err(TalaDbError::Storage(format!(
+                        "restore publication: the new database could not be opened under its \
+                         name ({e}). If {} exists, it has no salt and cannot be opened; \
+                         delete it",
+                        self.dest.display()
+                    )));
+                }
+            }
         }
         self.linked_db = Some(Owned {
             path: self.dest.clone(),

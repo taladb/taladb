@@ -80,9 +80,9 @@ pub fn probe(existing: &Path) -> io::Result<()> {
     a.push(".probe");
     let a = std::path::PathBuf::from(a);
     match METHOD {
-        // Windows: `existing` is held open in a way that lets no name of it be
-        // removed (`create_held`), a probe link included, so the probe links a
-        // throwaway file instead.
+        // Windows: `existing` is held open (`create_held`), and whether another
+        // name of a held file can be removed depends on the filesystem, so the
+        // probe links a throwaway file instead.
         Method::HardLink if !cfg!(windows) => {
             publish(existing, &a)?;
             std::fs::remove_file(&a)
@@ -112,10 +112,11 @@ pub fn probe(existing: &Path) -> io::Result<()> {
 
 /// Create `path` exclusively, owner-only on Unix.
 ///
-/// On Windows, while the returned handle is open no process can delete the
-/// file, rename it or replace it, under any of its names: the handle does not
-/// share delete access, which each of those needs. `std` has no stable file
-/// identity there to check a name against before it is removed (as Unix
+/// On Windows, while the returned handle is open no process can delete, rename
+/// or replace `path`: the handle does not share delete access, which each of
+/// those needs. NTFS keeps this per name: a further hard link of the file is
+/// not protected until it is opened itself ([`open_held`]). `std` has no stable
+/// file identity there to check a name against before it is removed (as Unix
 /// checks device and inode), so a job keeps this handle for as long as a name
 /// must stay its own, and closes it just before removing that name. Others can
 /// still open, read, write and link the file.
@@ -139,9 +140,9 @@ pub(crate) fn create_held(path: &Path) -> io::Result<std::fs::File> {
 #[cfg(windows)]
 const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
 
-/// Open `path` for reading, to decide whether to remove it. On Windows, held
-/// as by [`create_held`], and a symbolic link (or other reparse point) in its
-/// place is opened itself, never followed.
+/// Open `path` for reading, to decide whether to remove it or to keep the name.
+/// On Windows, held as by [`create_held`], and a symbolic link (or other
+/// reparse point) in its place is opened itself, never followed.
 pub(crate) fn open_held(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -295,8 +296,9 @@ mod tests {
         assert_eq!(a.exists(), METHOD == Method::HardLink);
     }
 
-    /// Windows: a held file can be linked, read and written, but none of its
-    /// names can be deleted, renamed or replaced until the handle is closed.
+    /// Windows: a held file can be linked, read and written, but a name it is
+    /// held by cannot be deleted, renamed or replaced until the handle is
+    /// closed. A second link is held by a handle of its own.
     #[cfg(windows)]
     #[test]
     fn a_held_file_keeps_its_names_until_it_is_closed() {
@@ -311,6 +313,7 @@ mod tests {
         std::fs::write(&a, b"writable").unwrap_or_else(|e| panic!("{e}"));
         probe(&a).unwrap_or_else(|e| panic!("probe: {e}"));
         publish(&a, &b).unwrap_or_else(|e| panic!("publish while held: {e}"));
+        let held_link = open_held(&b).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(&other, b"other").unwrap_or_else(|e| panic!("{e}"));
         for name in [&a, &b] {
             assert!(std::fs::remove_file(name).is_err(), "deleted {name:?}");
@@ -319,6 +322,9 @@ mod tests {
         }
         drop(held);
         std::fs::remove_file(&a).unwrap_or_else(|e| panic!("{e}"));
+        assert!(std::fs::remove_file(&b).is_err(), "still held itself");
+        drop(held_link);
         assert_eq!(std::fs::read(&b).unwrap_or_default(), b"writable");
+        std::fs::remove_file(&b).unwrap_or_else(|e| panic!("{e}"));
     }
 }

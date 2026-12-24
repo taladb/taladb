@@ -875,8 +875,8 @@ fn windows_nobody_can_take_a_name_from_a_running_restore() {
 }
 
 /// Someone else holds the staging file open without sharing delete (a scanner
-/// or backup agent): it cannot be removed, nothing is published, and the
-/// restore still reports what it left.
+/// or backup agent): it cannot be removed, and nothing is published. That such
+/// a file is named to the caller is tested in `files.rs`.
 #[cfg(windows)]
 #[test]
 fn windows_a_staging_file_held_by_another_process_stays() {
