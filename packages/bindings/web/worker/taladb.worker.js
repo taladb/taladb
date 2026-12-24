@@ -659,7 +659,12 @@ async function runTool(op, args) {
   if (op === 'verifyBegin') return verifyBegin(args);
   if (op === 'restoreBegin') return restoreBegin(args);
   const t = tools.get(args.jobId);
-  if (!t) throw new Error('TalaDB backup tool job is unknown or has ended');
+  if (!t) {
+    // A push or finish that failed ended the job, and its own error has said
+    // what could not be removed.
+    if (op === 'verifyCancel' || op === 'restoreCancel') return { cancelled: false, leftover: null };
+    throw new Error('TalaDB backup tool job is unknown or has ended');
+  }
   t.touched = Date.now();
   if (op === 'verifyPush' || op === 'restorePush') {
     try { return { accepted: t.job.push(new Uint8Array(args.chunk)) ?? null }; }

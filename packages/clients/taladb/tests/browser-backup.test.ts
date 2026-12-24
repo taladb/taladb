@@ -50,6 +50,17 @@ for (const [name, run] of jobs) {
   });
 }
 
+it('a restore the worker refused keeps its own error when the job has already ended', async () => {
+  const refused = new Error('backup authentication failed: wrong key or damaged');
+  const send = async (op: string) => {
+    if (op === 'restoreBegin') return { jobId: 'job' };
+    // The real worker's answer for a job that its failed push has ended.
+    if (op === 'restoreCancel') return { cancelled: false, leftover: null };
+    throw refused;
+  };
+  await expect(runRestore(() => ({ port: { send } as unknown as ToolPort, terminate() {} }), new Blob([new Uint8Array(3)]), { key: KEY })).rejects.toBe(refused);
+});
+
 it('a closing database ends its backup and cancels it in the worker', async () => {
   let closing = false;
   const send = vi.fn(async (op: string) => {

@@ -273,6 +273,7 @@ export async function run(browser, r) {
     });
     for (const [name, res] of Object.entries(out.results)) {
       r.ok(res.restore !== null, `${name}: restore refused (${(res.restore ?? '').slice(0, 70)})`);
+      r.ok(!/may remain|temporary files/.test(res.restore ?? ''), `${name}: no leftover is claimed`);
       r.ok(res.verify !== null, `${name}: verify refused`);
     }
     r.eq(out.created, 0, 'no restored database and no staging left behind by any refusal');
@@ -516,6 +517,7 @@ export async function run(browser, r) {
       r.ok(res.error?.name !== 'AbortError', `${job}: not reported as a clean cancellation`);
     }
     r.ok(/authenticat|damaged|wrong key|tamper/i.test(out.restoreDamaged.error?.message ?? ''), 'the original failure is still reported');
+    r.ok(!/may remain/.test(out.restoreDamaged.error?.message ?? ''), 'and what is left is stated once, as a fact');
     await faulty.close();
   });
 

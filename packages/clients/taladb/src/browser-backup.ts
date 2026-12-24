@@ -176,7 +176,8 @@ function abortError(signal: AbortSignal): Error {
  * End a job after `error` and return what the caller should get: `error`, or,
  * when the worker could not remove the job's temporary files, an error that
  * also names them. A job that already ended in the worker has reported this in
- * `error` itself.
+ * `error` itself; a backup whose owning tab went away has not, and leaves its
+ * encrypted partial file.
  *
  * An abort is reported as one only when the worker confirms that nothing is
  * left: not when another tab has taken the storage over. When the worker does
