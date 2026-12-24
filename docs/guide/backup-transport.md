@@ -133,7 +133,7 @@ A unique name does not by itself make an object immutable. By default the transp
 | Amazon S3, Cloudflare R2 | Documented by the provider; not tested by TalaDB |
 | Others | Unknown. Google Cloud Storage documents `If-None-Match` only for reads, and its own `x-goog-if-generation-match: 0` for uploads, which your backend can return in `headers` beside `If-None-Match: *`. TalaDB has not tested it |
 
-`conditionalCreate: false` drops the header and passes your backend's headers through unchanged. **This weakens the guarantee:** a retry, or a key reused by mistake, can then replace an existing backup. Use it only for a provider that rejects the header, and prefer object versioning or object lock on that bucket. Object versioning or object lock is the hard guarantee in either mode.
+`conditionalCreate: false` drops the header and passes your backend's headers through unchanged. **This weakens the guarantee:** a retry, or a key reused by mistake, can then replace an existing backup. Use it only for a provider that rejects the header, and prefer object versioning or object lock on that bucket. On Amazon S3, neither of them stops a new object from taking the key, but both keep the earlier version, so it can be recovered. That is the hard guarantee in either mode.
 
 ## Retries, failures and cancellation
 
@@ -141,7 +141,7 @@ A unique name does not by itself make an object immutable. By default the transp
 - Network failures and `408`, `425`, `429`, `500`, `502`, `503` and `504` are retried, 3 attempts in total by default, with jittered exponential backoff. `Retry-After` is respected up to `retry.maxDelayMs`.
 - Pass an `AbortSignal` to stop at any point, including during a backoff wait or while one of your callbacks is still running. The error code is then `aborted`.
 - There are no built-in timeouts: a stalled server waits for as long as the connection stays open. Pass `AbortSignal.timeout(ms)`, or a signal you abort when progress stops, sized for your largest backup.
-- A failed upload never deletes or replaces anything: not your local backup file, not earlier backups, not your database. Local reads and writes are unaffected by the transport at all.
+- A failed upload never touches your local backup file or your database. It cannot replace an earlier backup either, as long as each backup has its own key or the store enforces the create-only condition (see [Never overwriting a backup](#never-overwriting-a-backup)). Local reads and writes are unaffected by the transport at all.
 
 **A lost response.** An upload can reach the provider while its response is lost. The retry then finds the key taken (`412`). The transport does not assume that the existing object is this backup. It asks your `stat` callback for the object's size and SHA-256. If both match the artifact (pass its `sha256` to `upload`), the upload resolves with `outcome: 'reconciled'`. If the size or hash differs, a different object holds the key, and the upload fails with `already-exists` (`error.upload` is `'not-stored'`). If the transport cannot tell, because there is no `stat`, no hash or another key in the answer, it fails with `outcome-unknown` (`'unknown'`). The same is true when a retry cannot even be made after an attempt that may have landed.
 
