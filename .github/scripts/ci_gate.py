@@ -102,9 +102,12 @@ def main():
         print(f"::error::{problem}")
     if found:
         return 1
-    skipped = [job for job in JOBS if needs[job]["result"] == "skipped"]
-    if skipped:
-        print(f"Passed. Not part of this run, so not validated: {', '.join(skipped)}")
+    left_out = [job for job in JOBS if needs[job]["result"] == "skipped"]
+    if event == "pull_request" or ref == "refs/heads/dev":
+        for name, platforms in FULL_MATRIX.items():
+            left_out += [f"build-{name} on {p}" for p in sorted(platforms - LINUX_MATRIX[name])]
+    if left_out:
+        print(f"Passed. Not part of this run, so not validated: {', '.join(left_out)}")
     else:
         print("Passed. Every job ran and succeeded.")
     return 0

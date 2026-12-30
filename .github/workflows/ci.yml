@@ -78,7 +78,9 @@ jobs:
             exit 0
           fi
           # HEAD is GitHub's merge of the PR into its base; its first parent is the base.
-          changed="$(git diff --name-only HEAD^1 HEAD)"
+          # --no-renames lists both names of a moved file, so that moving code
+          # into docs/ still counts as a code change.
+          changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
           echo "$changed"
           ignored='^docs/|\.md$|^LICENSE|^scripts/|^\.github/workflows/(docs|release|performance)\.yml$'
           if grep -qvE "$ignored" <<<"$changed"; then code=true; else code=false; fi

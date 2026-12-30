@@ -1,8 +1,11 @@
 """Tests for ci_gate.py. Run: python3 .github/scripts/test_ci_gate.py"""
 
 import json
+import os
 import pathlib
 import re
+import subprocess
+import sys
 import unittest
 
 import ci_gate
@@ -106,12 +109,40 @@ class Gate(unittest.TestCase):
                 needs["setup"]["outputs"][name] = json.dumps(entries[1:])
                 self.fails(needs, "workflow_dispatch", BRANCH, f"{name} matrix")
 
+    def test_which_runs_include_the_windows_and_five_binary_jobs(self):
+        for event, ref, windows, binaries in (
+            ("pull_request", PR, "skipped", "skipped"),
+            ("push", DEV, "skipped", "skipped"),
+            ("push", MAIN, "success", "success"),
+            ("workflow_dispatch", BRANCH, "success", "success"),
+            ("workflow_dispatch", DEV, "success", "skipped"),
+        ):
+            with self.subTest(event=event, ref=ref):
+                want = ci_gate.expected_results(event, ref, True, True)
+                self.assertEqual((want["rust-test-windows"], want["node-package-check"]), (windows, binaries))
+
+    def test_exit_code_and_message(self):
+        def gate(needs, event, ref):
+            env = {**os.environ, "NEEDS": json.dumps(needs), "EVENT": event, "REF": ref}
+            done = subprocess.run([sys.executable, ci_gate.__file__], env=env, capture_output=True, text=True)
+            return done.returncode, done.stdout
+
+        self.assertEqual(gate(run("push", MAIN), "push", MAIN)[0], 0)
+        code, out = gate(run("push", MAIN, build_cli="abandoned"), "push", MAIN)
+        self.assertEqual(code, 1)
+        self.assertIn("::error::build-cli: expected success, got abandoned", out)
+        code, out = gate(run("push", DEV), "push", DEV)
+        self.assertEqual(code, 0)
+        self.assertIn("build-node on win32-x64-msvc", out)
+
 
 class Workflow(unittest.TestCase):
     """ci_gate.py repeats what ci.yml says. These fail when the two drift apart."""
 
     text = WORKFLOW.read_text(encoding="utf-8")
-    jobs = dict(re.findall(r"^  ([a-z0-9-]+):\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)", text.split("\njobs:\n")[1], re.M | re.S))
+    jobs = dict(re.findall(
+        r"^  ([A-Za-z_][\w-]*):[^\n]*\n(.*?)(?=^  [A-Za-z_][\w-]*:|\Z)", text.split("\njobs:\n")[1], re.M | re.S
+    ))
 
     def condition(self, job):
         found = re.search(r"^    if: (.*)$", self.jobs[job], re.M)
@@ -121,6 +152,13 @@ class Workflow(unittest.TestCase):
         self.assertEqual(set(self.jobs) - {"ci-pass"}, set(ci_gate.JOBS))
         needs = re.search(r"^    needs:\n((?:      - .*\n)+)", self.jobs["ci-pass"], re.M).group(1)
         self.assertEqual(set(re.findall(r"- (\S+)", needs)), set(ci_gate.JOBS))
+
+    def test_no_job_hides_its_own_failure(self):
+        for job, body in self.jobs.items():
+            self.assertNotRegex(body, r"(?m)^    continue-on-error:", job)
+
+    def test_moved_code_counts_as_a_code_change(self):
+        self.assertIn("git diff --no-renames --name-only HEAD^1 HEAD", self.jobs["setup"])
 
     def test_conditions_are_the_ones_the_gate_expects(self):
         code = "needs.setup.outputs.code == 'true'"
