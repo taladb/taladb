@@ -264,7 +264,7 @@ jobs:
   # encrypted compaction, older-database compatibility) and the C FFI. Until
   # v0.13.4 Windows CI only built the Node binding and the CLI, so none of these
   # had run on Windows. Like the other Windows and macOS jobs it runs on `main`
-  # and on manual dispatch only (see `setup`), so it is not part of ci-pass.
+  # and on manual dispatch only (see `setup`); ci-pass requires it there.
   # The mixed-workload example only reports: the writer gate is an OS mutex
   # with no FIFO guarantee, and the output is evidence, not a gate.
   # ---------------------------------------------------------------------------
@@ -998,8 +998,8 @@ jobs:
   # @taladb/node release dry run — on main and on a manual dispatch from any
   # branch but dev, where all five platforms build. Runs the same pre-publish check as release.yml on the
   # artifacts above, so a broken check or a missing platform shows up before a
-  # tag, not during the publish. Not part of ci-pass: pull requests and dev
-  # build Linux only.
+  # tag, not during the publish. ci-pass requires it where it runs: pull
+  # requests and dev build Linux only.
   # ---------------------------------------------------------------------------
   node-package-check:
     name: Node.js — all five binaries (release dry run)
@@ -1180,28 +1180,21 @@ jobs:
       - build-taladb
       - build-taladb-react
       - bench-tier0
+      - rust-test-windows
+      - node-package-check
     if: always()
     steps:
-      # Apart from docs-only pull requests (handled first), every job above
-      # runs, so `skipped` means an upstream job failed and its dependents
-      # never ran — treat it as a failure, otherwise the gate would go green
-      # on a broken run.
-      - name: Check all jobs succeeded
-        run: |
-          if [ "${{ needs.setup.result }}" = success ] && [ "${{ needs.setup.outputs.code }}" = false ]; then
-            # Tier 0 still runs when only its script or references changed.
-            tier0="${{ needs.bench-tier0.result }}"
-            if [ "$tier0" != success ] && [ "$tier0" != skipped ]; then
-              echo "Benchmark Tier 0: $tier0"
-              exit 1
-            fi
-            echo "Docs-only change: every build and test job was skipped on purpose."
-            exit 0
-          fi
-          results='${{ toJSON(needs.*.result) }}'
-          echo "Job results: $results"
-          if echo "$results" | grep -qE '"(failure|cancelled|skipped)"'; then
-            echo "One or more required jobs failed, was cancelled, or was skipped."
-            exit 1
-          fi
-          echo "All jobs passed — safe to publish."
+      - uses: actions/checkout@v4
+
+      # The rules are in ci_gate.py: a job passes only with the exact result
+      # this kind of run calls for. A new job must be added to `needs` above
+      # and to ci_gate.py; the tests fail until both know it.
+      - name: Test the gate
+        run: python3 .github/scripts/test_ci_gate.py
+
+      - name: Check every job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: python3 .github/scripts/ci_gate.py
