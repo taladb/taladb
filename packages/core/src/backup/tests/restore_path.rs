@@ -898,3 +898,52 @@ fn windows_a_staging_file_held_by_another_process_stays() {
     drop(held);
     std::fs::remove_file(&staging).expect("removable once released");
 }
+
+/// The new database cannot be opened under its name right after it is linked.
+/// Its name is then not known to be the job's: whatever is there stays, the
+/// error names it, and no salt is published next to it.
+#[cfg(all(windows, feature = "encryption"))]
+#[test]
+fn windows_a_linked_database_that_cannot_be_held_is_left_alone() {
+    let bytes = backup(&small_db());
+    for replaced in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let dest = dir.path().join("w.db");
+        let mut job = RestoreJob::to_path(&dest, &encrypted_dest("p")).expect("job");
+        job.push(&bytes).expect("push");
+        let linked = dest.clone();
+        let e = with_hook(
+            move |p| {
+                if p != FaultPoint::HoldDatabase {
+                    return Ok(());
+                }
+                if replaced {
+                    // Another program takes the name before the job holds it.
+                    std::fs::remove_file(&linked)?;
+                    std::fs::write(&linked, b"not yours")?;
+                }
+                Err(std::io::Error::other("injected"))
+            },
+            || job.finish(),
+        )
+        .err()
+        .expect("not held");
+        assert!(
+            e.to_string().contains("could not be opened under its name"),
+            "{e}"
+        );
+        assert!(e.to_string().contains(&dest.display().to_string()), "{e}");
+        assert_eq!(dir_names(dir.path()), ["w.db"], "no salt, no staging files");
+        if replaced {
+            assert_eq!(read_all(&dest), b"not yours");
+        } else {
+            assert!(Database::open_encrypted(&dest, "p").is_err());
+            assert!(Database::open(&dest).is_err());
+            assert_eq!(
+                dir_names(dir.path()),
+                ["w.db"],
+                "refusing it writes nothing"
+            );
+        }
+    }
+}

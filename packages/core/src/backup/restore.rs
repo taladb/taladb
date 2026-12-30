@@ -474,6 +474,8 @@ pub enum FaultPoint {
     Flush,
     Close,
     LinkDatabase,
+    #[cfg(windows)]
+    HoldDatabase,
     SyncDirAfterDatabase,
     LinkSalt,
     SyncDir,
