@@ -133,9 +133,10 @@ const db = await openDB('notes', { config: { storage_cache_bytes: 256 * 1024 * 1
 
 It is fixed when the database opens, from 1 MiB to 1 GiB. It is separate from `vector_cache_bytes`, which holds decoded vectors and graph nodes.
 
-What the size trades, measured on a desktop (v0.14.0 M4-A):
+What the size trades, measured on a desktop:
 
-- **Up to about 300 MB of data**, 128 MiB read as fast as the engine's own 1 GiB ceiling. That covers documents, indexes, exact and HNSW vector search, BM25 and hybrid search. Smaller caches were slower: 64 MiB by up to 1.2×, 32 MiB by 1.6×, 16 MiB by up to 8×.
+- **Up to about 300 MB of data**, 128 MiB read as fast as the engine's own 1 GiB ceiling. That covers documents, indexes, exact and HNSW vector search, BM25 and hybrid search. Smaller caches mainly slow down exact vector search, which reads every vector. With 10,000 vectors of 768 dimensions, exact search was as fast with 64 MiB as with 128 MiB; with 32 MiB it was about 2.6× slower in Chrome, WebKit and Safari and 11× in Firefox.
+- **With 20,000 such vectors**, 64 MiB made exact search about 4× slower than 128 MiB in Chrome and WebKit, and roughly 10–25× in Firefox. In these two tests, a cache of about 2.2 times the raw vector size (count × dimensions × 4 bytes) was enough, and one of about 1.1 times was not. HNSW and hybrid search usually slowed down less, but still by up to about 3× in some runs with 32 or 64 MiB.
 - **Much larger databases** read big scans from storage more often. On a 2 GB database, an exact vector search over 100,000 768-dimension vectors took about 0.4 s with 128 MiB and 0.1 s with 1 GiB. If you search such databases exactly and the device has the memory, raise `storage_cache_bytes`. HNSW search reads far fewer vectors per query; it was not measured at that size.
 - **Memory.** The cache is a ceiling that fills as pages are read. A backup reads the whole database, so with a 1 GiB ceiling it can add up to 1 GiB of memory inside the browser's 4 GiB WebAssembly address space. With 128 MiB it adds about 128 MiB.
 
