@@ -11,7 +11,7 @@ Backup and restore work in **browsers with OPFS**, in **browsers without OPFS** 
 
 TalaDB backs up a database into one encrypted, authenticated file (`.tdbk`): documents with their exact ids, every index, full-text statistics, the original vector embeddings and HNSW graphs (built or in the middle of a build). A restore reproduces all of it. Nothing is re-embedded or rebuilt.
 
-The format is the same everywhere. A backup made in a browser restores in Node.js or on a phone, and the other way round. This was tested between Node.js, the Rust engine, Chrome, Chromium, Firefox and WebKit (OPFS and the IndexedDB fallback), the iOS simulator and the Android emulator. The restored database matched the original byte for byte in its stored content, and searches gave the same results. Physical phones were not tested.
+The format is the same everywhere. A backup made in a browser restores in Node.js or on a phone, and the other way round. This was tested between Node.js, the Rust engine, Chrome, Chromium, Firefox and WebKit (OPFS and the IndexedDB fallback), the iOS simulator, the Android emulator and one Android 16 phone. The restored database matched the original byte for byte in its stored content, and searches gave the same results. No physical iPhone was tested.
 
 What a backup is not:
 
@@ -282,7 +282,7 @@ const { body } = await transport.download(key)
 await restoreBackup(body, { passphrase })
 ```
 
-Tested with MinIO on one computer, over HTTP and HTTPS. Tested with DigitalOcean Spaces over HTTPS, but only from Node.js and with artifacts up to 3.9 MB. Amazon S3, Cloudflare R2 and other cloud providers are not tested by TalaDB, and neither are browser uploads to any real provider. See [Provider coverage](./backup-transport.md#provider-coverage).
+Tested with MinIO on one computer, over HTTP and HTTPS. Tested with one DigitalOcean Spaces bucket over HTTPS, from Node.js and straight from desktop browsers and Chrome on one Android phone, with artifacts up to about 1 GiB. Amazon S3, Cloudflare R2 and other cloud providers are not tested by TalaDB. See [Provider coverage](./backup-transport.md#provider-coverage).
 
 ## Browser storage limits
 

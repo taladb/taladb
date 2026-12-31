@@ -119,6 +119,8 @@ Uploading from a browser straight to a bucket needs a CORS rule on that bucket. 
 
 Exposing `Content-Encoding` matters only if objects are ever served compressed (for example a GCS object stored with gzip encoding). Without it, the browser hides the header, and the transport checks the compressed `Content-Length` against the decompressed bytes. The download then fails as `truncated` or `oversized`. It fails safe, but it fails.
 
+Some stores send the CORS headers only with successful answers. DigitalOcean Spaces left them out of every `403` we saw. The page then cannot read the reason, and an expired URL looks like a lost connection: `network`. If that happens in your app, let your backend check how old the URL was.
+
 The transport sends no cookies and no referrer, and it never follows a redirect. It drops a `Blob`'s own MIME type, so no `Content-Type` is sent unless your backend returns one. When a request fails (a CORS check, or an answer such as `403`, `404` or `412`), browsers can show the full request URL, signature included, in the developer console. A page cannot prevent that. Another reason to keep URLs short-lived.
 
 ## Never overwriting a backup
@@ -189,7 +191,7 @@ Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `sta
 | Provider | Status | Tested with |
 |---|---|---|
 | MinIO | **Tested locally**, over HTTP and HTTPS | Node.js with artifacts up to 1.03 GiB; desktop browsers (Firefox over HTTPS, Chrome, Safari and WebKit over HTTP). Client and server on one computer, with a private test certificate for HTTPS |
-| DigitalOcean Spaces | **Tested over real HTTPS, from Node.js only** | Artifacts up to 3.9 MB, one bucket. Details below |
+| DigitalOcean Spaces | **Tested over real HTTPS**, with one bucket | Node.js and Chrome on macOS with artifacts of about 1 GiB; Firefox, Safari, WebKit and Chrome on one Android phone with 136 MiB. Details below |
 | Amazon S3 | **Not run** | — |
 | Cloudflare R2 | **Not run** | — |
 | Google Cloud Storage and others | **Not run** | — |
@@ -201,13 +203,12 @@ Transfer failures are `BackupTransportError`s, with a `code`, the last HTTP `sta
 In December 2026, with one bucket in the SGP1 region, Node.js 22.23.4 on macOS (x64), and normal certificate checks:
 
 - **Full workflow**, with Node's built-in `fetch` and with `taladb/backup/node`: back up, upload, list, download, verify, restore into a new database, reopen, compare. The source was a database of 2,000 documents, once unencrypted and once encrypted. Each artifact was 891,560 bytes. All documents and the vector query results were the same after the restore, and the index and text queries found the same number of documents.
-- **Failures**, with `taladb/backup/node` and an artifact of 3,853,251 bytes: expired, altered and misused URLs, cut and stalled transfers, cancellation, and damaged, shortened or extended files. None of them produced a false success or a restored database. The same size is about the largest object that was stored: two 64 MiB uploads were sent only to be refused.
+- **Failures**, with `taladb/backup/node` and an artifact of 3,853,251 bytes: expired, altered and misused URLs, cut and stalled transfers, cancellation, and damaged, shortened or extended files. None of them produced a false success or a restored database.
+- **Large transfers from Node.js.** A backup of 1,029 MiB (256,000 documents) went up in 4.5 minutes and came back in 68 seconds on a home connection. `taladb/backup/node` needed at most 92 MiB of memory for that. Node's built-in `fetch` kept the whole upload in memory (1,034 MiB). The download was identical, and the database restored from it had the same documents. After a cut at half of the upload, nothing was stored, and a retry sent the whole file. A half-finished download was refused by `verifyBackup()`.
+- **Straight from a browser**, with the bucket's own CORS rule and an artifact of 136 MiB: Chrome 159, Firefox 159, Safari 27 and Playwright's WebKit on macOS, and Chrome 159 on one Android phone. Chrome on macOS also moved 1,029 MiB in both directions. Backup, upload, download, restore and comparison passed, and so did cancelled uploads and downloads. When the connection was cut during a restore, no database appeared (Chrome, Firefox and WebKit).
+- **Refused URLs in a browser.** The bucket sent no CORS header with its `403` answers. The browser then hides the answer from the page, so an expired or wrong URL ended as `network` (`upload: 'unknown'`) and not as `expired` or `forbidden`. Nothing was stored. See [Browser CORS](#browser-cors).
 - **Create-only uploads.** The bucket enforced `If-None-Match: *`. In 20 rounds of two simultaneous uploads to one new key, exactly one was stored each time, and the other got `already-exists`. With the header signed, a request that left it out (`400`), changed it (`403`) or sent it for an existing object (`412`) did not replace anything. **With the header not signed, a request that left it out replaced the object.**
 - **Checksums.** The bucket accepted a correct and a deliberately wrong `x-amz-checksum-sha256` alike, and returned no SHA-256 in the answers to `PUT` or `HEAD`.
 - **Lost responses.** One planned check failed here. After a lost response, `stat` had no SHA-256 from the store to report, so the upload ended as `outcome-unknown` instead of `reconciled`. In another test of the same failure, downloading the object and verifying it settled the outcome. In a separate test, [signed metadata](#retries-failures-and-cancellation) let the transport end as `reconciled`.
 
-This is what one bucket did at that time, not a promise by DigitalOcean or by TalaDB. Not run on any real provider:
-
-- large transfers (about 1 GiB), including their speed and memory use;
-- uploads and downloads straight from a browser, and the bucket's own CORS rule;
-- mobile browsers.
+This is what one bucket did at that time, not a promise by DigitalOcean or by TalaDB. Not run on any real provider: Safari on an iPhone or iPad, and transfers above about 1 GiB.

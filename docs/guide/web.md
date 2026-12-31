@@ -35,7 +35,7 @@ that every version was tested. What was tested:
 | Firefox (OPFS) | 114 | 114 | 162 |
 | Safari (OPFS) | 16.4 | 18.2, in an iOS simulator | 27 |
 | Chrome (IndexedDB fallback) | 91 | 100 | 100 |
-| Chrome on Android, backup and restore | 132 | 162, in an emulator | 162, in an emulator |
+| Chrome on Android, backup and restore | 132 | 159, on one phone | 162, in an emulator |
 
 Edge uses the same engine as Chrome, so its minimums are Chrome's. The oldest
 versions had a short test (write, reopen, back up, restore), the newest ones the full
