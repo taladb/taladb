@@ -363,3 +363,136 @@ fn audit_log_spans_multiple_collections() {
     cols.sort();
     assert_eq!(cols, ["a", "b", "c"]);
 }
+
+// ---------------------------------------------------------------------------
+// Tailing with `since`, and tolerance of unreadable entries
+// ---------------------------------------------------------------------------
+
+use taladb::{Document, read_audit_log_since};
+use ulid::Ulid;
+
+/// The table the audit machinery writes to. It is not exported, so the
+/// malformed-entry tests below write to it directly through the backend.
+const AUDIT_TABLE: &str = "docs::_audit";
+
+/// Store a hand-built audit row, as an older or damaged database might hold.
+fn put_raw_audit_row(db: &Database, fields: Vec<(&str, Value)>) {
+    let id = Ulid::new();
+    let doc = Document {
+        id,
+        fields: fields.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+    };
+    let bytes = postcard::to_allocvec(&doc).unwrap();
+    let mut txn = db.backend().begin_write().unwrap();
+    txn.put(AUDIT_TABLE, &id.to_bytes(), &bytes).unwrap();
+    txn.commit().unwrap();
+}
+
+#[test]
+fn since_returns_only_entries_after_the_given_id() {
+    let db = Database::open_in_memory().unwrap();
+    let col = db
+        .collection("orders")
+        .unwrap()
+        .with_audit_log("svc:tail".into());
+    col.insert(vec![("n".into(), i(1))]).unwrap();
+    col.insert(vec![("n".into(), i(2))]).unwrap();
+    col.insert(vec![("n".into(), i(3))]).unwrap();
+
+    let all = read_audit_log(db.backend(), None, None).unwrap();
+    assert_eq!(all.len(), 3);
+
+    // Strictly after: the cursor entry itself is not repeated.
+    let after_first = read_audit_log_since(db.backend(), Some(all[0].id), None, None).unwrap();
+    let ids: Vec<_> = after_first.iter().map(|e| e.id).collect();
+    assert_eq!(ids, [all[1].id, all[2].id]);
+
+    let after_last = read_audit_log_since(db.backend(), Some(all[2].id), None, None).unwrap();
+    assert!(after_last.is_empty());
+
+    // No cursor behaves like read_audit_log.
+    let none = read_audit_log_since(db.backend(), None, None, None).unwrap();
+    assert_eq!(none.len(), 3);
+}
+
+#[test]
+fn since_combines_with_the_collection_and_op_filters() {
+    let db = Database::open_in_memory().unwrap();
+    let a = db.collection("a").unwrap().with_audit_log("svc".into());
+    let b = db.collection("b").unwrap().with_audit_log("svc".into());
+    a.insert(vec![("n".into(), i(1))]).unwrap();
+    let cursor = read_audit_log(db.backend(), None, None).unwrap()[0].id;
+    a.insert(vec![("n".into(), i(2))]).unwrap();
+    b.insert(vec![("n".into(), i(3))]).unwrap();
+    a.delete_one(Filter::Eq("n".into(), i(2))).unwrap();
+
+    let got =
+        read_audit_log_since(db.backend(), Some(cursor), Some("a"), Some(AuditOp::Delete)).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].collection, "a");
+    assert_eq!(got[0].op, AuditOp::Delete);
+}
+
+#[test]
+fn audit_rows_missing_required_fields_are_skipped() {
+    let db = Database::open_in_memory().unwrap();
+    put_raw_audit_row(&db, vec![("op", s("insert")), ("doc_id", s("d"))]); // no collection
+    put_raw_audit_row(&db, vec![("collection", s("c")), ("doc_id", s("d"))]); // no op
+    put_raw_audit_row(&db, vec![("collection", s("c")), ("op", s("insert"))]); // no doc_id
+    put_raw_audit_row(
+        &db,
+        vec![
+            ("collection", s("c")),
+            ("op", s("truncate")), // unknown op
+            ("doc_id", s("d")),
+        ],
+    );
+    put_raw_audit_row(
+        &db,
+        vec![
+            ("collection", i(7)), // wrong type
+            ("op", s("insert")),
+            ("doc_id", s("d")),
+        ],
+    );
+    assert!(read_audit_log(db.backend(), None, None).unwrap().is_empty());
+}
+
+#[test]
+fn audit_rows_missing_optional_fields_use_defaults() {
+    let db = Database::open_in_memory().unwrap();
+    put_raw_audit_row(
+        &db,
+        vec![
+            ("collection", s("c")),
+            ("op", s("update")),
+            ("doc_id", s("d1")),
+        ],
+    );
+    // Wrong-typed ts and caller fall back to the defaults too.
+    put_raw_audit_row(
+        &db,
+        vec![
+            ("collection", s("c")),
+            ("op", s("delete")),
+            ("doc_id", s("d2")),
+            ("ts", s("yesterday")),
+            ("caller", i(1)),
+        ],
+    );
+    let entries = read_audit_log(db.backend(), None, None).unwrap();
+    assert_eq!(entries.len(), 2);
+    for e in &entries {
+        assert_eq!(e.ts, 0);
+        assert_eq!(e.caller, "");
+    }
+    let ops: Vec<_> = entries.iter().map(|e| e.op.clone()).collect();
+    assert!(ops.contains(&AuditOp::Update) && ops.contains(&AuditOp::Delete));
+}
+
+#[test]
+fn audit_op_as_str_matches_the_stored_text() {
+    assert_eq!(AuditOp::Insert.as_str(), "insert");
+    assert_eq!(AuditOp::Update.as_str(), "update");
+    assert_eq!(AuditOp::Delete.as_str(), "delete");
+}
