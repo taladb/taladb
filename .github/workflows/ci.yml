@@ -73,6 +73,7 @@ jobs:
           fetch-depth: 2
 
       # The same files the push trigger leaves out — keep the two lists in sync.
+      # One difference: a PR that changes only bench-tier0.py runs Tier 0 alone.
       # Pushes and manual runs always build: the push filter already dropped
       # pushes that touch nothing else.
       - name: Detect code changes

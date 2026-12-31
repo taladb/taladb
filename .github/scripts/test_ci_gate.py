@@ -156,6 +156,14 @@ class Workflow(unittest.TestCase):
         needs = re.search(r"^    needs:\n((?:      - .*\n)+)", self.jobs["ci-pass"], re.M).group(1)
         self.assertEqual(set(re.findall(r"- (\S+)", needs)), set(ci_gate.JOBS))
 
+    def test_summary_always_runs_the_gate(self):
+        # Without always(), a failed job would skip the summary, and GitHub can
+        # treat a skipped required check as passed.
+        self.assertEqual(self.condition("ci-pass"), "always()")
+        for script in ("test_ci_gate.py", "ci_gate.py"):
+            self.assertRegex(self.jobs["ci-pass"], rf"(?m)^        run: python3 \.github/scripts/{re.escape(script)}$")
+        self.assertNotRegex(self.jobs["ci-pass"], r"continue-on-error|\n        if:")
+
     def test_no_job_hides_its_own_failure(self):
         for job, body in self.jobs.items():
             self.assertNotRegex(body, r"(?m)^    continue-on-error:", job)
@@ -185,6 +193,27 @@ class Workflow(unittest.TestCase):
                 for value in re.findall(rf"^ +{name}='(\[.*\])'$", self.jobs["setup"], re.M)
             ]
             self.assertEqual(found, [ci_gate.LINUX_MATRIX[name], ci_gate.FULL_MATRIX[name]])
+
+    def test_each_platform_builds_on_its_own_runner(self):
+        runners = {
+            "linux-x64-gnu": "ubuntu-latest",
+            "linux-arm64-gnu": "ubuntu-24.04-arm",
+            "darwin-arm64": "macos-latest",
+            "darwin-x64": "macos-15-intel",
+            "win32-x64-msvc": "windows-latest",
+            "taladb-linux-x86_64": "ubuntu-latest",
+            "taladb-macos-aarch64": "macos-latest",
+            "taladb-windows-x86_64": "windows-latest",
+        }
+        for name, key in ci_gate.MATRIX_KEY.items():
+            for value in re.findall(rf"^ +{name}='(\[.*\])'$", self.jobs["setup"], re.M):
+                for entry in json.loads(value):
+                    self.assertEqual(entry["os"], runners[entry[key]], entry[key])
+            job = self.jobs[f"build-{name}"]
+            self.assertIn(f"        include: ${{{{ fromJSON(needs.setup.outputs.{name}) }}}}\n", job)
+            self.assertIn("    runs-on: ${{ matrix.os }}\n", job)
+        tier0 = (WORKFLOW.parent / "benchmark-tier0.yml").read_text(encoding="utf-8")
+        self.assertIn("        os: [ubuntu-latest, ubuntu-24.04-arm]\n", tier0)
 
 
 class ChangedFiles(unittest.TestCase):
@@ -291,7 +320,7 @@ class ChangedFiles(unittest.TestCase):
                 got = self.pull_request(*changed, base=(code,), removed=(code,))
                 self.assertEqual(got["code"], "true")
 
-    def test_no_file_ci_reads_is_missing_from_the_lists(self):
+    def test_scripts_and_readmes_ci_reads_are_in_the_lists(self):
         read = set()
         for name in ("ci.yml", "benchmark-tier0.yml"):
             jobs = (WORKFLOW.parent / name).read_text(encoding="utf-8").split("\njobs:\n")[1]
