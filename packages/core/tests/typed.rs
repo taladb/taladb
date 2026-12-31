@@ -343,4 +343,9 @@ fn compound_index_can_be_created_twice_through_the_typed_handle() {
             .unwrap(),
         1
     );
+    // Dropping fails with `IndexNotFound` if the calls above created nothing.
+    db.collection("notes")
+        .unwrap()
+        .drop_compound_index(&["done", "stars"])
+        .unwrap();
 }
