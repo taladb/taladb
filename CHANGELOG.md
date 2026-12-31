@@ -6,12 +6,12 @@ Authenticated, streaming backup and restore for browsers, Node.js and React Nati
 
 ### New
 
-- **`db.backup()`** writes the whole database (documents, indexes, vectors, HNSW graphs) to one encrypted, authenticated `.tdbk` file while the database stays in use.
-- **`verifyBackup()`** checks a complete backup without restoring it. **`restoreBackup()`** builds a new database and never replaces an existing one. **`inspectBackup()`** reads the header, which is not authenticated. **`removeBackupFile()`** deletes a backup file.
+- **`db.backup()`** writes the whole database (documents, indexes, vectors, HNSW graphs) to one encrypted, authenticated `.tdbk` file while the database stays in use. On Node.js, `directory` is required. `compact()` fails while a backup runs.
+- **`verifyBackup()`** checks a complete backup without restoring it. **`restoreBackup()`** builds a new database and never replaces an existing one. **`inspectBackup()`** reads the header, which is not authenticated. **`removeBackupFile()`** deletes a backup file on Node.js and React Native. In a browser, use `artifact.remove()`.
 - **One format on every platform.** Restores were tested between Node.js, the Rust engine, Chrome, Chromium, Firefox and WebKit, the iOS simulator and the Android emulator.
 - **`artifact.kind`** says where a backup is: `'native-file'` (Node.js, React Native), `'opfs'` (browser) or `'memory'` (browser without OPFS). In a browser, **`restored.storage`** says where the new database is: `'opfs'` or `'indexeddb'`.
-- **`artifact.directorySynced`** (Node.js, React Native) is `false` when the file's new name may not survive a power loss. On Windows it is always `false`.
-- **`taladb/backup`** and **`taladb/backup/node`**, both optional, upload and download backups through URLs that your own server signs. TalaDB never handles storage credentials. An upload whose result is not known fails with `outcome-unknown`, never as a success.
+- **`artifact.directorySynced`** (Node.js, React Native) is `false` when TalaDB could not sync the folder, so the file's new name may be lost in a power failure. On Windows it is always `false`. `true` is not a guarantee on every file system.
+- **`taladb/backup`** and **`taladb/backup/node`**, both optional, upload and download backups in browsers and Node.js, through URLs that your own server signs. On React Native you write the transfer code yourself. TalaDB never handles storage credentials. If it cannot tell whether an upload was stored, the upload fails and is never reported as a success. Check `error.upload`: `'not-stored'` means it was not stored. Treat `'unknown'`, or no value, as not known.
 - **`storage_cache_bytes`** sets the size of the storage page cache, from 1 MiB.
 
 Swift and Kotlin have no backup API. Their 0.3.0 packages are not changed by this release. In Rust, the `backup` feature is provisional and hidden from the documentation.
@@ -20,16 +20,18 @@ Swift and Kotlin have no backup API. Their 0.3.0 packages are not changed by thi
 
 Opening 0.13.4 databases, and going back to 0.13.4 with the same files, was tested with Node.js 18, 20, 22 and 24 on an Intel Mac. The storage format is the same on every platform, but browser and phone databases made by 0.13.4 were not part of that test. 0.13.4 cannot read a `.tdbk` file.
 
+- **All:** upgrade every TalaDB package to 0.14.0 at the same time. In React Native, also run `pod install` and rebuild the app.
 - **TypeScript:** `TalaDB` has a new required method, `backup()`. Code that implements the interface or mocks all of it must add it. Code that only calls `openDB()` is not affected.
 - **TypeScript:** `backup()` returns a union. Check `artifact.kind` first: `'native-file'` has `path`, while `'opfs'` and `'memory'` have `file`.
-- **React Native:** iOS 15.0 or later is required (was 13.0). Raise `platform` in your Podfile if it is lower.
+- **React Native:** iOS 15.0 or later is required (was 13.0). If your app targets a lower version, raise `platform` in your Podfile and the app's iOS Deployment Target in Xcode.
 - **React Native:** Android no longer pins `kotlin-stdlib`. Your app's Kotlin plugin supplies the version.
-- **Browser:** the storage cache is limited to 128 MiB (was up to 1 GiB). This saves memory, but work that keeps reading more than fits can be slower: HNSW and hybrid search over 20,000 documents took 8 to 21% longer in most measurements, and up to 45% longer in Firefox on a busy computer. `storage_cache_bytes` raises the limit.
+- **Browser:** the storage cache is limited to 128 MiB (was up to 1 GiB). This saves memory, but work that keeps reading more than fits can be slower: HNSW and hybrid search over 20,000 documents took 8 to 21% longer in WebKit and Firefox, and up to 45% longer in Firefox on a busy computer. `storage_cache_bytes` raises the limit.
+- **Browser:** the support table in the 0.13.4 guide was wrong and is corrected. OPFS needs Chrome 109, Firefox 114 or Safari 16.4. Chrome 102–108 and older Firefox versions cannot open a database. This is not new in 0.14.0.
 - **Rust:** `TalaDbConfig` has a new field. Struct literals that name every field need `..Default::default()`.
 
 ### Fixes
 
-- React Native loads and builds on 0.73, which has no `TextEncoder`.
+- React Native 0.73 works again: the package builds and loads there.
 - Restoring a snapshot keeps empty collections.
 - `taladb studio` no longer crashes on a request that declares a huge body, and uses `tiny_http` 0.12.2 (RUSTSEC-2026-0729, RUSTSEC-2026-0730).
 - The error for a refused open says that no stored data changed.
@@ -37,13 +39,13 @@ Opening 0.13.4 databases, and going back to 0.13.4 with the same files, was test
 ### Known limitations
 
 - **Keys.** A lost passphrase or key cannot be recovered, and neither can the backup. Rust field-encryption keys are not part of a backup: keep them yourself.
-- **Older copies.** An older backup is still a valid one, so TalaDB cannot tell that a newer one exists. A copied database file has no checksum over the whole file: removed records, or an older copy, are not detected.
+- **Older copies.** An older backup is still a valid one, so TalaDB cannot tell that a newer one exists. A copied database file has no checksum over the whole file: removed records, or older data put back, are not detected.
 - **Folders.** Keep backup and restore folders private to your application. TalaDB never replaces an existing file, but it cannot fully protect a folder that other programs change at the same moment. In a browser, any script of the same origin is trusted.
-- **Leftover files.** A cancelled or failed job removes its own files, or names those it could not remove. Files left by a crash stay until you delete them. The guide lists them.
+- **Leftover files.** A cancelled or failed job removes its own files, and normally names any it could not remove. Files can stay after a crash, or when the tab that owns the database closes during a backup. TalaDB does not delete them later. The guide says where to look.
 - **Browsers without OPFS** keep the database in memory, limited to 32 MiB, and cannot create an encrypted database. A backup file there can be at most about 33 MiB.
 - **Memory and time.** Firefox can hold a whole download in memory. Restoring a 1.2 GB backup took 5 to 12 minutes in desktop browsers.
 - **Android** needs version 11 for backups, and Chrome 132 in the browser.
-- **Not tested:** physical phones, browser transfers to a real storage provider, and provider transfers above 3.9 MB. DigitalOcean Spaces was tested from Node.js. It returns no checksum to compare, so only `verifyBackup()` proves what was stored. Amazon S3 and Cloudflare R2 were not tested.
+- **Not tested:** physical phones, browser transfers to a real storage provider, and provider transfers above 3.9 MB. DigitalOcean Spaces was tested from Node.js. The bucket we tested returned no checksum to compare, so only `verifyBackup()` proves what was stored. Amazon S3 and Cloudflare R2 were not tested.
 
 See the guides on [backup](https://taladb.dev/guide/backup) and [backup transport](https://taladb.dev/guide/backup-transport).
 

@@ -55,7 +55,7 @@ pnpm add @taladb/react taladb
 
 Plus the platform backend TalaDB needs — `@taladb/web` in the browser, `@taladb/react-native` on device, `@taladb/node` on the server. See the [taladb](https://www.npmjs.com/package/taladb) package.
 
-**Peer dependencies:** `react >= 18`, `taladb ^0.11.0`.
+**Peer dependencies:** `react >= 18`, `taladb ^0.14.0`.
 
 ## Provider
 

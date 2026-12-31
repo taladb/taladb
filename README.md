@@ -94,9 +94,10 @@ each platform's conventions. More in [Introduction](https://taladb.dev/introduct
   [search](https://taladb.dev/api/search).
 - **Transactions and persistence.** ACID writes on [redb](https://github.com/cberner/redb).
   Optional AES-GCM-256 [encryption at rest](https://taladb.dev/api/encryption).
-- **Encrypted backup and restore.** `db.backup()` writes one authenticated file that
-  restores on any supported JavaScript platform. Your app decides where it goes. See
-  [backup](https://taladb.dev/guide/backup).
+- **Encrypted backup and restore.** `db.backup()` writes one encrypted, authenticated
+  file that you can restore in browsers, Node.js and React Native. Your app decides
+  where it goes. The [backup guide](https://taladb.dev/guide/backup) lists the minimum
+  versions.
 - **Live queries and migrations.** [Subscribe](https://taladb.dev/api/live-queries) to a
   filter, and version your data with [migrations](https://taladb.dev/api/migrations)
   that run on open.

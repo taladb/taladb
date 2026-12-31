@@ -6,7 +6,7 @@ description: Upload and download encrypted TalaDB backups through presigned URLs
 # Backup transport
 
 ::: info New in 0.14.0
-`taladb/backup` moves the files that `db.backup()`, `verifyBackup()` and `restoreBackup()` make and read, in browsers, React Native and Node.js. Those are described in [Encrypted backup and restore](./backup.md).
+`taladb/backup` uploads and downloads the files that `db.backup()` makes, in browsers and Node.js. On React Native it gives you only the interface: you write the transport with a native upload module (see [Platforms](#platforms)). Making, checking and restoring a backup is described in [Encrypted backup and restore](./backup.md).
 :::
 
 `taladb/backup` moves a finished, encrypted backup file between a device and storage that **your** application controls. It is optional and has no dependencies. Importing it never loads the database engine.
