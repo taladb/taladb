@@ -6,6 +6,8 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
+import textwrap
 import unittest
 
 import ci_gate
@@ -13,6 +15,7 @@ import ci_gate
 DEV, MAIN, BRANCH = "refs/heads/dev", "refs/heads/main", "refs/heads/some-branch"
 PR = "refs/pull/1/merge"
 WORKFLOW = pathlib.Path(__file__).parents[1] / "workflows" / "ci.yml"
+REPO = pathlib.Path(__file__).parents[2]
 
 
 def run(event, ref, code="true", tier0="true", **results):
@@ -182,6 +185,137 @@ class Workflow(unittest.TestCase):
                 for value in re.findall(rf"^ +{name}='(\[.*\])'$", self.jobs["setup"], re.M)
             ]
             self.assertEqual(found, [ci_gate.LINUX_MATRIX[name], ci_gate.FULL_MATRIX[name]])
+
+
+class ChangedFiles(unittest.TestCase):
+    """Which changes count as code: the `setup` step for pull requests, run in
+    a real repository, and the path filter for pushes."""
+
+    ci = WORKFLOW.read_text(encoding="utf-8")
+    step = textwrap.dedent(
+        re.search(r"- name: Detect code changes\n.*?run: \|\n(.*?)\n\n", ci, re.S).group(1)
+    ).replace("${{ github.event_name }}", "pull_request")
+    push_filter = re.findall(r'^      - "([^"]+)"', ci[ci.index("  push:"):ci.index("  pull_request:")], re.M)
+
+    def pull_request(self, *changed, base=(), removed=()):
+        """The outputs of `setup` for a pull request that writes `changed`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp, "repo")
+            env = {
+                **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+                "GITHUB_OUTPUT": str(pathlib.Path(tmp, "output")),
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_SYSTEM": os.devnull,
+            }
+
+            def git(*args):
+                identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+                subprocess.run(["git", *identity, *args], cwd=repo, env=env, check=True, capture_output=True)
+
+            def write(paths, text):
+                for path in paths:
+                    file = repo / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(text, encoding="utf-8")
+
+            repo.mkdir()
+            git("init", "-q")
+            write(base, "same content\n")
+            git("add", "-A")
+            git("commit", "-q", "--allow-empty", "-m", "base")
+            for path in removed:
+                (repo / path).unlink()
+            write(changed, "same content\n")
+            git("add", "-A")
+            git("commit", "-q", "--allow-empty", "-m", "change")
+            subprocess.run(["bash", "-e", "-c", self.step], cwd=repo, env=env, check=True, capture_output=True)
+            lines = pathlib.Path(tmp, "output").read_text(encoding="utf-8").split()
+            return dict(line.split("=") for line in lines)
+
+    def push_runs(self, *changed):
+        """GitHub's rule: a file counts if the last pattern it matches has no `!`."""
+        def counts(path):
+            result = False
+            for pattern in self.push_filter:
+                parts = re.split(r"(\*\*|\*)", pattern.lstrip("!"))
+                regex = "".join({"**": ".*", "*": "[^/]*"}.get(p, re.escape(p)) for p in parts)
+                if re.fullmatch(regex, path):
+                    result = not pattern.startswith("!")
+            return result
+        return any(counts(path) for path in changed)
+
+    def test_files_ci_reads_count_as_code(self):
+        for path in (
+            "packages/core/README.md",
+            "scripts/node-package-smoke.mjs",
+            "scripts/check-node-binaries.sh",
+        ):
+            for changed in ((path,), (path, "docs/guide/web.md")):
+                with self.subTest(changed=changed):
+                    self.assertEqual(self.pull_request(*changed), {"code": "true", "tier0": "true"})
+                    self.assertTrue(self.push_runs(*changed))
+
+    def test_tier0_script_runs_tier0(self):
+        path = "scripts/bench-tier0.py"
+        self.assertEqual(self.pull_request(path), {"code": "false", "tier0": "true"})
+        self.assertTrue(self.push_runs(path))
+
+    def test_documentation_and_tooling_do_not_count_as_code(self):
+        for path in (
+            "README.md",
+            "docs/guide/web.md",
+            "docs/public/logo.svg",
+            "packages/core/README.md.md",
+            "packages/core/docs/README.md",
+            "packages/bindings/node/README.md",
+            "LICENSE-MIT",
+            "scripts/release-preflight.sh",
+            "scripts/old/node-package-smoke.mjs",
+            ".github/workflows/release.yml",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.pull_request(path), {"code": "false", "tier0": "false"})
+                self.assertFalse(self.push_runs(path))
+
+    def test_code_counts_alone_and_next_to_documentation(self):
+        for path in ("packages/core/src/lib.rs", "Cargo.lock", ".github/workflows/ci.yml", ".github/scripts/ci_gate.py"):
+            for changed in ((path,), ("docs/guide/web.md", path)):
+                with self.subTest(changed=changed):
+                    self.assertEqual(self.pull_request(*changed), {"code": "true", "tier0": "true"})
+                    self.assertTrue(self.push_runs(*changed))
+
+    def test_moving_or_deleting_code_counts_as_code(self):
+        code = "packages/core/src/a.rs"
+        for changed in (("docs/a.rs",), ()):
+            with self.subTest(changed=changed):
+                got = self.pull_request(*changed, base=(code,), removed=(code,))
+                self.assertEqual(got["code"], "true")
+
+    def test_no_file_ci_reads_is_missing_from_the_lists(self):
+        read = set()
+        for name in ("ci.yml", "benchmark-tier0.yml"):
+            jobs = (WORKFLOW.parent / name).read_text(encoding="utf-8").split("\njobs:\n")[1]
+            code = "\n".join(line for line in jobs.splitlines() if not line.lstrip().startswith("#"))
+            for parent, script in re.findall(r"([\w${}./-]*)\bscripts/([\w./-]*\.\w+)", code):
+                # Those under packages/ and .github/ always count.
+                if "packages/" not in parent and ".github/" not in parent:
+                    read.add(f"scripts/{script}")
+        for source in (REPO / "packages").rglob("src/**/*.rs"):
+            if "node_modules" in source.parts:
+                continue
+            for name in re.findall(r'include_(?:str|bytes)!\(\s*"([^"]+\.md)"', source.read_text(encoding="utf-8")):
+                read.add((source.parent / name).resolve().relative_to(REPO.resolve()).as_posix())
+        self.assertEqual(read, {
+            "packages/core/README.md",
+            "scripts/bench-tier0.py",
+            "scripts/check-node-binaries.sh",
+            "scripts/node-package-smoke.mjs",
+        })
+        for path in sorted(read):
+            with self.subTest(path=path):
+                code = "false" if path == "scripts/bench-tier0.py" else "true"
+                self.assertEqual(self.pull_request(path), {"code": code, "tier0": "true"})
+                self.assertTrue(self.push_runs(path))
 
 
 if __name__ == "__main__":
