@@ -63,6 +63,40 @@ pub trait StorageBackend: Send + Sync {
     fn close(&self) -> Result<(), TalaDbError> {
         Ok(())
     }
+
+    /// Begin a read transaction that does not borrow the backend.
+    ///
+    /// [`begin_read`](Self::begin_read) returns a transaction tied to `&self`,
+    /// which is right for a call that reads and returns. A job that reads in
+    /// several steps (backup) must keep one transaction between calls, so it
+    /// needs one that owns what it reads through. The snapshot is the same
+    /// as `begin_read`'s: every commit before this call, none after.
+    ///
+    /// Defaulted so a backend written outside TalaDB keeps compiling. The
+    /// default refuses: a backend that cannot hand out an owned transaction
+    /// cannot be backed up by a steppable job, and says so instead of
+    /// pretending.
+    #[doc(hidden)]
+    fn begin_owned_read(&self) -> Result<Box<dyn ReadTxn + Send>, TalaDbError> {
+        Err(TalaDbError::InvalidOperation(
+            "this storage backend does not support owned read transactions".into(),
+        ))
+    }
+
+    /// Whether this backend encrypts what it stores: `Some(true)` for
+    /// TalaDB's `EncryptedBackend`, `Some(false)` for a plain redb backend,
+    /// `None` when unknown (the default, for any other backend or wrapper).
+    ///
+    /// The backup container uses it to keep an encrypted database from being
+    /// restored unencrypted by accident, and treats `None` as the unsafe
+    /// answer each time: an unknown source is recorded as encrypted, an
+    /// unknown destination counts as plaintext. Internal to the backup engine
+    /// (compiled only with it) until M4 decides the public shape.
+    #[cfg(any(test, feature = "backup"))]
+    #[doc(hidden)]
+    fn encrypts_at_rest(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// The error every operation on a closed backend returns.
@@ -101,6 +135,22 @@ pub trait WriteTxn {
     /// Names of every table in the database, as seen from inside this write
     /// transaction. The read-side counterpart is [`ReadTxn::list_tables`].
     fn list_tables(&self) -> Result<Vec<String>, TalaDbError>;
+
+    /// Create `table` if it does not exist, without writing an entry.
+    ///
+    /// Restore needs it so a table with no entries survives (G-01): an empty
+    /// collection, or an index with nothing indexed yet, is a table whose
+    /// existence is the data. Nothing else changes: no key, no revision.
+    ///
+    /// Defaulted so a backend written outside TalaDB keeps compiling. The
+    /// default refuses rather than doing nothing, so a restore into such a
+    /// backend fails instead of silently dropping empty tables.
+    fn create_table(&mut self, table: &str) -> Result<(), TalaDbError> {
+        let _ = table;
+        Err(TalaDbError::InvalidOperation(
+            "this storage backend cannot create an empty table".into(),
+        ))
+    }
 
     /// Drop `table` and everything in it. Returns whether it existed.
     ///
@@ -304,8 +354,26 @@ pub struct RedbBackend {
     eventual: AtomicBool,
 }
 
+/// A redb builder with the page cache set when `cache_bytes` is given, after
+/// checking it against the supported range. `None` leaves redb's default.
+fn builder_with_cache(cache_bytes: Option<usize>) -> Result<redb::Builder, TalaDbError> {
+    let mut builder = Database::builder();
+    if let Some(bytes) = cache_bytes {
+        builder.set_cache_size(crate::config::validate_storage_cache_bytes(bytes)?);
+    }
+    Ok(builder)
+}
+
 impl RedbBackend {
     pub fn open(path: &Path) -> Result<Self, TalaDbError> {
+        Self::open_with_cache(path, None)
+    }
+
+    /// [`open`](Self::open) with a redb page cache of `cache_bytes`
+    /// ([`TalaDbConfig::storage_cache_bytes`](crate::TalaDbConfig::storage_cache_bytes)).
+    /// `None` is exactly `open`.
+    pub fn open_with_cache(path: &Path, cache_bytes: Option<usize>) -> Result<Self, TalaDbError> {
+        let builder = builder_with_cache(cache_bytes)?;
         // A database written before the redb 4 bump is in a format redb 4 refuses
         // outright. Bring it forward first — this is a no-op for a file that is
         // already current, and for one that does not exist yet.
@@ -316,7 +384,7 @@ impl RedbBackend {
         #[cfg(all(feature = "legacy-migration", not(target_arch = "wasm32")))]
         crate::migrate::migrate_file_if_needed(path)?;
 
-        let db = Database::create(path).map_err(|e| {
+        let db = builder.create(path).map_err(|e| {
             let msg = e.to_string();
             if crate::migrate::is_legacy_format_error(&msg) {
                 TalaDbError::Storage(crate::migrate::LEGACY_BACKEND_HELP.to_string())
@@ -332,7 +400,14 @@ impl RedbBackend {
     }
 
     pub fn open_in_memory() -> Result<Self, TalaDbError> {
-        let db = Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        Self::open_in_memory_with_cache(None)
+    }
+
+    /// [`open_in_memory`](Self::open_in_memory) with a redb page cache of
+    /// `cache_bytes`. `None` is exactly `open_in_memory`.
+    pub fn open_in_memory_with_cache(cache_bytes: Option<usize>) -> Result<Self, TalaDbError> {
+        let db = builder_with_cache(cache_bytes)?
+            .create_with_backend(redb::backends::InMemoryBackend::new())?;
         Ok(Self {
             db: Arc::new(RwLock::new(Some(db))),
             write_gate: Mutex::new(()),
@@ -344,20 +419,50 @@ impl RedbBackend {
     pub fn open_with_redb_backend<B: redb::StorageBackend + 'static>(
         backend: B,
     ) -> Result<Self, TalaDbError> {
+        Self::open_with_redb_backend_and_cache(backend, None)
+    }
+
+    /// [`open_with_redb_backend`](Self::open_with_redb_backend) with a redb
+    /// page cache of `cache_bytes`. `None` is exactly `open_with_redb_backend`.
+    pub fn open_with_redb_backend_and_cache<B: redb::StorageBackend + 'static>(
+        backend: B,
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
+        let builder = builder_with_cache(cache_bytes)?;
         // A custom backend (OPFS in the browser, anything host-supplied) has no
         // filesystem to copy and rename, so the migration that `open` performs is
         // not available here. Translate redb's "manual upgrade required", which
         // does not say *how*, into something the caller can act on.
+        let db = builder.create_with_backend(backend).map_err(|e| {
+            let msg = e.to_string();
+            if crate::migrate::is_legacy_format_error(&msg) {
+                TalaDbError::Storage(crate::migrate::LEGACY_BACKEND_HELP.to_string())
+            } else {
+                TalaDbError::from(e)
+            }
+        })?;
+        Ok(Self {
+            db: Arc::new(RwLock::new(Some(db))),
+            write_gate: Mutex::new(()),
+            eventual: AtomicBool::new(false),
+        })
+    }
+
+    /// Open a restore staging database in `file`, which the caller has just
+    /// created exclusively (empty), with a page cache of `cache_bytes`.
+    ///
+    /// Staging is written once, sequentially, and never read back except for
+    /// validation, so redb's 1 GiB default cache would only raise peak memory
+    /// (M0 R-03). The legacy-format migration is skipped: an empty file the
+    /// caller created has no legacy format to migrate.
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "backup")))]
+    pub(crate) fn create_staging(
+        file: std::fs::File,
+        cache_bytes: usize,
+    ) -> Result<Self, TalaDbError> {
         let db = Database::builder()
-            .create_with_backend(backend)
-            .map_err(|e| {
-                let msg = e.to_string();
-                if crate::migrate::is_legacy_format_error(&msg) {
-                    TalaDbError::Storage(crate::migrate::LEGACY_BACKEND_HELP.to_string())
-                } else {
-                    TalaDbError::from(e)
-                }
-            })?;
+            .set_cache_size(cache_bytes)
+            .create_file(file)?;
         Ok(Self {
             db: Arc::new(RwLock::new(Some(db))),
             write_gate: Mutex::new(()),
@@ -385,6 +490,11 @@ impl RedbBackend {
 }
 
 impl StorageBackend for RedbBackend {
+    #[cfg(any(test, feature = "backup"))]
+    fn encrypts_at_rest(&self) -> Option<bool> {
+        Some(false)
+    }
+
     fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>, TalaDbError> {
         let mut txn = self.begin_redb_write()?;
         // redb 4 removed `Durability::Eventual`, leaving `None` and `Immediate`.
@@ -425,6 +535,29 @@ impl StorageBackend for RedbBackend {
             txn,
             open: RefCell::new(HashMap::new()),
         }))
+    }
+
+    /// redb's `ReadTransaction` already owns its snapshot (it holds an `Arc`
+    /// to redb's storage, not a borrow of the `Database`), so this needs no
+    /// lifetime tricks: the same `begin_read`, wrapped in a type without the
+    /// per-transaction `Rc` table cache, which is what makes it `Send`.
+    ///
+    /// Like any redb read transaction it keeps redb's storage (the file
+    /// descriptor and the page cache) alive, and its pages pinned against
+    /// reuse, until dropped. After [`close`](Self::close) redb releases the
+    /// file lock and fails uncached reads, but the descriptor and cache stay
+    /// with the transaction. Owners must drop it promptly; the backup job
+    /// releases it on completion, failure, cancellation, and at once when its
+    /// database closes.
+    fn begin_owned_read(&self) -> Result<Box<dyn ReadTxn + Send>, TalaDbError> {
+        let txn = self
+            .db
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .ok_or_else(closed_error)?
+            .begin_read()?;
+        Ok(Box::new(OwnedRedbReadTxn { txn }))
     }
 
     fn compact(&self) -> Result<(), TalaDbError> {
@@ -614,6 +747,13 @@ impl WriteTxn for RedbWriteTxn {
         Ok(self.txn.delete_table(table_def(table)?)?)
     }
 
+    /// redb's `open_table` on a write transaction creates a missing table and
+    /// writes nothing into it.
+    fn create_table(&mut self, table: &str) -> Result<(), TalaDbError> {
+        self.txn.open_table(table_def(table)?)?;
+        Ok(())
+    }
+
     /// One `open_table` for the whole batch instead of one per key.
     fn get_many(&self, table: &str, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, TalaDbError> {
         match self.txn.open_table(table_def(table)?) {
@@ -767,6 +907,175 @@ impl ReadTxn for RedbReadTxn {
             Some(tbl) => Ok(tbl.len()?),
             None => Ok(0),
         }
+    }
+}
+
+/// A read transaction that owns its snapshot, for jobs that read across calls
+/// ([`StorageBackend::begin_owned_read`]).
+///
+/// Unlike [`RedbReadTxn`] it keeps no table cache: the cache's `Rc` handles
+/// are what make that type `!Send`, and a job opens each table once per step,
+/// where the ~2.3 µs `open_table` is noise. `RedbReadTxn`, on the query hot
+/// path, is left as it is.
+struct OwnedRedbReadTxn {
+    txn: redb::ReadTransaction,
+}
+
+impl OwnedRedbReadTxn {
+    fn table(&self, name: &str) -> Result<Option<RedbTable>, TalaDbError> {
+        match self.txn.open_table(table_def(name)?) {
+            Ok(tbl) => Ok(Some(tbl)),
+            Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+impl ReadTxn for OwnedRedbReadTxn {
+    fn list_tables(&self) -> Result<Vec<String>, TalaDbError> {
+        Ok(self
+            .txn
+            .list_tables()?
+            .map(|t| t.name().to_string())
+            .collect())
+    }
+
+    fn get(&self, table: &str, key: &[u8]) -> Result<Option<Vec<u8>>, TalaDbError> {
+        match self.table(table)? {
+            Some(tbl) => Ok(tbl.get(key)?.map(|v| v.value().to_vec())),
+            None => Ok(None),
+        }
+    }
+
+    fn range(
+        &self,
+        table: &str,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+    ) -> Result<KvPairs, TalaDbError> {
+        let mut out = Vec::new();
+        self.scan(table, start, end, &mut |k, v| {
+            out.push((k.to_vec(), v.to_vec()));
+            Ok(ScanFlow::Continue)
+        })?;
+        Ok(out)
+    }
+
+    fn scan(
+        &self,
+        table: &str,
+        start: Bound<&[u8]>,
+        end: Bound<&[u8]>,
+        f: ScanFn<'_>,
+    ) -> Result<(), TalaDbError> {
+        let Some(tbl) = self.table(table)? else {
+            return Ok(());
+        };
+        for entry in tbl.range::<&[u8]>((start, end))? {
+            let (k, v) = entry?;
+            if f(k.value(), v.value())? == ScanFlow::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_all(&self, table: &str) -> Result<KvPairs, TalaDbError> {
+        self.range(table, Bound::Unbounded, Bound::Unbounded)
+    }
+
+    fn count_entries(&self, table: &str) -> Result<u64, TalaDbError> {
+        use redb::ReadableTableMetadata;
+        match self.table(table)? {
+            Some(tbl) => Ok(tbl.len()?),
+            None => Ok(0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod owned_read_tests {
+    use super::*;
+
+    /// Gate A, compile time: the owned transaction is `Send + 'static`, so a
+    /// job holding it can move between threads and outlive the call that
+    /// began it. (The trait's return type already guarantees this; the test
+    /// pins the signature against an accidental change.)
+    #[test]
+    fn owned_read_is_send_and_static() {
+        fn assert_send_static<T: Send + 'static>(_: &T) {}
+        let backend = RedbBackend::open_in_memory().expect("open");
+        let txn = backend.begin_owned_read().expect("owned read");
+        assert_send_static(&txn);
+    }
+
+    /// Gate A, runtime: the owned transaction sees exactly the commits before
+    /// it began, keeps seeing them after later commits, after the backend
+    /// value that created it is dropped, and from another thread.
+    #[test]
+    fn owned_read_keeps_one_snapshot_across_threads_and_backend_drop() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("owned.redb");
+        let backend = RedbBackend::open(&path).expect("open");
+        let mut w = backend.begin_write().expect("w");
+        w.put("t", b"a", b"1").expect("put");
+        w.commit().expect("commit");
+
+        let txn = backend.begin_owned_read().expect("owned read");
+        let mut w = backend.begin_write().expect("w");
+        w.put("t", b"b", b"2").expect("put");
+        w.commit().expect("commit");
+        drop(backend);
+
+        let seen = std::thread::spawn(move || {
+            let n = txn.count_entries("t").expect("count");
+            let a = txn.get("t", b"a").expect("get");
+            let b = txn.get("t", b"b").expect("get");
+            (n, a, b)
+        })
+        .join()
+        .expect("thread");
+        assert_eq!(seen, (1, Some(b"1".to_vec()), None));
+    }
+
+    /// `close` refuses new owned reads, like every other operation.
+    #[test]
+    fn owned_read_refused_after_close() {
+        let backend = RedbBackend::open_in_memory().expect("open");
+        backend.close().expect("close");
+        let err = backend.begin_owned_read().err().expect("refused");
+        assert!(err.to_string().contains("closed"), "{err}");
+    }
+
+    /// A backend that does not override the method refuses instead of
+    /// handing out something borrowed.
+    #[test]
+    fn default_owned_read_refuses() {
+        struct Custom(RedbBackend);
+        impl StorageBackend for Custom {
+            fn begin_write(&self) -> Result<Box<dyn WriteTxn + '_>, TalaDbError> {
+                self.0.begin_write()
+            }
+            fn begin_read(&self) -> Result<Box<dyn ReadTxn + '_>, TalaDbError> {
+                self.0.begin_read()
+            }
+        }
+        let custom = Custom(RedbBackend::open_in_memory().expect("open"));
+        assert!(custom.begin_owned_read().is_err());
+    }
+
+    /// `create_table` makes an empty table visible to readers and writes no
+    /// entry.
+    #[test]
+    fn create_table_writes_no_entry() {
+        let backend = RedbBackend::open_in_memory().expect("open");
+        let mut w = backend.begin_write().expect("w");
+        w.create_table("docs::empty").expect("create");
+        w.create_table("docs::empty").expect("create is idempotent");
+        w.commit().expect("commit");
+        let r = backend.begin_read().expect("r");
+        assert_eq!(r.list_tables().expect("list"), ["docs::empty"]);
+        assert_eq!(r.count_entries("docs::empty").expect("count"), 0);
     }
 }
 

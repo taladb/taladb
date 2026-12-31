@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>TalaDB storage cache benchmark</title></head>
+<body>
+  <pre id="log">Starting…</pre>
+  <script type="module">
+    const log = document.querySelector('#log')
+    const post = (kind, body) => fetch(`/__bench/${kind}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).catch(() => {})
+    const q = new URLSearchParams(location.search)
+    const w = new Worker('./storage-cache.worker.js', { type: 'module' })
+    w.onmessage = ({ data }) => {
+      if (data.progress) { log.textContent += `\n${data.progress}`; post('progress', { msg: data.progress }) }
+      else if (data.error) post('error', { error: data.error })
+      else post('result', { ...data.result, ua: navigator.userAgent })
+    }
+    w.onerror = (e) => post('error', { error: `worker error: ${e.message}` })
+    const cache = q.get('cache')
+    w.postMessage({ op: 'run', dataset: q.get('dataset'), cacheBytes: cache && cache !== 'default' ? Number(cache) * 1024 * 1024 : null,
+      iters: Number(q.get('iters') ?? 50), backup: q.get('backup') === '1' })
+  </script>
+</body>
+</html>

@@ -19,11 +19,15 @@ workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
-taladb-core = { package = "taladb", path = "../../core", features = ["vector-hnsw", "encryption"] }
+# `backup` (v0.14.0 M4-C): the authenticated TDBK jobs and the shared native
+# file layer (`taladb::backup::files`), as the FFI uses them.
+taladb-core = { package = "taladb", path = "../../core", features = ["vector-hnsw", "encryption", "backup"] }
 napi = { version = "2.16", features = ["async", "serde-json"] }
 napi-derive = "2.16"
 serde_json = "1.0"
 tokio = { version = "1.28", features = ["full"] }
+# Already in the tree through taladb-core; no new crate. Wipes backup keys.
+zeroize = "1.9"
 
 [build-dependencies]
 napi-build = "2.1"

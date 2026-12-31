@@ -1,4 +1,56 @@
 import { createVectorClient, vectorIndexRequest } from './vector-client';
+import {
+  runBackup,
+  runInspect,
+  runRestore,
+  runVerify,
+  unsupportedBackup,
+  type BackupHeaderInfo,
+  type BackupSource,
+  type RestoreBackupOptions,
+  type RestoredBackup,
+  type ToolWorker,
+  type VerifiedBackup,
+  type VerifyBackupOptions,
+} from './browser-backup';
+import {
+  runNativeBackup,
+  runNativeInspect,
+  runNativeRemoveBackupFile,
+  runNativeRestore,
+  runNativeVerify,
+  type NativeBackupFile,
+  type NativeRestoreBackupOptions,
+  type NativeRestoredBackup,
+} from './native-backup';
+import {
+  runNodeBackup,
+  runNodeInspect,
+  runNodeRemoveBackupFile,
+  runNodeRestore,
+  runNodeVerify,
+  type NodeBackupModule,
+} from './node-backup';
+export type {
+  BackupArtifact,
+  BackupHeaderInfo,
+  BackupKeyOptions,
+  BackupManifestInfo,
+  BackupOptions,
+  BackupProgress,
+  BackupSource,
+  RestoreBackupOptions,
+  RestoredBackup,
+  VerifiedBackup,
+  VerifyBackupOptions,
+} from './browser-backup';
+export type {
+  NativeBackupArtifact,
+  NativeBackupFile,
+  NativeBackupOptions,
+  NativeRestoreBackupOptions,
+  NativeRestoredBackup,
+} from './native-backup';
 export { createVectorClient } from './vector-client';
 export type { MemoryPressure, VectorCacheStats, VectorClient, VectorQuantization, VectorGraphOptions, VectorQueryOptions, VectorRebuildOptions, VectorBuildProgress, VectorIndexStatus, VectorQueryResult, VectorRecall } from './vector-client';
 import type {
@@ -582,12 +634,17 @@ class WorkerProxy {
     this.port.start?.();
   }
 
-  send<T = unknown>(op: string, args: Record<string, unknown> = {}): Promise<T> {
+  send<T = unknown>(op: string, args: Record<string, unknown> = {}, transfer: Transferable[] = []): Promise<T> {
     if (this.dead) return Promise.reject(this.dead);
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      this.port.postMessage({ id, op, ...args });
+      try {
+        this.port.postMessage({ id, op, ...args }, transfer);
+      } catch (e) {
+        this.pending.delete(id);
+        reject(e);
+      }
     });
   }
 
@@ -721,6 +778,7 @@ async function createInMemoryBrowserDB(
     collection: <T extends Document>(name: string, opts?: CollectionOptions<T>) => wrapCollection<T>(name, opts),
     compact: async () => {},
     close: async () => {},
+    backup: async () => { throw unsupportedBackup(); },
     // Each tab holds its own isolated in-memory database and forwards nothing,
     // so every tab is authoritative for the only data it can see. Two tabs both
     // reporting `true` is correct here — they share no state to duplicate.
@@ -1019,6 +1077,11 @@ async function createBrowserDB(
     };
   }
 
+  // Backups this tab is running. `close` ends them, and lets the worker answer
+  // what became of their partial files, before the worker goes.
+  const backups = new Set<Promise<unknown>>();
+  let closing = false;
+
   // Not annotated `: TalaDB` so the extra `listCollectionNames` (not part of
   // the public interface) doesn't trip the excess-property check. Structurally
   // still a TalaDB.
@@ -1028,7 +1091,25 @@ async function createBrowserDB(
     flush: async () => { await proxy.send<void>('flush'); },
     isPrimary: () => proxy.send<boolean>('isPrimary'),
     storageInfo: () => proxy.send<Awaited<ReturnType<NonNullable<TalaDB['storageInfo']>>>>('capabilities'),
+    // Runs in the storage owner's worker (any tab may start it), one bounded
+    // step per queue turn, so reads and writes interleave with it.
+    backup: async (options: Parameters<NonNullable<TalaDB['backup']>>[0]) => {
+      const job = runBackup(proxy, options, () => closing);
+      const settled = job.then(() => {}, () => {}).finally(() => backups.delete(settled));
+      backups.add(settled);
+      // Awaited, not returned as is: `job` counts as handled above, and a failure
+      // that the application ignores must still be an unhandled rejection.
+      return await job;
+    },
     close: async () => {
+      closing = true;
+      if (backups.size > 0) {
+        // Each ends within a step. Bounded: another tab may own the storage,
+        // and be gone.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([Promise.all(backups), new Promise((r) => { timer = setTimeout(r, 5_000); })]);
+        clearTimeout(timer);
+      }
       channel?.close();
       try {
         await proxy.send<void>('close');
@@ -1061,6 +1142,16 @@ async function createBrowserDB(
 // Node.js adapter (wraps @taladb/node native module)
 // ============================================================
 
+/**
+ * Load `@taladb/node`. The ignore comments are load-bearing, and only for
+ * bundlers; see the note in {@link createNodeDB}.
+ */
+async function loadNodeModule(): Promise<Record<string, any>> {
+  // eslint-disable-next-line @typescript-eslint/ban-ts-comment
+  // @ts-ignore — types generated by `napi build`; not available until package is built
+  return import(/* webpackIgnore: true */ /* turbopackIgnore: true */ '@taladb/node');
+}
+
 async function createNodeDB(
   dbName: string,
   webhook: WebhookDispatcher | null,
@@ -1085,15 +1176,14 @@ async function createNodeDB(
   //
   // Node itself ignores them and imports normally, so real Node usage is
   // unaffected.
-  // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-  // @ts-ignore — types generated by `napi build`; not available until package is built
-  const native = await import(/* webpackIgnore: true */ /* turbopackIgnore: true */ '@taladb/node');
+  const native = await loadNodeModule();
   // napi-rs normalizes the Rust struct `TalaDBNode` to the JS class `TalaDbNode`;
   // accept both so a future regeneration can't silently break openDB again.
   const TalaDBNode = (native as Record<string, any>).TalaDbNode ?? (native as Record<string, any>).TalaDBNode;
   if (!TalaDBNode) throw new Error('@taladb/node loaded but exports no TalaDbNode class — rebuild the native module');
   const configJson = config !== undefined ? JSON.stringify(config) : null;
   const db = TalaDBNode.open(dbName, configJson, passphrase ?? null);
+  let closed = false;
 
   function wrapCollection<T extends Document>(name: string, opts?: CollectionOptions<T>): Collection<T> {
     const col = db.collection(name);
@@ -1167,10 +1257,12 @@ async function createNodeDB(
     collection: <T extends Document>(name: string, opts?: CollectionOptions<T>) => wrapCollection<T>(name, opts),
     compact: async () => db.compact(),
     // Releases the native file handle/lock (no-op on older .node binaries).
-    close: async () => db.close?.(),
+    close: async () => { closed = true; return db.close?.(); },
     flush: db.flush ? async () => { db.flush(); } : undefined,
     // One process owns the file — there is no other tab to defer to.
     isPrimary: async () => true,
+    backup: async (options: Parameters<TalaDB['backup']>[0]) =>
+      runNodeBackup(db, native as NodeBackupModule, options, () => closed),
     listCollectionNames: async () => db.listCollectionNames(),
   };
   if (migrations?.length) {
@@ -1348,6 +1440,7 @@ async function createNativeDB(
         : undefined,
     // One process owns the file — there is no other tab to defer to.
     isPrimary: async () => true,
+    backup: async (options) => runNativeBackup(native, options, () => closed),
   };
   if (migrations?.length) {
     // Feature-detected: the JSI HostObject exposes these once the native glue
@@ -1485,6 +1578,102 @@ export interface OpenDBOptions {
    * JSON to `TalaDBModule.initialize`.
    */
   durability?: DurabilityConfig;
+}
+
+// ============================================================
+// Backup tools: verify, inspect, restore (browser, v0.14.0 M4-A)
+// ============================================================
+
+/** A fresh worker for one backup tool job; terminated when the job ends. */
+function spawnToolWorker(): ToolWorker {
+  const workerUrl = new URL('@taladb/web/worker/taladb.worker.js', import.meta.url);
+  const worker = new Worker(workerUrl, { type: 'module', name: 'taladb-backup' });
+  const proxy = new WorkerProxy(worker);
+  worker.onerror = (e: ErrorEvent) => {
+    proxy.abort(new Error(`taladb backup worker error: ${e.message ?? 'unknown'}`));
+  };
+  return {
+    port: proxy,
+    terminate: () => {
+      worker.terminate();
+      proxy.abort(new Error('taladb backup worker closed'));
+    },
+  };
+}
+
+/** Browser (a Blob or stream), React Native or Node.js (a native file), else unsupported. */
+function backupPlatform(): Platform {
+  const platform = detectPlatform();
+  if (platform === 'react-native' || platform === 'node') return platform;
+  if (platform !== 'browser' || typeof Worker === 'undefined') throw unsupportedBackup();
+  return platform;
+}
+
+/**
+ * Restore an encrypted backup (`.tdbk`) into a **new** database whose name is
+ * generated for it, and return that name. It never chooses or reuses an
+ * existing database's name and never merges into one: the new name has 128
+ * random bits, and TalaDB's cooperative lock and absence checks guard its
+ * publication (see the guide for the narrow window this leaves against code
+ * that ignores TalaDB's lock). Open the
+ * result with `openDB(restored.name, { passphrase })` when the application
+ * decides to. PROVISIONAL (v0.14.0).
+ *
+ * @example
+ * const restored = await restoreBackup(file, { passphrase, destination: { passphrase: dbPass } });
+ * const db = await openDB(restored.name, { passphrase: dbPass });
+ */
+export async function restoreBackup(source: BackupSource, options: RestoreBackupOptions): Promise<RestoredBackup>;
+/**
+ * React Native and Node.js: restore a native `.tdbk` file into a new
+ * database named `restored-…`. React Native: in the database directory (or
+ * `directory`); open it with `TalaDBModule.initialize(restored.name, config)`.
+ * Node.js: in `directory` (required); open it with `openDB(restored.path)`.
+ */
+export async function restoreBackup(source: NativeBackupFile, options: NativeRestoreBackupOptions): Promise<NativeRestoredBackup>;
+export async function restoreBackup(
+  source: BackupSource | NativeBackupFile,
+  options: RestoreBackupOptions | NativeRestoreBackupOptions,
+): Promise<RestoredBackup | NativeRestoredBackup> {
+  const platform = backupPlatform();
+  if (platform === 'react-native') return runNativeRestore(source as NativeBackupFile, options);
+  if (platform === 'node') return runNodeRestore(await loadNodeModule(), source as NativeBackupFile, options);
+  return runRestore(spawnToolWorker, source as BackupSource, options);
+}
+
+/**
+ * Authenticate an artifact completely and check its structure, writing
+ * nothing. Does not prove every document is semantically valid; restore
+ * keeps the engine's own checks. PROVISIONAL (v0.14.0).
+ */
+export async function verifyBackup(source: BackupSource | NativeBackupFile, options: VerifyBackupOptions): Promise<VerifiedBackup> {
+  const platform = backupPlatform();
+  if (platform === 'react-native') return runNativeVerify(source as NativeBackupFile, options);
+  if (platform === 'node') return runNodeVerify(await loadNodeModule(), source as NativeBackupFile, options);
+  return runVerify(spawnToolWorker, source as BackupSource, options);
+}
+
+/**
+ * React Native and Node.js: delete a backup file (an artifact, or a
+ * downloaded copy once restored). Removes only a `*.tdbk` or
+ * `*.tdbk.partial` regular file whose content is a TalaDB backup or the
+ * beginning of one (it starts with the `TDBK` signature, or is empty); any
+ * other file is refused, whatever its name. In a browser, use
+ * `artifact.remove()`. PROVISIONAL.
+ */
+export async function removeBackupFile(file: NativeBackupFile): Promise<boolean> {
+  const platform = detectPlatform();
+  if (platform === 'react-native') return runNativeRemoveBackupFile(file);
+  if (platform === 'node') return runNodeRemoveBackupFile(await loadNodeModule(), file);
+  throw unsupportedBackup();
+}
+
+/** Read an artifact's header only. Unauthenticated; use `verifyBackup` to rely on anything. */
+export async function inspectBackup(source: BackupSource | NativeBackupFile): Promise<BackupHeaderInfo> {
+  const platform = backupPlatform();
+  if (platform === 'react-native') return runNativeInspect(source as NativeBackupFile);
+  if (platform === 'node') return runNodeInspect(await loadNodeModule(), source as NativeBackupFile);
+  return runInspect(spawnToolWorker, source as BackupSource);
 }
 
 /**

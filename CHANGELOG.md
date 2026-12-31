@@ -58,7 +58,7 @@ A reliability release. No new features, no format change.
 
 ### Known limitations
 
-- The Swift and Kotlin packages do not yet report the new `close()` error.
+- Swift and Kotlin: `close()` does not report the new error. From taladb-swift and taladb-android 0.3.0, `closeChecked()` does.
 - React Native was tested with 0.83 (New Architecture) on an iOS simulator and an Android emulator, not on devices. 0.73–0.75 were not tested.
 - Browsers were tested in Chrome, Firefox, WebKit and Safari 27 on macOS, not Safari on iOS.
 

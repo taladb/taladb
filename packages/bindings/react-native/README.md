@@ -12,12 +12,12 @@ React Native module for TalaDB — embedded local-first storage via JSI TurboMod
 - TalaDB's Rust core compiled to a static library for iOS and Android
 - JSI HostObject bridge — calls go directly from JS to C++ to Rust with no JSON serialization on the hot path
 - No Bridge/async overhead for local reads
-- Data stored in the app's private documents directory (sandboxed, backed up by OS)
+- Data stored in the app's private storage, which the operating system does **not** back up: Application Support on iOS (excluded from iCloud and device backup), `noBackupFilesDir` on Android (excluded from Auto Backup). To keep a copy off the device, make an [encrypted backup](https://taladb.dev/guide/backup#react-native) and upload it from your app. TalaDB never uploads a backup by itself
 
 ## Requirements
 
-- React Native 0.73+
-- iOS 15+ / Android API 24+
+- React Native 0.73+ with the New Architecture
+- iOS 15.0+ / Android API 24+
 
 ## Installation
 
@@ -31,9 +31,11 @@ pnpm add taladb @taladb/react-native
 cd ios && pod install
 ```
 
+React Native 0.73 to 0.75 need two more settings: see [Enable the New Architecture](https://taladb.dev/guide/react-native#enable-the-new-architecture).
+
 ### Android
 
-No extra setup required — the `.so` library is bundled automatically via Gradle.
+The `.so` library is bundled automatically via Gradle. Your app needs `minSdkVersion` 24 or higher and NDK r27, which older React Native templates do not set: see the [guide](https://taladb.dev/guide/react-native#android).
 
 ## Usage
 
@@ -87,7 +89,7 @@ C++ HostObject (TalaDBHostObject.cpp)
 Rust static library (taladb engine)
         │
         ▼
-redb B-tree (app documents directory)
+redb B-tree (app-private storage, not backed up by the OS)
 ```
 
 ## Building from source

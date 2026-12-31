@@ -38,6 +38,9 @@ rust-version = "1.90"
 # forces the React Native FFI to mark each pointer dereference at its call site
 # rather than inheriting a blanket exemption from the function signature.
 unsafe_op_in_unsafe_fn = "deny"
+# `cargo fuzz` builds every crate with `--cfg fuzzing`; the backup container's
+# deterministic test sealer is compiled only for tests and fuzzing.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 # NOTE: `unreachable_pub` is deliberately absent. `#[wasm_bindgen]` requires the
 # functions it exports to be literally `pub`, but they are not reachable through
 # the crate root, so the lint fires on every binding and its suggested fix

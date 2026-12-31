@@ -716,6 +716,64 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 403);
     }
 
+    // ── Malformed requests ─────────────────────────────────────────────────────
+
+    /// Sends raw bytes, because `reqwest` refuses to build malformed requests.
+    /// Returns whatever the server answered before it closed the connection.
+    fn send_raw(port: u16, request: &str) -> String {
+        use std::io::{Read, Write};
+
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = Vec::new();
+        // A reset or a timeout leaves `answer` short; the caller's assertion reports it.
+        let _ = stream.read_to_end(&mut answer);
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    /// RUSTSEC-2026-0730: the body length must not depend on who reads the request.
+    #[test]
+    fn rejects_transfer_encoding_that_is_not_chunked() {
+        let srv = TestServer::new(&[]);
+        let answer = send_raw(
+            srv.port,
+            "GET /api/collections HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Transfer-Encoding: identity\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(answer.starts_with("HTTP/1.1 400 "), "got: {answer:?}");
+    }
+
+    /// RUSTSEC-2026-0729: a lone LF must not reach the application in a header.
+    #[test]
+    fn rejects_bare_line_feed_in_header() {
+        let srv = TestServer::new(&[]);
+        let answer = send_raw(
+            srv.port,
+            "GET /api/collections HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             X-Test: a\nX-Injected: b\r\n\r\n",
+        );
+        assert!(answer.starts_with("HTTP/1.1 400 "), "got: {answer:?}");
+    }
+
+    /// `tiny_http` before 0.12.1 allocated the declared length of an unread body,
+    /// so one request could end the process.
+    #[test]
+    fn survives_huge_declared_content_length() {
+        let srv = TestServer::new(&[]);
+        send_raw(
+            srv.port,
+            &format!(
+                "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+                usize::MAX
+            ),
+        );
+        assert_eq!(srv.get("/api/collections").status(), 200);
+    }
+
     #[test]
     fn unknown_route_returns_404() {
         let srv = TestServer::new(&[]);

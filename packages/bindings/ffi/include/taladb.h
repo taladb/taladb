@@ -429,9 +429,15 @@ void taladb_job_cancel(struct TalaDbJob *job);
 /**
  * Start a bounded JSON operation on a background worker.
  *
+ * `handle` may be NULL only for the handle-less backup operations
+ * (`inspectBackup`, `verifyBackup`, `restoreBackup`, `toolJobStatus`,
+ * `toolJobCancel`, `removeBackupArtifact`; v0.14.0). Any other operation
+ * with a NULL handle fails with "database handle is null", as before.
+ *
  * # Safety
- * The handle must be live; both strings must be valid NUL-terminated UTF-8
- * for this call. All arguments are copied before returning.
+ * The handle must be live or NULL; both strings must be valid
+ * NUL-terminated UTF-8 for this call. All arguments are copied before
+ * returning.
  */
 struct TalaDbJob *taladb_call_start(struct TalaDbHandle *handle,
                                     const char *op,
@@ -448,6 +454,10 @@ struct TalaDbJob *taladb_call_start(struct TalaDbHandle *handle,
  * it on a background executor — this reaches every operation in the dispatch
  * table, including ones with no dedicated export (`listIndexes`,
  * `vectorCommand`), without a job handle to poll.
+ *
+ * `handle` may be NULL only for the handle-less backup operations listed at
+ * [`taladb_call_start`]; any other operation then fails with "database
+ * handle is null", as before.
  */
 char *taladb_call(struct TalaDbHandle *handle, const char *op, const char *args_json);
 

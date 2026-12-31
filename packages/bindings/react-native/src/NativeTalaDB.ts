@@ -32,6 +32,13 @@ export interface Spec extends TurboModule {
   /** Close the database and flush all pending writes. */
   close(): Promise<void>;
 
+  /**
+   * Install `global.__TalaDBTools__`, the handle-less backup entry (verify,
+   * restore, inspect, job status and cancel), without opening a database.
+   * `initialize` installs it too. v0.14.0.
+   */
+  installBackupTools(): Promise<void>;
+
   // ------------------------------------------------------------------
   // Collection CRUD — all methods are synchronous via JSI
   // ------------------------------------------------------------------

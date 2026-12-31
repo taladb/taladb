@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "main": "../../dist/backup-node.js",
+  "module": "../../dist/backup-node.mjs",
+  "types": "../../dist/backup-node.d.ts"
+}

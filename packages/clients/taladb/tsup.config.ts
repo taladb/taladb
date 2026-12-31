@@ -3,6 +3,32 @@ import { defineConfig } from 'tsup'
 
 export default defineConfig([
   // -------------------------------------------------------------------------
+  // `taladb/backup` — the backup transport (v0.14.0, provisional). One neutral
+  // build for every runtime: it imports nothing, so it can never pull in the
+  // engine, js-yaml or a Node built-in. `pnpm pack` checks rely on that; keep
+  // it import-free.
+  // -------------------------------------------------------------------------
+  {
+    entry: { backup: 'src/backup/index.ts' },
+    format: ['esm', 'cjs'],
+    dts: true,
+    outDir: 'dist',
+    platform: 'neutral',
+    target: 'es2020',
+  },
+  // `taladb/backup/node` — Node only: a node:http fetch for large uploads
+  // (Node's built-in fetch retains streamed request bodies). Never imported by
+  // `taladb/backup` itself, so browser and React Native bundles never see it.
+  {
+    entry: { 'backup-node': 'src/backup/node.ts' },
+    format: ['esm', 'cjs'],
+    dts: true,
+    outDir: 'dist',
+    platform: 'node',
+    target: 'node18',
+  },
+
+  // -------------------------------------------------------------------------
   // Node.js build — CJS + ESM with full config loader (js-yaml included)
   // -------------------------------------------------------------------------
   {

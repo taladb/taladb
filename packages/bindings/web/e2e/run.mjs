@@ -124,6 +124,13 @@ try {
     all.push(...r.results);
     await page.close();
   }
+  if (want('10')) {
+    console.log('\n── Phase 10: encrypted backup and restore ───────────────');
+    const { run } = await import('./phase10-backup.mjs');
+    const r = createRunner('backup');
+    await run(browser, r);
+    all.push(...r.results);
+  }
 } catch (error) {
   fatal = true;
   console.error('Browser harness failed:', error);

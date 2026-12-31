@@ -1,6 +1,6 @@
 //! S1 (v0.13.2 M4): opening an encrypted database the wrong way — without its
 //! passphrase, with the wrong one, or a plaintext database *with* one — must be
-//! refused before anything is written, and the correct passphrase must still
+//! refused before TalaDB writes anything, and the correct passphrase must still
 //! open the database afterwards.
 //!
 //! The defect this pins: a plain open read the encrypted schema-version record

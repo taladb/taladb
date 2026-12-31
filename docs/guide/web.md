@@ -22,8 +22,24 @@ core used on every other platform. Data is persisted to the
 | Feature | Chrome | Firefox | Safari |
 |---|---|---|---|
 | WASM + SIMD (required to load) | 91+ | 89+ | 16.4+ |
-| OPFS (fastest persistence) | 91+ | 111+ | 16.4+ |
-| IndexedDB fallback (persistence without OPFS) | 91+ | 89+ | 16.4+ |
+| OPFS (fastest persistence) | 109+ | 114+ | 16.4+ |
+| IndexedDB fallback (persistence without OPFS) | 91–101 | – | – |
+
+These minimums come from the browser features TalaDB needs. They do not mean
+that every version was tested. What was tested:
+
+| Browser | Minimum | Oldest tested | Newest tested |
+|---|---|---|---|
+| Chrome (OPFS) | 109 | 109 | 159 |
+| Edge (OPFS) | 109 | Not tested | Not tested |
+| Firefox (OPFS) | 114 | 114 | 162 |
+| Safari (OPFS) | 16.4 | 18.2, in an iOS simulator | 27 |
+| Chrome (IndexedDB fallback) | 91 | 100 | 100 |
+| Chrome on Android, backup and restore | 132 | 162, in an emulator | 162, in an emulator |
+
+Edge uses the same engine as Chrome, so its minimums are Chrome's. The oldest
+versions had a short test (write, reopen, back up, restore), the newest ones the full
+browser suite.
 
 The module is built with WebAssembly SIMD (`+simd128`), which the vector
 scoring loops rely on — without it the browser runs them scalar and vector
@@ -32,19 +48,99 @@ at all on an engine that lacks it, so SIMD support, not OPFS, sets the floor in
 every row above. Safari gained it in 16.4; Chrome in 91 and Firefox in 89, both
 of which predate their OPFS support.
 
+**Chrome 102–108 (and browsers built on them) cannot open a database.** Versions
+102–107 have an early form of the OPFS access handle whose methods are
+asynchronous, and 108 is not supported either. `openDB` fails with an error, and
+works again once the browser is updated. **Firefox 89–113 cannot either**:
+TalaDB runs in a module worker, which Firefox supports from 114.
+
 On browsers without OPFS, TalaDB automatically falls back to an
 IndexedDB-backed in-memory database. Data still persists across page reloads.
 By default each write is acknowledged only after its snapshot is written to
 IndexedDB. With `flush_every_write: false`, snapshots are written on a short
-timer (`flush_ms`, default 500 ms) so bulk inserts stay fast.
+timer (`flush_ms`, default 500 ms) so bulk inserts stay fast. Encrypted
+backup and restore work on the fallback within its 32 MiB limit, without an
+encrypted destination (see [Browsers without OPFS](./backup.md#browsers-without-opfs-indexeddb-fallback)).
 
 The fallback is used only when the browser has no OPFS API. When the API is
 there but the browser refuses to store data in it, `openDB` fails with the
 browser's error instead of switching to IndexedDB, because a different backend
 would silently open a different (empty) database. We have seen this in WebKit
 sessions without persistent storage, such as an automated browser's temporary
-profile ("The operation failed for an unknown transient reason"); private
-browsing windows may behave the same way.
+profile ("The operation failed for an unknown transient reason") and in Firefox
+private windows ("Security error when calling GetDirectory").
+
+### When a browser gains OPFS
+
+TalaDB picks the backend each time it opens a database, and never moves data
+from one to the other. A database made in the IndexedDB fallback therefore
+**looks empty after the browser is updated to a version with OPFS** (for
+example, Chrome 101 to a current version): `openDB` creates a new, empty OPFS
+database with the same name. Nothing is lost. The old data stays in the
+IndexedDB database `taladb`, object store `snapshots`, under the database's name.
+
+- `(await db.storageInfo()).storage` says which backend is in use: `'opfs'` or
+  `'indexeddb'`. If your users may have used the fallback, record it, and check
+  for an old snapshot when it changes to `'opfs'`.
+- The simplest safe path is a backup made while the fallback is still in use
+  (`db.backup()`), restored with `restoreBackup()` after the update.
+- After the update, copy the documents out of the old snapshot, before your app
+  writes to the new database:
+
+```ts
+import init, { TalaDBWasm } from '@taladb/web'
+import { openDB } from 'taladb'
+
+const idb = await new Promise<IDBDatabase>((resolve, reject) => {
+  const req = indexedDB.open('taladb', 1)
+  // TalaDB's own layout. Without this, a browser that never used the fallback
+  // would get an empty database that the fallback cannot use later.
+  req.onupgradeneeded = () => req.result.createObjectStore('snapshots')
+  req.onsuccess = () => resolve(req.result)
+  req.onerror = () => reject(req.error)
+})
+const snapshot = await new Promise<Uint8Array | undefined>((resolve, reject) => {
+  const req = idb.transaction('snapshots').objectStore('snapshots').get('notes.db')
+  req.onsuccess = () => resolve(req.result)
+  req.onerror = () => reject(req.error)
+})
+idb.close()
+
+if (snapshot) {
+  await init()
+  const old = TalaDBWasm.openWithSnapshot(snapshot)
+  const db = await openDB('notes.db')
+  // Once per collection. Document ids are kept. Create your indexes again.
+  await db.collection('notes').insertMany(old.collection('notes').find(null))
+}
+```
+
+One `insertMany` accepts at most 32 MiB, so split a large collection into
+batches. `Bytes` values, which only a backup from another platform can contain,
+do not survive this copy: use a backup for those. Compare the document counts
+before you delete the old snapshot. The IndexedDB
+database `taladb` holds the snapshots of all your fallback databases, so delete
+only the one key, not the whole database.
+
+
+## Storage cache
+
+The storage engine keeps recently read pages in a cache. In the browser it is **128 MiB** per database unless you set it:
+
+```ts
+const db = await openDB('notes', { config: { storage_cache_bytes: 256 * 1024 * 1024 } })
+```
+
+It is fixed when the database opens, from 1 MiB to 1 GiB. It is separate from `vector_cache_bytes`, which holds decoded vectors and graph nodes.
+
+What the size trades, measured on a desktop:
+
+- **Up to about 300 MB of data**, 128 MiB read about as fast as the engine's own 1 GiB ceiling for exact vector search and BM25, but with about 300 MB, HNSW and hybrid search were roughly 8–20% slower in WebKit and Firefox (approximate: one computer under varying load, busiest runs left out). Smaller caches mainly slow down exact vector search, which reads every vector. With 10,000 vectors of 768 dimensions, exact search was as fast with 64 MiB as with 128 MiB; with 32 MiB it was about 2.6× slower in Chrome, WebKit and Safari and 11× in Firefox.
+- **With 20,000 such vectors**, 64 MiB made exact search about 4× slower than 128 MiB in Chrome and WebKit, and roughly 10–25× in Firefox. In these two tests, a cache of about 2.2 times the raw vector size (count × dimensions × 4 bytes) was enough, and one of about 1.1 times was not. HNSW and hybrid search usually slowed down less, but still by up to about 3× in some runs with 32 or 64 MiB.
+- **Much larger databases** read big scans from storage more often. On a 2 GB database, an exact vector search over 100,000 768-dimension vectors took about 0.4 s with 128 MiB and 0.1 s with 1 GiB. If you search such databases exactly and the device has the memory, raise `storage_cache_bytes`. HNSW search reads far fewer vectors per query; it was not measured at that size.
+- **Memory.** The cache is a ceiling that fills as pages are read. A backup reads the whole database, so with a 1 GiB ceiling it can add up to 1 GiB of memory inside the browser's 4 GiB WebAssembly address space. With 128 MiB it adds about 128 MiB.
+
+On Node.js and React Native, the default stays the engine's 1 GiB ceiling.
 
 ## Installation
 
@@ -554,9 +650,9 @@ but the browser decides how long the data stays:
   only for installed or frequently used sites, and it does not stop the user
   from clearing data. TalaDB does not call it; call it from your page (it is
   not available in workers) and check `navigator.storage.persisted()`.
-- **Keep a copy of data you cannot lose.** Sync it to a server, or export it
-  (for example with `find()` per collection) to a file the user keeps. The
-  browser is the only copy of any data you do not back up.
+- **Keep a copy of data you cannot lose.** Sync it to a server, or make an
+  [encrypted backup](./backup.md) with `db.backup()` and keep the file outside
+  the browser. The browser is the only copy of any data you do not back up.
 
 ## Change webhook
 
@@ -656,8 +752,8 @@ Snapshot export lives on the raw `@taladb/web` WASM handle, not on the database
 object `openDB()` returns, and the Node binding does not expose it at all. The
 raw handle is an **in-memory** database (`TalaDBWasm.openInMemory()` or
 `TalaDBWasm.openWithSnapshot(bytes)`); it cannot open the OPFS or IndexedDB
-database that `openDB()` uses. To back up that database, read its collections
-and save the documents (see [Storage persistence and eviction](#storage-persistence-and-eviction)).
+database that `openDB()` uses. To back up that database, use `db.backup()` (see
+[Encrypted backup and restore](./backup.md)).
 :::
 
 ```ts
@@ -684,7 +780,8 @@ await db.close()
 ```
 
 Calling `close()` flushes any pending IDB snapshot, releases the Web Lock, and
-allows another tab to acquire the OPFS file as the new primary.
+allows another tab to acquire the OPFS file as the new primary. A backup that is
+still running is cancelled first; `close()` waits up to five seconds for it.
 
 ## Current limitations
 

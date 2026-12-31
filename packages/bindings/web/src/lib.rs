@@ -1,6 +1,13 @@
+// Encrypted backup, verification and restore (v0.14.0 M4-A; the IndexedDB
+// fallback in M4-C). OPFS jobs read or write through a sync access handle;
+// IndexedDB-fallback jobs work in memory within the fallback's 32 MiB limit.
+#[cfg(all(target_arch = "wasm32", feature = "backup"))]
+mod backup;
 mod storage;
 mod worker_db;
 
+#[cfg(all(target_arch = "wasm32", feature = "backup"))]
+pub use backup::{BackupJob, RestoreJob, VerifyJob, inspect_backup_header};
 pub use worker_db::WorkerDB;
 
 use std::sync::Arc;

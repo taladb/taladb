@@ -21,6 +21,11 @@
  *     the CallInvoker then comes from `getTurboModule:`'s params). It only
  *     does so for modules that implement `getTurboModule:`, so that is
  *     implemented here with the Codegen spec.
+ *   - RN 0.73–0.74 with the New Architecture: the module comes from
+ *     `getTurboModule:` too, but there are no JSI bindings, so the runtime
+ *     comes from the current bridge as below (in 0.74 bridgeless mode, its
+ *     proxy). The opt-in bridgeless mode of 0.73 has no current bridge, so
+ *     calls are rejected there.
  *   - Legacy bridge (RN < 0.82 with the New Architecture disabled):
  *     `RCTCxxBridge` exposes `runtime` and `jsCallInvoker`.
  *
@@ -37,10 +42,12 @@
 #if defined(RCT_NEW_ARCH_ENABLED) && __has_include(<ReactCommon/RCTTurboModuleWithJSIBindings.h>)
 #define TALADB_USE_JSI_BINDINGS 1
 #import <ReactCommon/RCTTurboModuleWithJSIBindings.h>
-#import <TalaDB/TalaDB.h> // Codegen: NativeTalaDBSpecJSI
 #else
 #define TALADB_USE_JSI_BINDINGS 0
 #import <React/RCTBridge+Private.h>
+#endif
+#ifdef RCT_NEW_ARCH_ENABLED
+#import <TalaDB/TalaDB.h> // Codegen: NativeTalaDBSpecJSI
 #endif
 
 #include "../cpp/TalaDBHostObject.h"
@@ -76,15 +83,21 @@ using namespace facebook::jsi;
 
 RCT_EXPORT_MODULE(TalaDB)
 
-#if TALADB_USE_JSI_BINDINGS
+#ifdef RCT_NEW_ARCH_ENABLED
+// Every TurboModule manager needs this one: without it (RN 0.73–0.74 too) the
+// module is not found.
 - (std::shared_ptr<facebook::react::TurboModule>)getTurboModule:
     (const facebook::react::ObjCTurboModule::InitParams &)params {
+#if TALADB_USE_JSI_BINDINGS
     // The manager's JS CallInvoker. RN 0.75–0.76 never pass it to the
     // one-argument installer below, so keep it from here.
     _callInvoker = params.jsInvoker;
+#endif
     return std::make_shared<facebook::react::NativeTalaDBSpecJSI>(params);
 }
+#endif
 
+#if TALADB_USE_JSI_BINDINGS
 // RN 0.77+: preferred by the manager when implemented (0.82+ only call this).
 - (void)installJSIBindingsWithRuntime:(facebook::jsi::Runtime &)runtime
                           callInvoker:(const std::shared_ptr<facebook::react::CallInvoker> &)callInvoker {
@@ -118,7 +131,12 @@ RCT_EXPORT_MODULE(TalaDB)
     if (!bridge || !bridge.runtime) {
         return NO;
     }
-    bridge.jsCallInvoker->invokeAsync([bridge, work = std::move(work)]() {
+    // Null once a reload has started to tear the bridge down.
+    auto invoker = bridge.jsCallInvoker;
+    if (!invoker) {
+        return NO;
+    }
+    invoker->invokeAsync([bridge, work = std::move(work)]() {
         work(*(Runtime *)bridge.runtime);
     });
     return YES;
@@ -206,6 +224,68 @@ RCT_EXPORT_METHOD(initialize:(NSString *)dbName
         }
     } @catch (NSException *ex) {
         reject(@"TALADB_INIT_ERROR", ex.reason, nil);
+    }
+}
+
+// ---- installBackupTools() → Promise<void>  --------------------------------
+// The handle-less backup entry (v0.14.0 M4-B): restore and verify need no
+// open database. Databases live in Application Support (see `initialize`);
+// backups are written to Application Support/.taladb-backups, which is
+// excluded from iCloud/iTunes backup and protected until first unlock, the
+// same class as the databases. Files created inside inherit that class.
+// A restore publishes a new database in Application Support itself; the
+// tools object asks the FFI to exclude its staging files from device backup
+// as soon as they exist, so the restored database and salt are never
+// eligible, before or after the app opens them (RB-M4B-06).
+
++ (NSString * _Nullable)prepareDirectory:(NSString *)path error:(NSError **)error {
+    NSDictionary *protection = @{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication};
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:path
+                                   withIntermediateDirectories:YES
+                                                    attributes:protection
+                                                         error:error]) {
+        return nil;
+    }
+    [[NSURL fileURLWithPath:path] setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    return path;
+}
+
+RCT_EXPORT_METHOD(installBackupTools:(RCTPromiseResolveBlock)resolve
+                              reject:(RCTPromiseRejectBlock)reject) {
+    NSString *support = [NSSearchPathForDirectoriesInDomains(
+        NSApplicationSupportDirectory, NSUserDomainMask, YES) firstObject];
+    NSError *error = nil;
+    NSDictionary *protection = @{NSFileProtectionKey: NSFileProtectionCompleteUntilFirstUserAuthentication};
+    if (![[NSFileManager defaultManager] createDirectoryAtPath:support
+                                   withIntermediateDirectories:YES
+                                                    attributes:protection
+                                                         error:&error]) {
+        reject(@"TALADB_TOOLS_ERROR", error.localizedDescription, error);
+        return;
+    }
+    NSString *backups = [TalaDB prepareDirectory:[support stringByAppendingPathComponent:@".taladb-backups"]
+                                           error:&error];
+    if (!backups) {
+        reject(@"TALADB_TOOLS_ERROR", error.localizedDescription, error);
+        return;
+    }
+    BOOL scheduled = [self runOnJSThread:[support, backups, resolve, reject](Runtime &rt) {
+        // An exception must not escape the JS-thread task: the promise would
+        // never settle (and initialize, which awaits it, would hang).
+        try {
+            // Restores are excluded from iCloud/device backup from their
+            // first byte: the policy initialize applies to every database.
+            taladb::TalaDBToolsHostObject::install(rt, support.UTF8String, backups.UTF8String,
+                                                   /*excludeRestoredFromBackup=*/true);
+            resolve(nil);
+        } catch (const std::exception &e) {
+            reject(@"TALADB_TOOLS_ERROR", [NSString stringWithUTF8String:e.what()] ?: @"install failed", nil);
+        } catch (...) {
+            reject(@"TALADB_TOOLS_ERROR", @"failed to install the TalaDB backup entry", nil);
+        }
+    }];
+    if (!scheduled) {
+        reject(@"TALADB_NO_BRIDGE", @"JSI runtime not available", nil);
     }
 }
 

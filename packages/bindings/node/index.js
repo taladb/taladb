@@ -310,7 +310,13 @@ if (!nativeBinding) {
   throw new Error(`Failed to load native binding`)
 }
 
-const { TalaDbNode, CollectionNode } = nativeBinding
+const { BackupJob, startVerifyBackup, startRestoreBackup, inspectBackupFile, removeBackupFile, backupJobsInFlight, TalaDbNode, CollectionNode } = nativeBinding
 
+module.exports.BackupJob = BackupJob
+module.exports.startVerifyBackup = startVerifyBackup
+module.exports.startRestoreBackup = startRestoreBackup
+module.exports.inspectBackupFile = inspectBackupFile
+module.exports.removeBackupFile = removeBackupFile
+module.exports.backupJobsInFlight = backupJobsInFlight
 module.exports.TalaDbNode = TalaDbNode
 module.exports.CollectionNode = CollectionNode

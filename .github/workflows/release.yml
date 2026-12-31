@@ -682,7 +682,9 @@ jobs:
         working-directory: packages/clients/taladb
         run: |
           pnpm exec tsup
-          ls dist/index.mjs dist/index.js dist/index.d.ts dist/index.react-native.mjs
+          ls dist/index.mjs dist/index.js dist/index.d.ts dist/index.react-native.mjs \
+             dist/backup.mjs dist/backup.js dist/backup.d.ts dist/backup.d.mts \
+             dist/backup-node.mjs dist/backup-node.js dist/backup-node.d.ts dist/backup-node.d.mts
 
       - uses: actions/upload-artifact@v4
         with:
