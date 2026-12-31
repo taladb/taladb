@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.14.0 — unreleased
+## 0.14.0 — 2026-12-31
 
 Authenticated, streaming backup and restore for browsers, Node.js and React Native. Your application decides where a backup goes. No migration: 0.14.0 opens 0.13.4 databases as they are.
 
@@ -8,7 +8,7 @@ Authenticated, streaming backup and restore for browsers, Node.js and React Nati
 
 - **`db.backup()`** writes the whole database (documents, indexes, vectors, HNSW graphs) to one encrypted, authenticated `.tdbk` file while the database stays in use. On Node.js, `directory` is required. `compact()` fails while a backup runs.
 - **`verifyBackup()`** checks a complete backup without restoring it. **`restoreBackup()`** builds a new database and never replaces an existing one. **`inspectBackup()`** reads the header, which is not authenticated. **`removeBackupFile()`** deletes a backup file on Node.js and React Native. In a browser, use `artifact.remove()`.
-- **One format on every platform.** Restores were tested between Node.js, the Rust engine, Chrome, Chromium, Firefox and WebKit, the iOS simulator, the Android emulator and one Android 16 phone.
+- **One format on every platform.** Restores were tested between Node.js, the Rust engine, Chrome, Chromium, Firefox and WebKit, the iOS simulator, the Android emulator, one Android 16 phone and one iPhone with iOS 27.
 - **`artifact.kind`** says where a backup is: `'native-file'` (Node.js, React Native), `'opfs'` (browser) or `'memory'` (browser without OPFS). In a browser, **`restored.storage`** says where the new database is: `'opfs'` or `'indexeddb'`.
 - **`artifact.directorySynced`** (Node.js, React Native) is `false` when TalaDB could not sync the folder, so the file's new name may be lost in a power failure. On Windows it is always `false`. `true` is not a guarantee on every file system.
 - **`taladb/backup`** and **`taladb/backup/node`**, both optional, upload and download backups in browsers and Node.js, through URLs that your own server signs. On React Native you write the transfer code yourself. TalaDB never handles storage credentials. If it cannot tell whether an upload was stored, the upload fails and is never reported as a success. Check `error.upload`: `'not-stored'` means it was not stored. Treat `'unknown'`, or no value, as not known.
@@ -46,7 +46,7 @@ Opening 0.13.4 databases, and going back to 0.13.4 with the same files, was test
 - **Memory and time.** Firefox can hold a whole download in memory. Restoring a 1.2 GB backup took 5 to 12 minutes in desktop browsers.
 - **Android** needs version 11 for backups, and Chrome 132 in the browser.
 - **Storage providers.** One DigitalOcean Spaces bucket was tested with backups up to about 1 GiB, from Node.js and straight from browsers. It returned no checksum to compare, so only `verifyBackup()` proves what was stored. In a browser, an expired URL can look like a network error there.
-- **Not tested:** a physical iPhone, Amazon S3, Cloudflare R2, and transfers above about 1 GiB.
+- **Not tested:** Amazon S3, Cloudflare R2, and transfers above about 1 GiB.
 
 See the guides on [backup](https://taladb.dev/guide/backup) and [backup transport](https://taladb.dev/guide/backup-transport).
 

@@ -33,7 +33,7 @@ that every version was tested. What was tested:
 | Chrome (OPFS) | 109 | 109 | 159 |
 | Edge (OPFS) | 109 | Not tested | Not tested |
 | Firefox (OPFS) | 114 | 114 | 162 |
-| Safari (OPFS) | 16.4 | 18.2, in an iOS simulator | 27 |
+| Safari (OPFS) | 16.4 | 18.2, in an iOS simulator | 27, on macOS and on one iPhone |
 | Chrome (IndexedDB fallback) | 91 | 100 | 100 |
 | Chrome on Android, backup and restore | 132 | 159, on one phone | 162, in an emulator |
 
