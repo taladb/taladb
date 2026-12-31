@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.14.0 — 2026-12-31
+## 0.14.0 — 2027-01-01
 
 Authenticated, streaming backup and restore for browsers, Node.js and React Native. Your application decides where a backup goes. No migration: 0.14.0 opens 0.13.4 databases as they are.
 
@@ -49,6 +49,8 @@ Opening 0.13.4 databases, and going back to 0.13.4 with the same files, was test
 - **Not tested:** Amazon S3, Cloudflare R2, and transfers above about 1 GiB.
 
 See the guides on [backup](https://taladb.dev/guide/backup) and [backup transport](https://taladb.dev/guide/backup-transport).
+
+Thanks to @diversity-health-networx for new tests of the error codes, audit log reads and typed watches.
 
 The storage format, the index formats, C ABI version 2 and Rust 1.90 as the minimum version are unchanged.
 
