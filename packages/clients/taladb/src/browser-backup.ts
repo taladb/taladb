@@ -1,5 +1,4 @@
 // Encrypted backup and restore for browser (OPFS) databases. v0.14.0 M4-A.
-// PROVISIONAL until v0.14.0 is released.
 //
 // Every artifact byte is produced and checked by the engine (WASM) inside a
 // worker. This module only moves bytes between the application and that

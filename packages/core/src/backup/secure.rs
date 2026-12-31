@@ -1,5 +1,5 @@
 //! Encrypted, authenticated backups (v0.14.0 M2). **Internal**; public
-//! signatures are provisional until M4.
+//! Rust signatures are provisional.
 //!
 //! The container ([`super::container`]) carries one payload:
 //!

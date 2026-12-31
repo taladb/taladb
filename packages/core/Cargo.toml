@@ -85,7 +85,7 @@ config-yaml  = ["dep:serde_norway"]
 # reader. One that has been live needs it, or its users' data becomes unreachable.
 legacy-migration = ["dep:redb2"]
 # Encrypted, authenticated backup and restore (`taladb::backup`, v0.14.0).
-# PROVISIONAL until v0.14.0 is released: signatures may still change. Exposes
+# PROVISIONAL: its Rust signatures may still change after v0.14.0. Exposes
 # only the authenticated `TDBK` jobs (`backup::secure`) and their format
 # (`backup::container`); there is no plaintext backup or restore in this
 # surface (RB-M2-03). Needs the encryption primitives and the STREAM

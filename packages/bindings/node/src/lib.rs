@@ -356,7 +356,7 @@ impl TalaDBNode {
     /// `options.directory`. Reads and writes continue meanwhile; the backup
     /// holds what was committed when its snapshot was taken (after key
     /// derivation). Returns `{ job, result }`: `result` resolves once the
-    /// artifact is complete, synced and under its final name. PROVISIONAL.
+    /// artifact is complete, synced and under its final name.
     #[napi(
         js_name = "startBackup",
         ts_return_type = "{ job: BackupJob; result: Promise<any> }"

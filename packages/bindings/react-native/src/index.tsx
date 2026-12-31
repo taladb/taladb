@@ -48,7 +48,7 @@ export const TalaDBModule = {
   /**
    * Make `restoreBackup`, `verifyBackup` and `inspectBackup` (from `taladb`)
    * usable without opening a database, for example to restore on a new
-   * device. `initialize` does this too. PROVISIONAL (v0.14.0).
+   * device. `initialize` does this too.
    */
   installBackupTools: () => NativeTalaDB.installBackupTools(),
   /**

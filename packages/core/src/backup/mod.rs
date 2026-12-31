@@ -2,7 +2,7 @@
 //!
 //! The `backup` feature compiles the authenticated surface, [`secure`] and
 //! [`container`], which the browser binding uses. Its Rust signatures are
-//! provisional until v0.14.0 is released, so the module is hidden from the
+//! provisional and may still change, so the module is hidden from the
 //! docs. The plaintext M1 building blocks below are reachable from outside
 //! the crate only with the unstable `backup-internals` feature, for TalaDB's
 //! own fuzzers and benchmarks (RB-M2-03).

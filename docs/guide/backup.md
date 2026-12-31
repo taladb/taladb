@@ -1,12 +1,12 @@
 ---
-title: Encrypted backup and restore (provisional)
+title: Encrypted backup and restore
 description: Back up a TalaDB database in a browser, a React Native app or Node.js to an encrypted file, verify it, and restore it into a new database.
 ---
 
-# Encrypted backup and restore (provisional)
+# Encrypted backup and restore
 
-::: warning Provisional, not yet released
-Backup and restore are part of the v0.14.0 work and are not in a published release. Names and signatures may change before v0.14.0. They work in **browsers with OPFS**, in **browsers without OPFS** within the IndexedDB fallback's 32 MiB limit (see [Browsers without OPFS](#browsers-without-opfs-indexeddb-fallback)), in **React Native** (iOS and Android; see [React Native](#react-native)) and in **Node.js** (see [Node.js](#node-js)).
+::: info New in 0.14.0
+Backup and restore work in **browsers with OPFS**, in **browsers without OPFS** within the IndexedDB fallback's 32 MiB limit (see [Browsers without OPFS](#browsers-without-opfs-indexeddb-fallback)), in **React Native** (iOS and Android; see [React Native](#react-native)) and in **Node.js** (see [Node.js](#node-js)). The Swift and Kotlin packages have no backup API. The Rust crate's `backup` feature is provisional.
 :::
 
 TalaDB backs up a database into one encrypted, authenticated file (`.tdbk`): documents with their exact ids, every index, full-text statistics, the original vector embeddings and HNSW graphs (built or in the middle of a build). A restore reproduces all of it. Nothing is re-embedded or rebuilt.
@@ -267,6 +267,9 @@ A browser without OPFS sync access handles keeps each TalaDB database in memory,
 - A passphrase is stretched with PBKDF2-SHA256 at 600,000 iterations. A raw 32-byte key (`{ key }`) skips the stretching.
 - **Anyone who gets a copy of the file can guess its passphrase offline**, on their own hardware, for as long as they like: nothing limits the attempts, and you would not know. PBKDF2 makes each guess more expensive. It cannot make up for a weak passphrase: a short, common or reused one can still be found. Use a long random passphrase (a password manager's, or six or more randomly chosen words), or a random 32-byte `key`. Changing a passphrase later does not protect copies already made with the old one.
 - `verifyBackup` and `restoreBackup` refuse a file that asks for more than 2,000,000 iterations, and you can lower that with `maxIterations`.
+
+- **An older backup is still a valid one.** Verification proves that a file is complete and was made with your key. It cannot tell you that a newer backup exists, so a storage provider, or anyone who can change your storage, could hand you an old one. Compare `manifest.createdAt` from `verifyBackup`, or keep the id of the latest backup somewhere else.
+- **Field encryption keys are not in a backup.** This applies only to Rust applications that use `Collection::with_field_encryption`. Those values are copied as they are stored, still encrypted, and neither the field key nor the list of encrypted fields is part of the file. Keep both yourself: without the key, those fields cannot be read after a restore, even if you have the backup's passphrase.
 
 ## Cloud storage
 

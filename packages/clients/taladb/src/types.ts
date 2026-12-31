@@ -678,7 +678,6 @@ export interface TalaDB {
    * Create an encrypted, authenticated backup (`.tdbk`) of this database.
    * The database stays usable during the backup, and the backup reflects the
    * moment it started; `compact()` fails while a backup holds its snapshot.
-   * PROVISIONAL (v0.14.0).
    *
    * - Browser (OPFS): resolves a `BackupArtifact` (`kind: 'opfs'`, an
    *   OPFS-backed `File`). Key derivation for a passphrase (PBKDF2) runs in the

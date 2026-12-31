@@ -86,7 +86,9 @@ What that means in practice:
 Encryption at rest protects the database file. It does not protect copies made from the opened database.
 
 - **A snapshot of an encrypted database is plaintext.** `export_snapshot()` (Rust) reads through the decrypting layer, so the snapshot holds every document unencrypted and restores without a passphrase. Treat snapshots and anything exported from an open database (query results, JSON exports) as sensitive data, and encrypt them yourself if they leave the device.
-- **To back up an encrypted database and keep it encrypted,** close it and copy the database file **together with its salt sidecar** (`*.taladb-salt` on Node.js and React Native). The copy opens only with the same passphrase. A copy without the salt cannot be decrypted.
+- **To back up an encrypted database and keep it encrypted,** use [`db.backup()`](../guide/backup.md) (browsers, Node.js and React Native, from 0.14.0). It works while the database is open, and the file is encrypted and authenticated from beginning to end, index entries included.
+- **You can also copy the files.** Close the database and copy the database file **together with its salt sidecar** (`*.taladb-salt` on Node.js and React Native). The copy opens only with the same passphrase. A copy without the salt cannot be decrypted. Like the database file itself, a copy leaves the entries marked "No" above readable, so do not upload it to storage you do not trust.
+- **A database file has no checksum over the whole file.** Each encrypted value is authenticated together with its place in the database, so a value that was changed or moved is refused when it is read. Records that were removed, and an older copy of the whole file put in its place, are not detected.
 
 ## Compaction
 

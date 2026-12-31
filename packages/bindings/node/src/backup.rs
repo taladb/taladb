@@ -1,4 +1,4 @@
-//! Encrypted backup and restore for Node.js (v0.14.0 M4-C). PROVISIONAL.
+//! Encrypted backup and restore for Node.js (v0.14.0 M4-C).
 //!
 //! A thin binding over the core's shared native file layer,
 //! `taladb::backup::files`, which the C FFI (React Native) uses too: the same

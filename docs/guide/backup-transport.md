@@ -1,12 +1,12 @@
 ---
-title: Backup transport (provisional)
+title: Backup transport
 description: Upload and download encrypted TalaDB backups through presigned URLs issued by your own backend.
 ---
 
-# Backup transport (provisional)
+# Backup transport
 
-::: warning Provisional, not yet released
-`taladb/backup` is part of the v0.14.0 backup work and is not in a published release. Its API may change before v0.14.0. The functions it moves files for (`db.backup()`, `verifyBackup()`, `restoreBackup()`, in browsers, React Native and Node.js) are described in [Encrypted backup and restore](./backup.md). Every example below that calls those bindings is marked **(provisional)**.
+::: info New in 0.14.0
+`taladb/backup` moves the files that `db.backup()`, `verifyBackup()` and `restoreBackup()` make and read, in browsers, React Native and Node.js. Those are described in [Encrypted backup and restore](./backup.md).
 :::
 
 `taladb/backup` moves a finished, encrypted backup file between a device and storage that **your** application controls. It is optional and has no dependencies. Importing it never loads the database engine.
@@ -30,7 +30,7 @@ const transport = createPresignedHttpTransport({
   stat: (key) => api.get(`/backups/${encodeURIComponent(key)}`), // optional, see "Retries"
 })
 
-// 1. Create the encrypted backup locally (provisional).
+// 1. Create the encrypted backup locally.
 const backup = await db.backup({ passphrase: backupPassphrase })
 
 // 2. Upload it under a new, opaque name.
@@ -42,7 +42,7 @@ const [latest] = await transport.list({ prefix: `users/${userId}/` })
 const download = await transport.download(latest.key, { expectedSize: latest.size })
 await download.body.pipeTo(writableFileStream)
 
-// 4. Verify and restore into a NEW database (provisional).
+// 4. Verify and restore into a NEW database.
 await verifyBackup(file, { passphrase: backupPassphrase })
 const restored = await restoreBackup(file, { passphrase: backupPassphrase /* , new database options */ })
 ```

@@ -3,7 +3,7 @@ import { defineConfig } from 'tsup'
 
 export default defineConfig([
   // -------------------------------------------------------------------------
-  // `taladb/backup` — the backup transport (v0.14.0, provisional). One neutral
+  // `taladb/backup` — the backup transport (v0.14.0). One neutral
   // build for every runtime: it imports nothing, so it can never pull in the
   // engine, js-yaml or a Node built-in. `pnpm pack` checks rely on that; keep
   // it import-free.

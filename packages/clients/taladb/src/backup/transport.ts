@@ -1,5 +1,4 @@
-// Backup transport contract (`taladb/backup`). PROVISIONAL until v0.14.0 M4
-// connects it to the platform bindings.
+// Backup transport contract (`taladb/backup`).
 //
 // A transport moves a *completed, encrypted* TDBK artifact between the device
 // and storage the application controls. It never sees a database, a key or a

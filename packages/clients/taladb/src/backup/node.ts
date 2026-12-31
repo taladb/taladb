@@ -1,5 +1,5 @@
 // `taladb/backup/node`: a `fetch` for the backup transport on Node.js, built
-// on `node:http` / `node:https`. PROVISIONAL until v0.14.0 M4.
+// on `node:http` / `node:https`.
 //
 // Why it exists: Node's built-in `fetch` (undici 6.x in Node 22, 7.x in
 // Node 24) keeps every chunk of a streamed request body alive until the

@@ -1617,7 +1617,7 @@ function backupPlatform(): Platform {
  * publication (see the guide for the narrow window this leaves against code
  * that ignores TalaDB's lock). Open the
  * result with `openDB(restored.name, { passphrase })` when the application
- * decides to. PROVISIONAL (v0.14.0).
+ * decides to.
  *
  * @example
  * const restored = await restoreBackup(file, { passphrase, destination: { passphrase: dbPass } });
@@ -1644,7 +1644,7 @@ export async function restoreBackup(
 /**
  * Authenticate an artifact completely and check its structure, writing
  * nothing. Does not prove every document is semantically valid; restore
- * keeps the engine's own checks. PROVISIONAL (v0.14.0).
+ * keeps the engine's own checks.
  */
 export async function verifyBackup(source: BackupSource | NativeBackupFile, options: VerifyBackupOptions): Promise<VerifiedBackup> {
   const platform = backupPlatform();
@@ -1659,7 +1659,7 @@ export async function verifyBackup(source: BackupSource | NativeBackupFile, opti
  * `*.tdbk.partial` regular file whose content is a TalaDB backup or the
  * beginning of one (it starts with the `TDBK` signature, or is empty); any
  * other file is refused, whatever its name. In a browser, use
- * `artifact.remove()`. PROVISIONAL.
+ * `artifact.remove()`.
  */
 export async function removeBackupFile(file: NativeBackupFile): Promise<boolean> {
   const platform = detectPlatform();

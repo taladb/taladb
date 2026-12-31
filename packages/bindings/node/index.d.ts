@@ -122,7 +122,7 @@ export declare class TalaDbNode {
    * `options.directory`. Reads and writes continue meanwhile; the backup
    * holds what was committed when its snapshot was taken (after key
    * derivation). Returns `{ job, result }`: `result` resolves once the
-   * artifact is complete, synced and under its final name. PROVISIONAL.
+   * artifact is complete, synced and under its final name.
    */
   startBackup(options: BackupToFileOptions): { job: BackupJob; result: Promise<any> }
   /** Get a collection by name. */

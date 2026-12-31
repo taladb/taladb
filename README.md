@@ -94,6 +94,9 @@ each platform's conventions. More in [Introduction](https://taladb.dev/introduct
   [search](https://taladb.dev/api/search).
 - **Transactions and persistence.** ACID writes on [redb](https://github.com/cberner/redb).
   Optional AES-GCM-256 [encryption at rest](https://taladb.dev/api/encryption).
+- **Encrypted backup and restore.** `db.backup()` writes one authenticated file that
+  restores on any supported JavaScript platform. Your app decides where it goes. See
+  [backup](https://taladb.dev/guide/backup).
 - **Live queries and migrations.** [Subscribe](https://taladb.dev/api/live-queries) to a
   filter, and version your data with [migrations](https://taladb.dev/api/migrations)
   that run on open.
@@ -113,7 +116,7 @@ each platform's conventions. More in [Introduction](https://taladb.dev/introduct
 | Rust | [`taladb`](https://crates.io/crates/taladb) | The engine crate | [Rust](https://taladb.dev/guide/rust) |
 
 React apps can add `@taladb/react` for hooks ([guide](https://taladb.dev/guide/react)).
-`@taladb/node` ships prebuilt binaries for `linux-x64`, `darwin-arm64` and `win32-x64`.
+`@taladb/node` ships prebuilt binaries for `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64` and `win32-x64`.
 
 <details>
 <summary>Install commands for native apps</summary>

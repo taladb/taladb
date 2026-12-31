@@ -1,5 +1,4 @@
 // Encrypted backup and restore for React Native (iOS, Android). v0.14.0 M4-B.
-// PROVISIONAL until v0.14.0 is released.
 //
 // The native engine reads and writes every artifact byte itself, on its own
 // job threads, from and to files in the app's private storage. This module

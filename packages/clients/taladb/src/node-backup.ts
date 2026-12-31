@@ -1,5 +1,4 @@
 // Encrypted backup and restore for Node.js. v0.14.0 M4-C.
-// PROVISIONAL until v0.14.0 is released.
 //
 // The native engine (@taladb/node) reads and writes every artifact byte
 // itself, on a thread of its own per job, from and to files. This module

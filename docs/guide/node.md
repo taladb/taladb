@@ -295,7 +295,7 @@ const db = await openDB('./myapp.db', {
 
 ## Backups
 
-An **encrypted backup** (`.tdbk`, provisional in v0.14.0) works while the
+An **encrypted backup** (`.tdbk`, from 0.14.0) works while the
 database stays open and in use, runs entirely off the event loop, and restores
 in Node.js, in browsers and in React Native apps:
 

@@ -1,5 +1,4 @@
-// Reference backup transport over presigned HTTP URLs. PROVISIONAL until
-// v0.14.0 M4.
+// Reference backup transport over presigned HTTP URLs.
 //
 // The application's backend authenticates the user and returns short-lived,
 // narrowly scoped URLs (an S3/R2/GCS/MinIO presigned PUT or GET, or its own
