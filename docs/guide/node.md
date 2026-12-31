@@ -297,7 +297,7 @@ const db = await openDB('./myapp.db', {
 
 An **encrypted backup** (`.tdbk`, provisional in v0.14.0) works while the
 database stays open and in use, runs entirely off the event loop, and restores
-on any platform TalaDB supports:
+in Node.js, in browsers and in React Native apps:
 
 ```ts
 const artifact = await db.backup({ passphrase, directory: './backups' })

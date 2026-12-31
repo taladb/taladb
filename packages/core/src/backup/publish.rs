@@ -471,7 +471,9 @@ impl Staging {
         // it is left alone, and no salt is published next to it.
         #[cfg(windows)]
         if self.salt.is_some() {
-            match no_replace::open_held(&self.dest) {
+            match fault_io(FaultPoint::HoldDatabase)
+                .and_then(|()| no_replace::open_held(&self.dest))
+            {
                 Ok(f) => self.held.push(f),
                 Err(e) => {
                     return Err(TalaDbError::Storage(format!(

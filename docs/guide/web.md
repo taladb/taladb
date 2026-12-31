@@ -650,9 +650,9 @@ but the browser decides how long the data stays:
   only for installed or frequently used sites, and it does not stop the user
   from clearing data. TalaDB does not call it; call it from your page (it is
   not available in workers) and check `navigator.storage.persisted()`.
-- **Keep a copy of data you cannot lose.** Sync it to a server, or export it
-  (for example with `find()` per collection) to a file the user keeps. The
-  browser is the only copy of any data you do not back up.
+- **Keep a copy of data you cannot lose.** Sync it to a server, or make an
+  [encrypted backup](./backup.md) with `db.backup()` and keep the file outside
+  the browser. The browser is the only copy of any data you do not back up.
 
 ## Change webhook
 
@@ -752,8 +752,8 @@ Snapshot export lives on the raw `@taladb/web` WASM handle, not on the database
 object `openDB()` returns, and the Node binding does not expose it at all. The
 raw handle is an **in-memory** database (`TalaDBWasm.openInMemory()` or
 `TalaDBWasm.openWithSnapshot(bytes)`); it cannot open the OPFS or IndexedDB
-database that `openDB()` uses. To back up that database, read its collections
-and save the documents (see [Storage persistence and eviction](#storage-persistence-and-eviction)).
+database that `openDB()` uses. To back up that database, use `db.backup()` (see
+[Encrypted backup and restore](./backup.md)).
 :::
 
 ```ts
