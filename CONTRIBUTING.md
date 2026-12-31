@@ -53,6 +53,15 @@ pnpm --filter taladb test
 wasm-pack test --headless --chrome packages/bindings/web
 ```
 
+### Measuring test coverage
+Coverage is not gated in CI. To see which lines of the core are exercised, install [`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov) and the `llvm-tools-preview` rustup component, then:
+
+```bash
+cargo llvm-cov -p taladb --all-features --summary-only
+```
+
+Add `--branch` on a nightly toolchain for branch coverage.
+
 ## How to Contribute
 
 1. **Find an issue**: Look for issues labeled `good first issue` or `help wanted`.
