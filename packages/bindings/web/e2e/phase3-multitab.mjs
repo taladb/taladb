@@ -396,9 +396,7 @@ export async function run(browser, r) {
 
     // Restore it: the original data opens again.
     const restored = await R.evaluate(async (a) => {
-      const root = await navigator.storage.getDirectory();
-      const w = await (await root.getFileHandle('taladb_enc-m2.db.redb.salt', { create: true })).createWritable();
-      await w.write(new Uint8Array(a.bytes)); await w.close();
+      await window.writeRootFile('taladb_enc-m2.db.redb.salt', new Uint8Array(a.bytes));
       return window.docsOf('enc-m2.db', a.o);
     }, { bytes: saltBytes, o: PASS });
     r.eq(restored, docs, 'restoring the original salt opens exactly the same documents');

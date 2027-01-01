@@ -62,8 +62,19 @@
 //! WASM bundle is feature-gated — see the `config-yaml`, `encryption` and
 //! `legacy-migration` features.
 
+// `unsafe` is confined to the Android publication module
+// (`backup::no_replace`), which allows it explicitly.
+#![deny(unsafe_code)]
+
 pub mod aggregate;
 pub mod audit;
+// Encrypted, authenticated backup and restore (v0.14.0). Compiled with the
+// `backup` feature (the browser binding enables it) and for TalaDB's own
+// tests. Hidden from the docs while the Rust signatures are provisional; see
+// the module docs.
+#[cfg(any(test, feature = "backup"))]
+#[doc(hidden)]
+pub mod backup;
 pub mod bm25;
 pub mod collection;
 pub mod config;
@@ -86,7 +97,10 @@ pub mod watch;
 pub use aggregate::{Accumulator, GroupKey, Pipeline, Stage};
 pub use audit::{AuditEntry, AuditOp, read_audit_log, read_audit_log_since};
 pub use collection::{Collection, CollectionIndexInfo, Update};
-pub use config::{DurabilityConfig, TalaDbConfig, load_auto, load_from_path};
+pub use config::{
+    DurabilityConfig, MAX_STORAGE_CACHE_BYTES, MIN_STORAGE_CACHE_BYTES, TalaDbConfig, load_auto,
+    load_from_path, validate_storage_cache_bytes,
+};
 #[cfg(feature = "encryption")]
 pub use crypto::{
     EncryptedBackend, EncryptionKey, MIN_PBKDF2_ITERATIONS, derive_key, migrate_encrypted_v0_to_v1,
@@ -157,7 +171,7 @@ fn missing_salt_error(salt_name: Option<&str>) -> TalaDbError {
     let file = salt_name.map(|n| format!(" `{n}`")).unwrap_or_default();
     TalaDbError::Encryption(format!(
         "this database is encrypted but its salt file{file} is missing; the key \
-         cannot be derived without it. Restore the file. Nothing was changed"
+         cannot be derived without it. Restore the file. No stored data was changed"
     ))
 }
 
@@ -323,12 +337,28 @@ pub struct Database {
     /// Set by [`close`](Self::close), shared by every clone, so a watch
     /// registry first created after close starts closed.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Read transactions held by backup jobs, so `close` can release them at
+    /// once even if a job is never stepped or dropped again (v0.14.0 M1).
+    #[cfg(any(test, feature = "backup"))]
+    backup_slots: Arc<std::sync::Mutex<Vec<std::sync::Weak<backup::writer::TxnSlotInner>>>>,
 }
 
 impl Database {
     /// Open a file-backed database with transparent authenticated encryption.
     #[cfg(feature = "encryption")]
     pub fn open_encrypted(path: &Path, passphrase: &str) -> Result<Self, TalaDbError> {
+        Self::open_encrypted_with_storage_cache(path, passphrase, None)
+    }
+
+    /// [`open_encrypted`](Self::open_encrypted) with a redb page cache of
+    /// `cache_bytes` ([`TalaDbConfig::storage_cache_bytes`]). `None` is
+    /// exactly `open_encrypted`.
+    #[cfg(feature = "encryption")]
+    pub fn open_encrypted_with_storage_cache(
+        path: &Path,
+        passphrase: &str,
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
         if passphrase.is_empty() {
             return Err(TalaDbError::Config(
                 "encryption passphrase must not be empty".into(),
@@ -348,9 +378,12 @@ impl Database {
         // Take the database file's lock before touching the salt. Every opener
         // of this file reads, and a new one creates, the salt only while
         // holding it, so two opens can never act on different salts.
-        let raw = RedbBackend::open(path)?;
+        let raw = RedbBackend::open_with_cache(path, cache_bytes)?;
         // Classify the raw bytes before the salt is read, created, or used, and
-        // before anything is written (S1). `true` = a new database.
+        // before TalaDB writes anything (S1). `true` = a new database. A refused
+        // open changes no stored data, but redb's own open and close still
+        // rewrite bookkeeping pages of the file (an open flag, allocator state),
+        // so its bytes can change (RB-M4B-11, `tests/refused_open_effects.rs`).
         let fresh = Self::classify_for_encryption(&raw)?;
         let existing_salt = match std::fs::read(&salt_path) {
             Ok(salt) if salt.len() == SALT_LEN => Some(salt),
@@ -364,7 +397,7 @@ impl Database {
                 };
                 return Err(TalaDbError::Encryption(format!(
                     "invalid encryption salt file `{salt_name}` ({} bytes, expected {SALT_LEN}){hint}. \
-                     Nothing was changed",
+                     No stored data was changed",
                     salt.len()
                 )));
             }
@@ -419,8 +452,9 @@ impl Database {
     /// stores itself, as the browser binding does with its OPFS sidecar.
     /// `salt` is `None` when the caller has none. Classifies the stored bytes
     /// first, exactly as [`open_encrypted`](Self::open_encrypted) does, so the
-    /// same opens are refused with the same messages and nothing is written
-    /// before the key is known to be right.
+    /// same opens are refused with the same messages and TalaDB writes nothing
+    /// before the key is known to be right. (The redb open behind `raw` keeps
+    /// its own bookkeeping; a refusal changes no stored data, not no bytes.)
     ///
     /// The caller must create a salt only for storage that is brand new (holds
     /// no bytes at all), and must never replace one it cannot read.
@@ -447,7 +481,7 @@ impl Database {
                 "the encryption salt file is missing, and this database already exists \
                  (it holds no data). A new salt is created only together with a new \
                  database: restore the salt file, or delete the database to start over. \
-                 Nothing was changed"
+                 No stored data was changed"
                     .into(),
             )),
             None => Err(missing_salt_error(None)),
@@ -477,11 +511,11 @@ impl Database {
                         "this database's schema version record is not encrypted but \
                          its documents are: the damage an open without the passphrase \
                          causes in TalaDB 0.13.1 and earlier. The documents are intact; \
-                         see the 0.13.2 release notes to repair it. Nothing was changed"
+                         see the 0.13.2 release notes to repair it. No stored data was changed"
                     }
                     _ => {
                         "this database is not encrypted; open it without a passphrase. \
-                         Nothing was changed"
+                         No stored data was changed"
                     }
                 }
                 .into(),
@@ -523,12 +557,42 @@ impl Database {
             watch_registries: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             search_cache: search_cache::new_shared_search_cache(),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(any(test, feature = "backup"))]
+            backup_slots: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
+    }
+
+    /// Track a backup job's transaction for [`close`](Self::close).
+    #[cfg(any(test, feature = "backup"))]
+    pub(crate) fn register_backup(&self, slot: &backup::writer::TxnSlot) {
+        let mut slots = self
+            .backup_slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `close` sets `closed` before it drains this registry, so checking
+        // under the registry lock leaves no window: a job that began while
+        // `close` ran is released here instead of registered too late.
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            drop(slots);
+            backup::release_if_idle(slot);
+            return;
+        }
+        slots.retain(|w| w.strong_count() > 0);
+        slots.push(Arc::downgrade(slot));
     }
 
     /// Open a file-backed database at the given path.
     pub fn open(path: &Path) -> Result<Self, TalaDbError> {
         Self::from_backend(Arc::new(RedbBackend::open(path)?))
+    }
+
+    /// [`open`](Self::open) with a redb page cache of `cache_bytes`
+    /// ([`TalaDbConfig::storage_cache_bytes`]). `None` is exactly `open`.
+    pub fn open_with_storage_cache(
+        path: &Path,
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
+        Self::from_backend(Arc::new(RedbBackend::open_with_cache(path, cache_bytes)?))
     }
 
     /// Open a database with a custom storage backend (e.g. OPFS in WASM).
@@ -539,6 +603,16 @@ impl Database {
     /// Open an in-memory database (useful for tests).
     pub fn open_in_memory() -> Result<Self, TalaDbError> {
         Self::from_backend(Arc::new(RedbBackend::open_in_memory()?))
+    }
+
+    /// [`open_in_memory`](Self::open_in_memory) with a redb page cache of
+    /// `cache_bytes`. `None` is exactly `open_in_memory`.
+    pub fn open_in_memory_with_storage_cache(
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
+        Self::from_backend(Arc::new(RedbBackend::open_in_memory_with_cache(
+            cache_bytes,
+        )?))
     }
 
     /// Open a database and run any pending migrations before returning.
@@ -723,6 +797,23 @@ impl Database {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .evict_all();
+        // Release every backup job's read transaction now. Collected first so
+        // no two locks are held at once.
+        #[cfg(any(test, feature = "backup"))]
+        {
+            let slots: Vec<_> = self
+                .backup_slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .collect();
+            for slot in slots.iter().filter_map(std::sync::Weak::upgrade) {
+                // A step in progress (even one whose sink called `close` on
+                // this thread) is not waited for: it sees `closed` and
+                // releases on its way out.
+                backup::release_if_idle(&slot);
+            }
+        }
         closed
     }
 
@@ -886,6 +977,16 @@ impl Database {
     /// incompatible snapshot version, and the migration's error if the restored
     /// data cannot be migrated; no partially migrated database is returned.
     pub fn restore_from_snapshot(data: &[u8]) -> Result<Self, TalaDbError> {
+        Self::restore_from_snapshot_with_storage_cache(data, None)
+    }
+
+    /// [`restore_from_snapshot`](Self::restore_from_snapshot) into an
+    /// in-memory database whose redb page cache is `cache_bytes`. `None` is
+    /// exactly `restore_from_snapshot`.
+    pub fn restore_from_snapshot_with_storage_cache(
+        data: &[u8],
+        cache_bytes: Option<usize>,
+    ) -> Result<Self, TalaDbError> {
         /// Hard cap — prevents OOM from corrupted or crafted snapshots.
         /// 2 GiB on 32-bit targets (WASM), 10 GiB on 64-bit targets.
         #[cfg(target_pointer_width = "32")]
@@ -911,7 +1012,8 @@ impl Database {
         // database first (as `open_in_memory` does) and then copying the
         // snapshot over it overwrote the version key with the snapshot's own,
         // so no built-in migration ever ran against restored data.
-        let backend: Arc<dyn StorageBackend> = Arc::new(RedbBackend::open_in_memory()?);
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(RedbBackend::open_in_memory_with_cache(cache_bytes)?);
         let mut cursor: usize = 8;
 
         let table_count = read_u32(data, &mut cursor)? as usize;
@@ -950,6 +1052,12 @@ impl Database {
 
             // Write all entries for this table in a single transaction.
             let mut wtxn = backend.begin_write()?;
+            // Create the table before its entries, so one with none survives
+            // (G-01): an emptied collection, or an index with nothing indexed
+            // yet. Up to 0.13.4 a table existed only once a key was put into
+            // it, so these vanished while their definitions in `meta::*`
+            // remained. The bytes were always in the snapshot; no format change.
+            wtxn.create_table(name)?;
             for _ in 0..entry_count {
                 let key_len = read_u32(data, &mut cursor)? as usize;
                 if key_len > MAX_SNAPSHOT_ENTRY_BYTES {

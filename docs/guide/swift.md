@@ -25,7 +25,7 @@ Add the package:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/taladb/taladb-swift", from: "0.2.3"),
+    .package(url: "https://github.com/taladb/taladb-swift", from: "0.3.0"),
 ],
 targets: [
     .target(name: "MyApp", dependencies: [.product(name: "TalaDB", package: "taladb-swift")]),
@@ -82,6 +82,10 @@ call from the main actor. One `TalaDB` can be shared across tasks.
 - **Untyped access**: `db.collection("name")` works with raw `JSONValue`s.
 - **Errors**: engine errors throw `TalaDBError.engine`; calls after `close()`
   throw `.closed`.
+- **Closing**: `close()` never throws. With `flushEveryWrite: false`, close
+  with `try db.closeChecked()`, which throws `TalaDBError.engine` (usually
+  code `"Storage"`) if the batched writes could not be written. The database
+  is closed either way. Requires taladb-swift 0.3.0.
 
 ## Live queries
 

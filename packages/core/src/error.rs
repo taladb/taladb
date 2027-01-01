@@ -340,4 +340,121 @@ mod tests {
         assert!(err.source().is_none());
         assert!(err.is_storage());
     }
+
+    /// The bindings expose [`TalaDbError::code`] to JavaScript as
+    /// `error.code`, so every variant must keep its documented string, and
+    /// every storage-engine variant must collapse to `"Storage"`.
+    #[test]
+    fn code_is_stable_for_every_variant() {
+        let io = || redb::StorageError::PreviousIo;
+        let storage = [
+            TalaDbError::Storage("x".into()),
+            TalaDbError::StorageDatabase(redb::DatabaseError::Storage(io())),
+            TalaDbError::from(redb::TransactionError::Storage(io())),
+            TalaDbError::from(redb::TableError::TableDoesNotExist("t".into())),
+            TalaDbError::from(io()),
+            TalaDbError::from(redb::CommitError::Storage(io())),
+            TalaDbError::from(redb::Error::PreviousIo),
+        ];
+        for err in storage {
+            assert_eq!(err.code(), "Storage", "{err}");
+            assert!(err.is_storage(), "{err}");
+        }
+
+        let cases: Vec<(TalaDbError, &str)> = vec![
+            (TalaDbError::Serialization("x".into()), "Serialization"),
+            (
+                TalaDbError::from(postcard::Error::DeserializeUnexpectedEnd),
+                "Serialization",
+            ),
+            (TalaDbError::NotFound, "NotFound"),
+            (TalaDbError::InvalidFilter("f".into()), "InvalidFilter"),
+            (TalaDbError::IndexExists("i".into()), "IndexExists"),
+            (TalaDbError::IndexNotFound("i".into()), "IndexNotFound"),
+            (TalaDbError::Migration("m".into()), "Migration"),
+            (
+                TalaDbError::TypeError {
+                    expected: "int".into(),
+                    got: "str".into(),
+                },
+                "TypeError",
+            ),
+            (TalaDbError::Encryption("e".into()), "Encryption"),
+            (TalaDbError::WatchClosed, "WatchClosed"),
+            (TalaDbError::WatchBackpressure, "WatchBackpressure"),
+            (TalaDbError::InvalidSnapshot, "InvalidSnapshot"),
+            (
+                TalaDbError::VectorIndexNotFound("v".into()),
+                "VectorIndexNotFound",
+            ),
+            (
+                TalaDbError::VectorDimensionMismatch {
+                    expected: 3,
+                    got: 4,
+                },
+                "VectorDimensionMismatch",
+            ),
+            (
+                TalaDbError::CompoundIndexMultipleArrays,
+                "CompoundIndexMultipleArrays",
+            ),
+            (TalaDbError::DuplicateId("d".into()), "DuplicateId"),
+            (
+                TalaDbError::InvalidDocumentId("d".into()),
+                "InvalidDocumentId",
+            ),
+            (
+                TalaDbError::InvalidOperation("o".into()),
+                "InvalidOperation",
+            ),
+            (TalaDbError::Config("c".into()), "Config"),
+            (TalaDbError::InvalidName("n".into()), "InvalidName"),
+            (TalaDbError::QueryTimeout, "QueryTimeout"),
+            (TalaDbError::SearchMemoryLimit, "SearchMemoryLimit"),
+            (TalaDbError::ChangesetTooLarge, "ChangesetTooLarge"),
+        ];
+        for (err, code) in cases {
+            assert_eq!(err.code(), code, "{err}");
+            assert!(!err.is_storage(), "{err} must not count as storage");
+        }
+    }
+
+    /// The message text also crosses the binding boundary, so the
+    /// parameterised variants must interpolate their fields.
+    #[test]
+    fn display_interpolates_variant_fields() {
+        let cases = [
+            (
+                TalaDbError::TypeError {
+                    expected: "int".into(),
+                    got: "str".into(),
+                },
+                "type error: expected int, got str",
+            ),
+            (
+                TalaDbError::VectorDimensionMismatch {
+                    expected: 3,
+                    got: 4,
+                },
+                "vector dimension mismatch: index expects 3, got 4",
+            ),
+            (TalaDbError::NotFound, "document not found"),
+            (
+                TalaDbError::InvalidSnapshot,
+                "invalid or corrupt snapshot data",
+            ),
+            (
+                TalaDbError::QueryTimeout,
+                "query exceeded the configured timeout",
+            ),
+            (TalaDbError::Config("bad".into()), "config error: bad"),
+            (
+                TalaDbError::Serialization("oops".into()),
+                "serialization error: oops",
+            ),
+        ];
+        for (err, text) in cases {
+            assert_eq!(err.to_string(), text);
+        }
+    }
 }

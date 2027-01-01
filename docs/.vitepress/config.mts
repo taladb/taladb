@@ -188,6 +188,8 @@ export default defineConfig({
         items: [
           { text: "Migrations", link: "/api/migrations" },
           { text: "Encryption", link: "/api/encryption" },
+          { text: "Encrypted Backup", link: "/guide/backup" },
+          { text: "Backup Transport", link: "/guide/backup-transport" },
           { text: "Change Webhook", link: "/api/webhook" },
         ],
       },

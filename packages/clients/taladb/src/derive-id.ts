@@ -41,8 +41,30 @@ const MASK_128 = (1n << 128n) - 1n
 /** Crockford base32 — the ULID alphabet. */
 const CROCKFORD = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
 
+/**
+ * UTF-8 bytes of `text`, exactly as `TextEncoder` gives them (an unpaired
+ * surrogate becomes U+FFFD). For runtimes without `TextEncoder`: Hermes in
+ * React Native 0.73, where creating one at load time stopped the whole package
+ * from loading.
+ *
+ * @internal
+ */
+export function utf8Bytes(text: string): number[] {
+  const out: number[] = []
+  for (const char of text) {
+    let c = char.codePointAt(0) as number
+    if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd
+    if (c < 0x80) out.push(c)
+    else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63))
+    else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
+    else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63))
+  }
+  return out
+}
+
 /** Shared across calls; a bootstrap walk derives one id per row over 100k rows. */
-const UTF8 = new TextEncoder()
+const UTF8: { encode(text: string): Iterable<number> } =
+  typeof TextEncoder === 'function' ? new TextEncoder() : { encode: utf8Bytes }
 
 /**
  * Encode a 128-bit value as a 26-character Crockford-base32 ULID string.

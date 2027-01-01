@@ -227,6 +227,7 @@ const db = await openDB('myapp.db', { passphrase: userSuppliedPassphrase })
 - `EncryptedBackend` — a `StorageBackend` wrapper that encrypts every value with AES-GCM-256 before writing and decrypts on read; it wraps the file backend (Node/RN) or the OPFS backend (browser) identically
 - Keys are derived with **PBKDF2-HMAC-SHA256** (600,000 iterations) from the passphrase and a random 16-byte salt stored beside the database
 - Per-write random nonces; the 16-byte GCM tag detects tampering and rejects a wrong passphrase before returning a handle
+- A refused open (wrong passphrase, missing salt, or a passphrase given for a plaintext database or missing for an encrypted one) changes no stored data and creates no salt. The storage engine's own open still updates bookkeeping in the file, so its bytes can differ afterwards; open it correctly and every document is there
 
 Document IDs and index keys are not encrypted (they must remain comparable for lookups) — so don't index a field whose confidentiality you rely on encryption for. See the [Encryption reference](/api/encryption) for the full model, including the browser's OPFS/single-tab requirement.
 

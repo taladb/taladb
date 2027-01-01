@@ -68,5 +68,7 @@ repositories {
 
 dependencies {
   implementation "com.facebook.react:react-android"
-  implementation "org.jetbrains.kotlin:kotlin-stdlib:2.1.20"
+  // No kotlin-stdlib here: the Kotlin plugin adds the one that matches the
+  // app's compiler. A pinned newer one does not compile in older React Native
+  // apps (Kotlin 1.8 in 0.73 cannot read 2.1 metadata).
 }

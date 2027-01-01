@@ -7,21 +7,27 @@ on:
   # the second run validates the merge result, not the branch in isolation.
   push:
     branches: [main, dev]
-    # Changes that cannot affect a build or a test. Keep in sync with the
-    # `Detect code changes` step below, which applies the same list to PRs.
-    #  - scripts/** is release, benchmark and local-dev tooling; every script
-    #    CI runs lives under packages/.
+    # Everything except changes that cannot affect a build or a test. The last
+    # matching pattern decides, so the files CI reads are added back at the end.
+    # Keep in sync with the `Detect code changes` step below, which applies the
+    # same list to PRs; test_ci_gate.py checks both.
+    #  - scripts/** is release, benchmark and local-dev tooling.
     #  - the other workflows are their own triggers; editing one does not
     #    change what CI builds.
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "LICENSE*"
-      - "scripts/**"
-      - ".github/workflows/docs.yml"
-      - ".github/workflows/release.yml"
-      - ".github/workflows/performance.yml"
-  # No paths-ignore here on purpose: `ci-pass` is meant to be the required
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!LICENSE*"
+      - "!scripts/**"
+      - "!.github/workflows/docs.yml"
+      - "!.github/workflows/release.yml"
+      - "!.github/workflows/performance.yml"
+      - "packages/core/README.md" # its examples are doctests
+      - "scripts/node-package-smoke.mjs"
+      - "scripts/check-node-binaries.sh"
+      - "scripts/bench-tier0.py"
+  # No paths filter here on purpose: `ci-pass` is meant to be the required
   # status check, and a skipped workflow never reports one — a docs-only PR
   # would hang forever on "Waiting for status". `setup` detects docs-only PRs
   # instead, the build and test jobs skip, and `ci-pass` still reports.
@@ -66,7 +72,8 @@ jobs:
         with:
           fetch-depth: 2
 
-      # The same files the push trigger ignores — keep the two lists in sync.
+      # The same files the push trigger leaves out — keep the two lists in sync.
+      # One difference: a PR that changes only bench-tier0.py runs Tier 0 alone.
       # Pushes and manual runs always build: the push filter already dropped
       # pushes that touch nothing else.
       - name: Detect code changes
@@ -78,10 +85,14 @@ jobs:
             exit 0
           fi
           # HEAD is GitHub's merge of the PR into its base; its first parent is the base.
-          changed="$(git diff --name-only HEAD^1 HEAD)"
+          # --no-renames lists both names of a moved file, so that moving code
+          # into docs/ still counts as a code change.
+          changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
           echo "$changed"
           ignored='^docs/|\.md$|^LICENSE|^scripts/|^\.github/workflows/(docs|release|performance)\.yml$'
-          if grep -qvE "$ignored" <<<"$changed"; then code=true; else code=false; fi
+          # Files in that list that a build or test job reads after all.
+          read_by_ci='^(packages/core/README\.md|scripts/(node-package-smoke\.mjs|check-node-binaries\.sh))$'
+          if grep -qvE "$ignored" <<<"$changed" || grep -qE "$read_by_ci" <<<"$changed"; then code=true; else code=false; fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "Code changed: $code"
           # Benchmark Tier 0 also runs when only its script or its committed
@@ -154,6 +165,26 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --all-features
 
+      # RB-M2-03 (v0.14.0 M4-A): with the production `backup` feature alone,
+      # the plaintext backup and restore jobs must not be nameable from outside
+      # the crate. `--all-features` turns on `backup-internals`, which exposes
+      # them, so these compile_fail doctests only run here.
+      - name: cargo test (production backup surface)
+        run: cargo test -p taladb --features backup --doc backup::secure
+
+      # v0.14.0 M1 Gate B: no-clobber restore publication on this runner's
+      # filesystem. The type is printed, not assumed: the probe's verdict is
+      # only evidence for the filesystem it actually ran on.
+      - name: Backup publication probe (filesystem reported)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/taladb-publish-probe"
+          mkdir -p "$dir"
+          echo "probe dir: $dir, filesystem: $(stat -f -c %T "$dir")"
+          df -T "$dir"
+          TALADB_PUBLISH_PROBE_DIR="$dir" cargo test -p taladb --all-features --locked --lib publication_probe -- --ignored --nocapture
+
       # The web binding is only ever *built* by wasm-pack elsewhere in this
       # workflow, so nothing lints it. `usize` is 32-bit on wasm32 and several
       # findings only exist there, which makes this the target most worth linting.
@@ -167,6 +198,13 @@ jobs:
       # twice while being written, both times invisibly to the default build.
       - name: clippy — wasm32 without the legacy reader
         run: cargo clippy -p taladb-web --target wasm32-unknown-unknown --no-default-features -- -D warnings
+
+      # The default browser build carries the authenticated backup bindings
+      # (v0.14.0 M4-A, linted above). This lints the internal plaintext
+      # building blocks for wasm32 too, through the web crate, which supplies
+      # the wasm getrandom backend.
+      - name: clippy — wasm32 with the internal backup engine
+        run: cargo clippy -p taladb-web --target wasm32-unknown-unknown --features taladb-core/backup-internals -- -D warnings
 
       # The web binding has 17 `#[wasm_bindgen_test]` tests and, until now, nothing
       # ran them: they were configured `run_in_browser`, which needs a webdriver,
@@ -218,13 +256,26 @@ jobs:
       - name: cargo test (core, all features)
         run: cargo test -p taladb --all-features --locked
 
+      # v0.14.0 M1 Gate B: no-clobber restore publication on this runner's
+      # filesystem. The type is printed, not assumed: the probe's verdict is
+      # only evidence for the filesystem it actually ran on.
+      - name: Backup publication probe (filesystem reported)
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/taladb-publish-probe"
+          mkdir -p "$dir"
+          echo "probe dir: $dir, filesystem: $(stat -f -c %T "$dir")"
+          df -T "$dir"
+          TALADB_PUBLISH_PROBE_DIR="$dir" cargo test -p taladb --all-features --locked --lib publication_probe -- --ignored --nocapture
+
   # ---------------------------------------------------------------------------
   # Rust tests on Windows x64 — the core (file locking, open/close/reopen,
   # writer admission, close while a writer waits, encryption, salt handling,
   # encrypted compaction, older-database compatibility) and the C FFI. Until
   # v0.13.4 Windows CI only built the Node binding and the CLI, so none of these
   # had run on Windows. Like the other Windows and macOS jobs it runs on `main`
-  # and on manual dispatch only (see `setup`), so it is not part of ci-pass.
+  # and on manual dispatch only (see `setup`); ci-pass requires it there.
   # The mixed-workload example only reports: the writer gate is an OS mutex
   # with no FIFO guarantee, and the output is evidence, not a gate.
   # ---------------------------------------------------------------------------
@@ -251,6 +302,23 @@ jobs:
 
       - name: cargo test (C FFI)
         run: cargo test -p taladb-ffi --locked
+
+      # v0.14.0 M1 Gate B, on both volumes tests touch: RUNNER_TEMP (the
+      # workspace drive) and TEMP (where `tempfile` puts the other tests).
+      - name: Backup publication probe (filesystem reported)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($base in @($env:RUNNER_TEMP, $env:TEMP)) {
+            $dir = Join-Path $base 'taladb-publish-probe'
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $drive = (Get-Item $dir).PSDrive.Name
+            Write-Host "probe dir: $dir"
+            Get-Volume -DriveLetter $drive | Format-List DriveLetter,FileSystemType,FileSystemLabel
+            $env:TALADB_PUBLISH_PROBE_DIR = $dir
+            cargo test -p taladb --all-features --locked --lib publication_probe -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
       - name: Mixed workload (report only)
         shell: bash
@@ -651,6 +719,132 @@ jobs:
 
 
   # ---------------------------------------------------------------------------
+  # React Native — Android emulator smoke (v0.14.0 M4-B-F, RB-M4B-04)
+  #
+  # Syntax and compile checks could not catch C1: Android forbids apps to
+  # create hard links, so every native backup and restore failed on a device
+  # while CI was green. This boots an Android 11 (API 30) emulator, the oldest
+  # release that can back up and restore, and runs the core's backup tests and
+  # the FFI's backup tool tests on it: Android's kernel and bionic, publication
+  # by renameat2(RENAME_NOREPLACE), refusal of an existing name, every fault
+  # point, and backup -> verify -> restore. They run as the adb shell user,
+  # not inside an app, so the app SELinux domain and seccomp filter are not
+  # exercised here (the React Native device harness covers those).
+  # ---------------------------------------------------------------------------
+  rn-android-emulator:
+    name: React Native — Android emulator backup smoke (API 30)
+    runs-on: ubuntu-latest
+    needs: setup
+    if: needs.setup.outputs.code == 'true'
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Sync pinned toolchain
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-linux-android
+
+      - name: Cache cargo registry & build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android-emulator
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Boot an Android 11 (API 30) emulator
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          ADB="$SDK/platform-tools/adb"
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          AVDMANAGER="$SDK/cmdline-tools/latest/bin/avdmanager"
+          IMAGE="system-images;android-30;default;x86_64"
+          # Bounded input, not `yes |` (see the alignment step above).
+          printf 'y\n%.0s' $(seq 20) | "$SDKMANAGER" emulator platform-tools "$IMAGE" | tail -3
+          # avdmanager and the emulator disagree on the default AVD
+          # directory on this image (the emulator found no smoke.ini), so
+          # name it for both, and follow avdmanager if it ignores it.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$AVDMANAGER" create avd -n smoke -k "$IMAGE" --force
+          if [ ! -f "$ANDROID_AVD_HOME/smoke.ini" ]; then
+            INI="$(find "$HOME" -name smoke.ini -path '*avd*' 2>/dev/null | head -1)"
+            [ -n "$INI" ] || { echo "::error::avdmanager created no smoke.ini"; exit 1; }
+            ANDROID_AVD_HOME="$(dirname "$INI")"
+          fi
+          echo "AVD home: $ANDROID_AVD_HOME"
+          "$SDK/emulator/emulator" -accel-check || true
+          "$SDK/emulator/emulator" -avd smoke -no-window -no-audio -no-boot-anim -no-snapshot \
+            -no-metrics -camera-back none -gpu swiftshader_indirect -accel on \
+            > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          EMU=$!
+          # Poll with a bound: `adb wait-for-device` blocks forever if the
+          # emulator never comes up.
+          for _ in $(seq 1 120); do
+            if ! kill -0 "$EMU" 2>/dev/null; then
+              echo "::error::the emulator exited"
+              tail -80 "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            if [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then
+              echo "Booted: API $("$ADB" shell getprop ro.build.version.sdk | tr -d '\r')"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::the emulator did not boot within 10 minutes"
+          tail -80 "$RUNNER_TEMP/emulator.log"
+          exit 1
+
+      - name: Backup tests on the emulator
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          export PATH="$SDK/platform-tools:$PATH"
+          NDK_DIR="$(ls -d "$SDK"/ndk/27.* 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            NDK_VERSION=27.1.12297006
+            printf 'y\n%.0s' $(seq 20) | "$SDK/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+            NDK_DIR="$SDK/ndk/$NDK_VERSION"
+          fi
+          echo "Using NDK: $NDK_DIR"
+          # RB-M4CF-03: build/device identity and run parameters always; after
+          # a failed run also logcat, tombstones and symbolized stacks. The
+          # script's exit status is the tests' own: nothing is retried.
+          DIAG_DIR="$RUNNER_TEMP/android-diagnostics" ANDROID_NDK_HOME="$NDK_DIR" \
+            packages/bindings/react-native/scripts/android-emulator-smoke.sh x86_64
+
+      - name: Collect the emulator log
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/android-diagnostics"
+          cp "$RUNNER_TEMP/emulator.log" "$RUNNER_TEMP/android-diagnostics/emulator.log" 2>/dev/null || true
+
+      # Uploaded on success too (small): a passing run's identity is the
+      # baseline a failing one is compared with. No secrets are used by this
+      # job; the script also drops credential-like lines before this step.
+      - name: Upload Android diagnostics
+        if: always()
+        # An artifact-service outage must not turn the job's result red.
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/android-diagnostics
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
   # Build — WASM (wasm-pack)
   # ---------------------------------------------------------------------------
   build-wasm:
@@ -709,6 +903,14 @@ jobs:
 
       - name: Browser integration — storage, ownership, and vectors
         run: node packages/bindings/web/e2e/run.mjs 1 2 3 6
+
+      # v0.14.0 M4-B.0 (RB-M4A-05): the browser backup gate, in Chrome. Phase
+      # 10 covers backup, verify, restore, the forced-collision, lock, crash,
+      # flush, short-write and publication faults, and the follower/owner
+      # cases; phase 3 above is the multi-tab regression it builds on. Other
+      # engines stay in the manual validation matrix.
+      - name: Browser integration — encrypted backup and restore
+        run: node packages/bindings/web/e2e/run.mjs 10
 
       - name: Build the storefront example against the fresh WASM
         run: |
@@ -807,8 +1009,8 @@ jobs:
   # @taladb/node release dry run — on main and on a manual dispatch from any
   # branch but dev, where all five platforms build. Runs the same pre-publish check as release.yml on the
   # artifacts above, so a broken check or a missing platform shows up before a
-  # tag, not during the publish. Not part of ci-pass: pull requests and dev
-  # build Linux only.
+  # tag, not during the publish. ci-pass requires it where it runs: pull
+  # requests and dev build Linux only.
   # ---------------------------------------------------------------------------
   node-package-check:
     name: Node.js — all five binaries (release dry run)
@@ -914,7 +1116,10 @@ jobs:
 
       - name: Verify dist/ output
         working-directory: packages/clients/taladb
-        run: ls dist/index.mjs dist/index.js dist/index.d.ts dist/index.react-native.mjs
+        run: |
+          ls dist/index.mjs dist/index.js dist/index.d.ts dist/index.react-native.mjs \
+             dist/backup.mjs dist/backup.js dist/backup.d.ts dist/backup.d.mts \
+             dist/backup-node.mjs dist/backup-node.js dist/backup-node.d.ts dist/backup-node.d.mts
 
   # ---------------------------------------------------------------------------
   # Test + Build — @taladb/react hooks package
@@ -979,34 +1184,28 @@ jobs:
       - rust-fuzz
       - ts-check
       - rn-native
+      - rn-android-emulator
       - build-wasm
       - build-node
       - build-cli
       - build-taladb
       - build-taladb-react
       - bench-tier0
+      - rust-test-windows
+      - node-package-check
     if: always()
     steps:
-      # Apart from docs-only pull requests (handled first), every job above
-      # runs, so `skipped` means an upstream job failed and its dependents
-      # never ran — treat it as a failure, otherwise the gate would go green
-      # on a broken run.
-      - name: Check all jobs succeeded
-        run: |
-          if [ "${{ needs.setup.result }}" = success ] && [ "${{ needs.setup.outputs.code }}" = false ]; then
-            # Tier 0 still runs when only its script or references changed.
-            tier0="${{ needs.bench-tier0.result }}"
-            if [ "$tier0" != success ] && [ "$tier0" != skipped ]; then
-              echo "Benchmark Tier 0: $tier0"
-              exit 1
-            fi
-            echo "Docs-only change: every build and test job was skipped on purpose."
-            exit 0
-          fi
-          results='${{ toJSON(needs.*.result) }}'
-          echo "Job results: $results"
-          if echo "$results" | grep -qE '"(failure|cancelled|skipped)"'; then
-            echo "One or more required jobs failed, was cancelled, or was skipped."
-            exit 1
-          fi
-          echo "All jobs passed — safe to publish."
+      - uses: actions/checkout@v4
+
+      # The rules are in ci_gate.py: a job passes only with the exact result
+      # this kind of run calls for. A new job must be added to `needs` above
+      # and to ci_gate.py; the tests fail until both know it.
+      - name: Test the gate
+        run: python3 .github/scripts/test_ci_gate.py
+
+      - name: Check every job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: python3 .github/scripts/ci_gate.py

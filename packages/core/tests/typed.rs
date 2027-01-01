@@ -304,3 +304,48 @@ fn a_watch_can_run_on_its_own_thread() {
         .expect("woken by the insert");
     assert_eq!(seen[0].title, "seen by the listener");
 }
+
+#[test]
+fn try_next_is_non_blocking_and_reports_only_new_writes() {
+    let db = Database::open_in_memory().unwrap();
+    let notes = db.typed::<Note>("notes").unwrap();
+    let watch = notes.watch(json!({ "done": false })).unwrap();
+
+    // Nothing written yet: returns immediately with no snapshot.
+    assert!(watch.try_next().unwrap().is_none());
+
+    notes.insert(&note("open", false, 1)).unwrap();
+    notes.insert(&note("closed", true, 1)).unwrap();
+    let snapshot = watch.try_next().unwrap().expect("a write occurred");
+    assert_eq!(
+        snapshot
+            .iter()
+            .map(|n| n.title.as_str())
+            .collect::<Vec<_>>(),
+        ["open"]
+    );
+
+    // The snapshot was consumed; nothing new has happened since.
+    assert!(watch.try_next().unwrap().is_none());
+}
+
+#[test]
+fn compound_index_can_be_created_twice_through_the_typed_handle() {
+    let db = Database::open_in_memory().unwrap();
+    let notes = db.typed::<Note>("notes").unwrap();
+    notes.create_compound_index(&["done", "stars"]).unwrap();
+    // Creating it again is a no-op rather than an error.
+    notes.create_compound_index(&["done", "stars"]).unwrap();
+    notes.insert(&note("a", false, 2)).unwrap();
+    assert_eq!(
+        notes
+            .count(json!({ "done": false, "stars": { "$gte": 2 } }))
+            .unwrap(),
+        1
+    );
+    // Dropping fails with `IndexNotFound` if the calls above created nothing.
+    db.collection("notes")
+        .unwrap()
+        .drop_compound_index(&["done", "stars"])
+        .unwrap();
+}

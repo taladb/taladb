@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 // The production worker runs unchanged except for its WASM import. This fake
 // engine/storage isolates ownership, async ordering, and acknowledgement logic.
 const source = readFileSync(new URL('../worker/taladb.worker.js', import.meta.url), 'utf8')
-  .replace("import { adaptiveConfigJson } from './cache-config.js';", readFileSync(new URL('../worker/cache-config.js', import.meta.url), 'utf8').replace('export function', 'function'))
+  .replace("import { adaptiveConfigJson, storageCacheConfigJson } from './cache-config.js';", readFileSync(new URL('../worker/cache-config.js', import.meta.url), 'utf8').replaceAll('export function', 'function').replaceAll('export const', 'const'))
   // Only the module import is replaced, so the worker's own load caching runs.
   .replace("await import(/* @vite-ignore */ '../pkg/taladb_web.js')", 'await importWasm()');
 class MockDB {
@@ -47,9 +47,9 @@ class OpfsDB extends MockDB {
     handle.fs.lastSalt = salt;
     const file = handle.file, existing = file.bytes !== null;
     if (passphrase) {
-      if (existing && !file.key) throw 'encryption error: this database is not encrypted; open it without a passphrase. Nothing was changed';
+      if (existing && !file.key) throw 'encryption error: this database is not encrypted; open it without a passphrase. No stored data was changed';
       if (salt === null) throw existing && file.key
-        ? 'encryption error: this database is encrypted but its salt file is missing; the key cannot be derived without it. Restore the file. Nothing was changed'
+        ? 'encryption error: this database is encrypted but its salt file is missing; the key cannot be derived without it. Restore the file. No stored data was changed'
         : 'encryption error: the encryption salt file is missing, and this database already exists (it holds no data).';
       const key = `${passphrase}|${[...salt].join(',')}`;
       if (file.key && file.key !== key) throw 'encryption error: wrong passphrase, or the file was not encrypted with it (aead::Error)';

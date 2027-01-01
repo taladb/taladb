@@ -32,8 +32,14 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 fuzzing = []
 
 [dependencies]
-taladb-core = { package = "taladb", path = "../../core", default-features = false, features = ["encryption", "legacy-migration", "vector-hnsw"] }
+# `backup` (v0.14.0 M4-B): the authenticated TDBK jobs only (RB-M2-03).
+taladb-core = { package = "taladb", path = "../../core", default-features = false, features = ["encryption", "legacy-migration", "vector-hnsw", "backup"] }
 serde_json   = "1.0"
+# Both already in the dependency tree through taladb-core; no new crate.
+# getrandom: the 128-bit name of a restored database, from the OS CSPRNG.
+# zeroize: wiping backup keys and the argument JSON that carried them.
+getrandom    = "0.4"
+zeroize      = "1.9"
 
 [dev-dependencies]
 tempfile = "3.10"

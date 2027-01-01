@@ -94,6 +94,10 @@ each platform's conventions. More in [Introduction](https://taladb.dev/introduct
   [search](https://taladb.dev/api/search).
 - **Transactions and persistence.** ACID writes on [redb](https://github.com/cberner/redb).
   Optional AES-GCM-256 [encryption at rest](https://taladb.dev/api/encryption).
+- **Encrypted backup and restore.** `db.backup()` writes one encrypted, authenticated
+  file that you can restore in browsers, Node.js and React Native. Your app decides
+  where it goes. The [backup guide](https://taladb.dev/guide/backup) lists the minimum
+  versions.
 - **Live queries and migrations.** [Subscribe](https://taladb.dev/api/live-queries) to a
   filter, and version your data with [migrations](https://taladb.dev/api/migrations)
   that run on open.
@@ -113,7 +117,7 @@ each platform's conventions. More in [Introduction](https://taladb.dev/introduct
 | Rust | [`taladb`](https://crates.io/crates/taladb) | The engine crate | [Rust](https://taladb.dev/guide/rust) |
 
 React apps can add `@taladb/react` for hooks ([guide](https://taladb.dev/guide/react)).
-`@taladb/node` ships prebuilt binaries for `linux-x64`, `darwin-arm64` and `win32-x64`.
+`@taladb/node` ships prebuilt binaries for `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64` and `win32-x64`.
 
 <details>
 <summary>Install commands for native apps</summary>
@@ -122,14 +126,14 @@ React apps can add `@taladb/react` for hooks ([guide](https://taladb.dev/guide/r
 
 ```kotlin
 dependencies {
-    implementation("dev.taladb:taladb-android:0.2.3")
+    implementation("dev.taladb:taladb-android:0.3.0")
 }
 ```
 
 **iOS & macOS (Swift)**, iOS 13+ / macOS 10.15+, Swift 5.9+:
 
 ```swift
-.package(url: "https://github.com/taladb/taladb-swift", from: "0.2.3")
+.package(url: "https://github.com/taladb/taladb-swift", from: "0.3.0")
 // target dependency: .product(name: "TalaDB", package: "taladb-swift")
 ```
 

@@ -32,8 +32,13 @@ crate-type = ["cdylib", "rlib"]
 # The upgrade itself is one-time and in place; once a database has been through it
 # the legacy reader is never touched again (and must not be — see
 # `open_opfs_upgrading_if_needed`).
-default = ["legacy-migration"]
+default = ["legacy-migration", "backup"]
 legacy-migration = ["taladb-core/legacy-migration"]
+# Encrypted, authenticated backup and restore over OPFS (v0.14.0 M4-A): the
+# core's `backup` feature (authenticated jobs only) and the worker's
+# backup/verify/restore operations. Builds without it report backup as
+# unsupported; they never fall back to an unencrypted copy.
+backup = ["taladb-core/backup", "dep:zeroize"]
 
 [dependencies]
 # `default-features = false` drops the YAML parser entirely: the browser
@@ -63,6 +68,9 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 getrandom_v03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 serde_json = "1.0"
 console_error_panic_hook = "0.1"
+# Already in the tree through the core's `encryption` feature; named here to
+# wipe backup keys handed in from JavaScript.
+zeroize = { version = "1.9", optional = true }
 
 [dependencies.web-sys]
 version = "0.3"

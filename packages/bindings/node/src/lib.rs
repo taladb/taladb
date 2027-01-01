@@ -8,6 +8,7 @@ use taladb_core::{
     VectorMetric, VectorSearchResult,
 };
 
+pub mod backup;
 mod napi_json;
 
 fn err_to_napi(e: TalaDbError) -> napi::Error {
@@ -275,9 +276,15 @@ impl TalaDBNode {
             .map(serde_json::from_str::<TalaDbConfig>)
             .transpose()
             .map_err(|e| napi::Error::from_reason(format!("invalid config JSON: {e}")))?;
+        // The redb page cache is fixed when the file opens; the rest of the
+        // config is applied to the open database below.
+        let cache = config.as_ref().and_then(|c| c.storage_cache_bytes);
+        let path = std::path::Path::new(&path);
         let db = match passphrase {
-            Some(passphrase) => Database::open_encrypted(std::path::Path::new(&path), &passphrase),
-            None => Database::open(std::path::Path::new(&path)),
+            Some(passphrase) => {
+                Database::open_encrypted_with_storage_cache(path, &passphrase, cache)
+            }
+            None => Database::open_with_storage_cache(path, cache),
         }
         .map_err(err_to_napi)?;
         // Apply durability from config (default: flush every write / immediate).
@@ -343,6 +350,24 @@ impl TalaDBNode {
     #[napi(js_name = "setUserVersion")]
     pub fn set_user_version(&self, version: u32) -> napi::Result<()> {
         self.db()?.set_user_version(version).map_err(err_to_napi)
+    }
+
+    /// Start an encrypted backup into a new `.tdbk` file in
+    /// `options.directory`. Reads and writes continue meanwhile; the backup
+    /// holds what was committed when its snapshot was taken (after key
+    /// derivation). Returns `{ job, result }`: `result` resolves once the
+    /// artifact is complete, synced and under its final name.
+    #[napi(
+        js_name = "startBackup",
+        ts_return_type = "{ job: BackupJob; result: Promise<any> }"
+    )]
+    pub fn start_backup(
+        &self,
+        mut env: Env,
+        options: backup::BackupToFileOptions,
+    ) -> napi::Result<napi::JsObject> {
+        let db = self.db()?.clone();
+        backup::start_backup(&mut env, db, options)
     }
 
     /// Get a collection by name.
